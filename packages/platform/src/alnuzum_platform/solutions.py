@@ -17,7 +17,13 @@ from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 from alnuzum_platform.config import Settings
-from alnuzum_platform.store import ConnectionInfo, ConnectionNotFound, ConnectionStore, SealedColumn
+from alnuzum_platform.store import (
+    ConnectionInfo,
+    ConnectionNotFound,
+    ConnectionRef,
+    ConnectionStore,
+    SealedColumn,
+)
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import counted, texts
 from alnuzum_platform.web.routes import PageError
@@ -111,6 +117,8 @@ class Solution:
     sweep: Callable[[FastAPI], Awaitable[None]] | None = None
     #: its columns sealed with the platform's keys: ``rotate-keys`` re-encrypts them too
     sealed: tuple[SealedColumn, ...] = ()
+    #: its columns naming a connection otherwise than ``connection_id``: a Bitrix24 removal deletes them too
+    connection_refs: tuple[ConnectionRef, ...] = ()
 
 
 def discover(names: list[str] | None = None, failed: list[str] | None = None) -> list[Solution]:

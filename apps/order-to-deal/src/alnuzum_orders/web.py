@@ -43,7 +43,13 @@ from alnuzum_orders.pricing import Rules, RulesError, demo_rules, parse_rules
 from alnuzum_orders.store import DEMO_OWNER, CeilingReached, DemoLimits, OrderStore, RunNotFound, RunsExceeded
 from alnuzum_orders.writer import write
 from alnuzum_platform.solutions import Kit, Solution
-from alnuzum_platform.store import ConnectionDisabled, ConnectionInfo, ConnectionStore, QuotaExceeded
+from alnuzum_platform.store import (
+    ConnectionDisabled,
+    ConnectionInfo,
+    ConnectionRef,
+    ConnectionStore,
+    QuotaExceeded,
+)
 from alnuzum_platform.web.routes import PageError, redirect
 from alnuzum_platform.web.security import RateLimiter
 
@@ -791,6 +797,8 @@ def make_solution(orders: Orders) -> Solution:
         router=lambda kit: build(kit, orders),
         startup=startup,
         sweep=sweep,
+        # the price rules of a connection are keyed by ``_target_key``
+        connection_refs=(ConnectionRef("orders_rules", "target", "conn:{id}"),),
     )
 
 

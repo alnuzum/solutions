@@ -120,7 +120,8 @@ def portal_host(raw: str) -> str:
     sends anything to it."""
     host = raw.strip().lower().rstrip(".")
     suffix = next((s for s in CLOUD_SUFFIXES if host.endswith(s)), None)
-    if suffix is None or not _PORTAL.match(host[: -len(suffix)]):
+    # fullmatch: "$" of a pattern also matches before a final newline
+    if suffix is None or not _PORTAL.fullmatch(host[: -len(suffix)]):
         raise ValueError("not a Bitrix24 cloud portal")
     return host
 

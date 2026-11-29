@@ -816,3 +816,19 @@ async def test_the_reference_line_writes_its_counts_with_their_words(make: Any) 
     assert "На эталоне из 31 письма (русский, английский, узбекский): класс верен в" in ru
     assert "31 писем" not in ru and "(0 лишних)" in ru
     assert "On a reference set of 31 letters (Russian, English, Uzbek)" in en
+
+
+def test_the_routing_rules_of_a_connection_go_with_a_bitrix24_removal() -> None:
+    """The platform deletes the rows a solution declares when a portal removes the Bitrix24 application: the
+    declaration must name the rules exactly as the solution keys them."""
+    import uuid
+
+    from alnuzum_mail.service import target_key
+
+    from alnuzum_crm.types import CrmKind
+    from alnuzum_platform.store import ConnectionInfo
+
+    info = ConnectionInfo(uuid.uuid4(), "s:x", CrmKind.BITRIX24, "", "acme.bitrix24.kz", "active", None, None)
+    (ref,) = web.solution.connection_refs
+    assert (ref.table, ref.column) == ("mail_rules", "target")
+    assert ref.template.format(id=info.id) == target_key(info, demo=False)

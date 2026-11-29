@@ -899,3 +899,18 @@ async def test_the_reference_line_shows_the_quantity_miss() -> None:
     q = web.quality()
     assert q is not None and q["quantity"] < 1
     assert (q["right"], q["qty_ok"]) == (67, 66)
+
+
+def test_the_price_rules_of_a_connection_go_with_a_bitrix24_removal() -> None:
+    """The platform deletes the rows a solution declares when a portal removes the Bitrix24 application: the
+    declaration must name the rules exactly as the solution keys them."""
+    import uuid
+
+    from alnuzum_crm.types import CrmKind
+    from alnuzum_orders.web import _target_key, solution
+    from alnuzum_platform.store import ConnectionInfo
+
+    info = ConnectionInfo(uuid.uuid4(), "s:x", CrmKind.BITRIX24, "", "acme.bitrix24.kz", "active", None, None)
+    (ref,) = solution.connection_refs
+    assert (ref.table, ref.column) == ("orders_rules", "target")
+    assert ref.template.format(id=info.id) == _target_key(info, demo=False)

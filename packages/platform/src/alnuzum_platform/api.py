@@ -269,7 +269,8 @@ def create_app(
                 settings, sessions, connectors, templates, settings.quota_writes_per_day, solution.texts
             )
             app.include_router(solution.router(kit))
-        app.include_router(build_bitrix24_router(sessions, connectors, templates))
+        refs = tuple(ref for solution in found for ref in solution.connection_refs)
+        app.include_router(build_bitrix24_router(sessions, connectors, templates, refs))
         app.include_router(build_router(settings.quota_writes_per_day, sessions, connectors, templates))
     return app
 

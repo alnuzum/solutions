@@ -237,12 +237,13 @@ class Connectors:
             return (await adapter.call("user.admin")).get("result") is True
 
     async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
-        """Ask the portal to tell us when the application is removed there (the installer's token, once)."""
+        """Ask the portal to tell us when the application is removed there (the installer's token, once).
+        A portal over its request limit is waited for: an installation without the event does not count."""
         async with Bitrix24(
             portal=grant.portal,
             tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
             transport=self._transport,
-            retry=QUICK,
+            retry=RetryPolicy(max_retries=3, backoff=1.0),
         ) as adapter:
             try:
                 await adapter.call(

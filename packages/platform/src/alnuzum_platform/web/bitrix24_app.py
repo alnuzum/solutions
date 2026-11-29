@@ -33,7 +33,7 @@ from alnuzum_crm.bitrix24 import portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmError
 from alnuzum_crm.oauth import Bitrix24Grant
 from alnuzum_crm.types import CrmKind
-from alnuzum_platform.store import ConnectionStore
+from alnuzum_platform.store import ConnectionRef, ConnectionStore
 
 if TYPE_CHECKING:
     from alnuzum_platform.solutions import Solution
@@ -85,8 +85,12 @@ def portal_lang(value: str | None) -> str:
 
 
 def build_bitrix24_router(
-    sessions: Sessions, connectors: Connectors, templates: Jinja2Templates
+    sessions: Sessions,
+    connectors: Connectors,
+    templates: Jinja2Templates,
+    refs: tuple[ConnectionRef, ...] = (),
 ) -> APIRouter:
+    """``refs``: the solutions' columns that name a connection, deleted with the portal's connections."""
     router = APIRouter()
     s = connectors.settings
 
@@ -123,15 +127,17 @@ def build_bitrix24_router(
             return "refused"
         if not admin:
             return "refused: not an administrator"
-        await store.record_install(grant.member_id, grant.portal, app_token)
         try:
             await connectors.bitrix24_bind_uninstall(grant)
         except CrmError as exc:
-            # installed all the same: without the event a removal is noticed by the sweep (tokens refused)
+            # without the event the portal's removal never reaches us and nothing would delete its data: the
+            # installation does not count, and the application page asks to install again
             log.warning(
                 "bitrix24 install: ONAPPUNINSTALL not bound (%s)", (exc.code or type(exc).__name__)[:40]
             )
-        return "installed"
+            return "refused: removal event not bound"
+        gone = await store.record_install(grant.member_id, grant.portal, app_token, refs)
+        return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
     @router.post("/hooks/bitrix24/events")
     async def events(request: Request) -> PlainTextResponse:
@@ -146,7 +152,7 @@ def build_bitrix24_router(
         elif event == "ONAPPUNINSTALL":
             member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
             if member and app_token:
-                erased = await store.uninstall(member, app_token)
+                erased = await store.uninstall(member, app_token, refs)
                 result = "refused" if erased is None else f"uninstalled, {erased} connection(s) erased"
         log.info("bitrix24 event %s: %s", event[:20] or "-", result)
         return PlainTextResponse("ok")

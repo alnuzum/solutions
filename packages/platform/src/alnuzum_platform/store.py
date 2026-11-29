@@ -162,6 +162,24 @@ class SealedColumn:
                 raise ValueError(f"not a plain SQL name: {name!r}")
 
 
+@dataclass(frozen=True)
+class ConnectionRef:
+    """A column of a solution that names a connection otherwise than ``connection_id``: ``template`` is how a
+    value is made of the connection's id (``"conn:{id}"``). When a portal removes the Bitrix24 application,
+    rows naming its connections there go with them."""
+
+    table: str
+    column: str
+    template: str = "{id}"
+
+    def __post_init__(self) -> None:
+        for name in (self.table, self.column):
+            if not _IDENT.match(name):
+                raise ValueError(f"not a plain SQL name: {name!r}")
+        if "{id}" not in self.template:
+            raise ValueError("a template names the connection's {id}")
+
+
 @dataclass
 class Rotation:
     """What ``rotate_keys`` did. ``broken``: ``table:key`` of values that do not open with any listed key;
@@ -534,16 +552,24 @@ class ConnectionStore:
 
     # --- the Bitrix24 application: portals where it is installed ---
 
-    async def record_install(self, member_id: str, portal: str, app_token: str) -> None:
-        """The portal installed the application (again): its application token, as a hash, replaces any
-        earlier one."""
+    async def record_install(
+        self, member_id: str, portal: str, app_token: str, refs: Iterable[ConnectionRef] = ()
+    ) -> int:
+        """The portal installed the application: its application token is kept as a hash. A portal installs
+        again under a new token only after a removal; when that removal never reached us, all the earlier
+        installation left is deleted now (see ``uninstall``). Returns how many connections that took."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is not None and hmac.compare_digest(row.app_token_hash, digest):
+                row.portal = portal
+                return 0
+            gone = await self._purge_portal(session, member_id, refs)
             if row is None:
                 session.add(Bitrix24Install(member_id=member_id, portal=portal, app_token_hash=digest))
             else:
                 row.portal, row.app_token_hash, row.installed_at = portal, digest, datetime.now(UTC)
+            return gone
 
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
@@ -551,41 +577,50 @@ class ConnectionStore:
             row = await session.get(Bitrix24Install, member_id)
             return None if row is None else row.portal
 
-    async def uninstall(self, member_id: str, app_token: str) -> int | None:
+    async def uninstall(
+        self, member_id: str, app_token: str, refs: Iterable[ConnectionRef] = ()
+    ) -> int | None:
         """The portal removed the application: when ``app_token`` is the one it installed with, all that is
-        kept for the portal goes (the Market's terms: all data once the product is no longer used): the
-        connections the application made there, whoever owns them, with their keys and journal, every row of a
-        solution that names one of them in a ``connection_id`` column, and the installation. Returns how many
-        connections went, or None for a token that does not match."""
+        kept for the portal goes (the Market's terms: all data once the product is no longer used) and the
+        installation is forgotten. Returns how many connections went, or None for a token that does not
+        match."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is None or not hmac.compare_digest(row.app_token_hash, digest):
                 return None
             await session.delete(row)
-            found = await session.execute(
-                select(CrmConnection.id)
-                .where(CrmConnection.crm == CrmKind.BITRIX24.value, CrmConnection.account == member_id)
-                .with_for_update()
+            return await self._purge_portal(session, member_id, refs)
+
+    @staticmethod
+    async def _purge_portal(session: AsyncSession, member_id: str, refs: Iterable[ConnectionRef]) -> int:
+        """Delete the connections the application made on a portal, whoever owns them, with their keys and
+        journal, every row that names one of them in a ``connection_id`` column, and the rows of ``refs``."""
+        found = await session.execute(
+            select(CrmConnection.id)
+            .where(CrmConnection.crm == CrmKind.BITRIX24.value, CrmConnection.account == member_id)
+            .with_for_update()
+        )
+        ids = [str(i) for i in found.scalars()]
+        if not ids:
+            return 0
+        tables = await session.execute(
+            text(
+                "SELECT DISTINCT table_name FROM information_schema.columns"
+                " WHERE table_schema = current_schema() AND column_name = 'connection_id'"
+                " AND table_name <> 'crm_connections' ORDER BY 1"
             )
-            ids = [str(i) for i in found.scalars()]
-            if ids:
-                tables = await session.execute(
-                    text(
-                        "SELECT DISTINCT table_name FROM information_schema.columns"
-                        " WHERE table_schema = current_schema() AND column_name = 'connection_id'"
-                        " AND table_name <> 'crm_connections' ORDER BY 1"
-                    )
-                )
-                for (table,) in tables.all():
-                    # a name read from the schema, quoted; the ids are bound
-                    sql = f"DELETE FROM {_quoted(table)} WHERE connection_id::text = ANY(:ids)"  # noqa: S608  # nosec B608
-                    drop = text(sql)
-                    await session.execute(drop, {"ids": ids})
-                await session.execute(
-                    delete(CrmConnection).where(CrmConnection.id.in_([uuid.UUID(i) for i in ids]))
-                )
-            return len(ids)
+        )
+        # names read from the schema or checked plain identifiers from code, quoted; the values are bound
+        for (table,) in tables.all():
+            sql = f"DELETE FROM {_quoted(table)} WHERE connection_id::text = ANY(:ids)"  # noqa: S608  # nosec B608
+            await session.execute(text(sql), {"ids": ids})
+        for ref in refs:
+            values = [ref.template.format(id=i) for i in ids]
+            sql = f"DELETE FROM {_quoted(ref.table)} WHERE {_quoted(ref.column)} = ANY(:values)"  # noqa: S608  # nosec B608
+            await session.execute(text(sql), {"values": values})
+        await session.execute(delete(CrmConnection).where(CrmConnection.id.in_([uuid.UUID(i) for i in ids])))
+        return len(ids)
 
     # --- journal of CRM writes and the daily quota ---
 

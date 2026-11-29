@@ -40,6 +40,7 @@ def test_cloud_portals_pass(host: str) -> None:
 @pytest.mark.parametrize(
     "host",
     [
+        "acme\n.bitrix24.kz",
         "evil.example.com",
         "acme.bitrix24.kz.evil.com",
         "bitrix24.kz",

@@ -36,6 +36,7 @@ class B24Net(Net):
         self.n = 0
         self.access: list[str] = []  # access tokens handed out
         self.expired: set[str] = set()  # ones the portals call expired
+        self.bind_fails = False  # event.bind refused by the portal
         self.user_of: dict[str, str] = {}  # access token -> its user; user "1" is the portal's administrator
 
     def issue(self, portal: str, user: str = "1") -> str:
@@ -70,6 +71,8 @@ class B24Net(Net):
             )
         if host in (A, B) and path == "/rest/event.bind.json":
             self.requests.append(request)
+            if self.bind_fails:
+                return httpx.Response(400, json={"error": "ERROR_EVENT", "error_description": "cannot bind"})
             self.bound.append(json.loads(request.content))
             return httpx.Response(200, json={"result": True})
         if host in (A, B) and request.url.path.startswith("/rest/") and path.endswith(".json"):
@@ -272,6 +275,105 @@ async def test_only_an_administrator_installs_so_nobody_else_replaces_the_portal
     # and a non-administrator cannot install the portal in the first place
     assert (await install(app, net, B, user="2")).status_code == 200
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+async def test_an_installation_whose_removal_event_is_not_bound_does_not_count(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """Without ONAPPUNINSTALL bound the portal's removal never reaches us, and nothing would delete its data:
+    such an installation is not recorded, and the application page asks to install again."""
+    net.bind_fails = True
+    assert (await install(app, net)).status_code == 200
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert (await open_app(frame(app), net)).status_code == 409
+    assert await rows(engine, "SELECT id FROM crm_connections") == []
+
+
+async def test_a_new_installation_of_the_portal_deletes_what_the_lost_removal_left(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """A portal installs the application again under a new application token only after removing it: when that
+    removal never reached us, what the earlier installation left goes now."""
+    await install(app, net)
+    await open_app(frame(app), net)
+    assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
+    await install(app, net, token="apptoken-acme-second-000")
+    assert await rows(engine, "SELECT id FROM crm_connections") == []
+    await uninstall(app, A, token=APP_TOKEN[A])  # the old token no longer removes anything
+    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
+    await install(app, net, token="apptoken-acme-second-000")  # the same token again: nothing to delete
+    await open_app(frame(app), net)
+    await install(app, net, token="apptoken-acme-second-000")
+    assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
+
+
+async def test_removal_deletes_the_rules_solutions_keep_by_connection(
+    make: Callable[..., FastAPI],  # noqa: F811
+    net: B24Net,
+    engine: AsyncEngine,
+    migrated: str,
+) -> None:
+    """Solutions that key their rows by a connection in a column of their own declare it (``connection_refs``),
+    and the removal deletes those rows too: order-to-deal keys its rules ``conn:<id>``, mail-triage ``<id>``."""
+    from fastapi import APIRouter
+
+    from alnuzum_platform.api import WEB, create_app
+    from alnuzum_platform.store import ConnectionRef
+
+    from .test_web import settings
+
+    solution = Solution(
+        slug="rules-probe",
+        titles={"ru": "Проба", "en": "Probe"},
+        templates=WEB / "templates",
+        static=WEB / "static",
+        texts=lambda lang: {},
+        router=lambda kit: APIRouter(),
+        connection_refs=(
+            ConnectionRef("orders_rules", "target", "conn:{id}"),
+            ConnectionRef("mail_rules", "target"),
+        ),
+    )
+    built = create_app(
+        settings(migrated, bitrix24_client_id=CLIENT_ID, bitrix24_client_secret=CLIENT_SECRET),
+        transport=httpx.MockTransport(net.handler),
+        solutions=[solution],
+    )
+    await make.start(built)  # type: ignore[attr-defined]
+    try:
+        await install(built, net)
+        await open_app(frame(built), net)
+        ((conn, owner),) = await rows(engine, "SELECT id::text, owner FROM crm_connections")
+        async with engine.begin() as c:
+            for table, target in (
+                ("orders_rules", f"conn:{conn}"),
+                ("mail_rules", conn),
+                ("mail_rules", "demo:kommo"),
+            ):
+                await c.execute(
+                    text(f"INSERT INTO {table} (owner, target, rules) VALUES (:o, :t, '{{}}')"),  # noqa: S608
+                    {"o": owner, "t": target},
+                )
+        await uninstall(built, A)
+        left = await rows(engine, "SELECT target FROM orders_rules UNION ALL SELECT target FROM mail_rules")
+        assert left == [("demo:kommo",)]  # only what was never the portal's
+    finally:
+        async with engine.begin() as c:
+            await c.execute(text("DELETE FROM bitrix24_installs"))
+            await c.execute(text("DELETE FROM orders_rules"))
+            await c.execute(text("DELETE FROM mail_rules"))
+
+
+async def test_the_policy_says_what_the_removal_and_the_rules_really_do(app: FastAPI) -> None:
+    ru = (await hook(app).get("/ru/legal/privacy")).text
+    en = (await hook(app).get("/en/legal/privacy")).text
+    # a removed application leaves no record behind; the letter rules go with an inactive connection
+    assert (
+        "удаляются, когда подключение отключено" in ru and "deleted once the connection is disconnected" in en
+    )
+    assert "правила цен" in ru and "price rules" in en
+    assert "правила разбора писем, которые вы задали для своей CRM, хранятся без срока" not in ru
+    assert "letter routing rules you set for your CRM are kept without a time limit" not in en
 
 
 # --- the page inside the portal ---
