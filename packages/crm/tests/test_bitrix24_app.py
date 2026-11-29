@@ -1,0 +1,171 @@
+"""Bitrix24 through our Market application: the same methods with OAuth tokens instead of a webhook, the token
+server that proves a portal, and the portal names that pass before the server sends anything."""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+
+from alnuzum_crm.bitrix24 import Bitrix24, portal_host
+from alnuzum_crm.errors import CrmAuthError, CrmUnavailable
+from alnuzum_crm.http import RetryPolicy
+from alnuzum_crm.oauth import BITRIX24_OAUTH, bitrix24_refresh
+from alnuzum_crm.tokens import MemoryOAuthToken, StaticToken, TokenSet
+from alnuzum_crm.types import DealIn
+
+NO_RETRY = RetryPolicy(max_retries=0)
+
+
+def grant_json(**kw: object) -> dict[str, object]:
+    return {
+        "access_token": "AT-new",
+        "refresh_token": "RT-new",
+        "expires_in": 3600,
+        "member_id": "a223c6b3710f85df22e9377d6c4f7553",
+        "user_id": 67,
+        "client_endpoint": "https://acme.bitrix24.kz/rest/",
+        "server_endpoint": "https://oauth.bitrix24.tech/rest/",
+        "scope": "crm,catalog,user_brief",
+        "status": "F",
+        **kw,
+    }
+
+
+@pytest.mark.parametrize("host", ["acme.bitrix24.kz", "ACME.bitrix24.uz.", "my-co.bitrix24.com.br"])
+def test_cloud_portals_pass(host: str) -> None:
+    assert portal_host(host) == host.lower().rstrip(".")
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "evil.example.com",
+        "acme.bitrix24.kz.evil.com",
+        "bitrix24.kz",
+        "a.b.bitrix24.kz",
+        "127.0.0.1",
+        "",
+        "-a.bitrix24.ru",
+    ],
+)
+def test_other_hosts_are_not_portals(host: str) -> None:
+    with pytest.raises(ValueError, match="Bitrix24"):
+        portal_host(host)
+    with pytest.raises(ValueError, match="Bitrix24"):
+        Bitrix24(portal=host, tokens=StaticToken("t", crm="bitrix24"))
+
+
+def test_an_adapter_is_a_webhook_or_a_portal_with_tokens() -> None:
+    with pytest.raises(ValueError, match="webhook address or a portal"):
+        Bitrix24()
+    with pytest.raises(ValueError, match="webhook address or a portal"):
+        Bitrix24("https://acme.bitrix24.ru/rest/1/abcdef123456/", portal="acme.bitrix24.ru")
+    with pytest.raises(ValueError, match="webhook address or a portal"):
+        Bitrix24(portal="acme.bitrix24.ru")
+
+
+async def test_the_token_goes_in_the_body_and_an_expired_one_is_refreshed_once() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)
+        if body.get("auth") == "AT-old":
+            return httpx.Response(
+                401, json={"error": "expired_token", "error_description": "The access token expired"}
+            )
+        if request.url.path == "/rest/crm.deal.add.json":
+            return httpx.Response(200, json={"result": 77})
+        return httpx.Response(200, json={"result": "RUB"})
+
+    refreshed: list[str] = []
+
+    async def refresher(current: TokenSet) -> TokenSet:
+        refreshed.append(current.refresh_token)
+        return TokenSet("AT-fresh", "RT-fresh", datetime.now(UTC) + timedelta(hours=1))
+
+    tokens = MemoryOAuthToken(TokenSet("AT-old", "RT-old", datetime.now(UTC) + timedelta(hours=1)), refresher)
+    async with Bitrix24(
+        portal="acme.bitrix24.kz", tokens=tokens, transport=httpx.MockTransport(handler), retry=NO_RETRY
+    ) as crm:
+        deal = await crm.create_deal(DealIn("Проба", currency="KZT"))
+    assert deal.id == "77"
+    assert refreshed == ["RT-old"]
+    for request in seen:
+        assert request.url.host == "acme.bitrix24.kz"
+        assert "AT-" not in str(request.url)  # never in an address: addresses reach logs
+    assert json.loads(seen[-1].content)["auth"] == "AT-fresh"
+
+
+async def test_a_token_refused_again_after_the_refresh_is_an_auth_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": "invalid_token"})
+
+    async def refresher(current: TokenSet) -> TokenSet:
+        return TokenSet("AT-2", "RT-2", datetime.now(UTC) + timedelta(hours=1))
+
+    tokens = MemoryOAuthToken(TokenSet("AT-1", "RT-1", datetime.now(UTC) + timedelta(hours=1)), refresher)
+    async with Bitrix24(
+        portal="acme.bitrix24.kz", tokens=tokens, transport=httpx.MockTransport(handler), retry=NO_RETRY
+    ) as crm:
+        with pytest.raises(CrmAuthError):
+            await crm.account()
+
+
+async def test_the_token_server_names_the_portal_and_the_user() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=grant_json())
+
+    grant = await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=httpx.MockTransport(handler))
+    assert (grant.portal, grant.member_id, grant.user_id) == (
+        "acme.bitrix24.kz",
+        "a223c6b3710f85df22e9377d6c4f7553",
+        "67",
+    )
+    assert grant.tokens.refresh_token == "RT-new"
+    assert str(seen[0].url).startswith(BITRIX24_OAUTH)
+    assert seen[0].url.params["grant_type"] == "refresh_token"
+    assert "RT-new" not in repr(grant) and "AT-new" not in repr(grant)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (200, {"error": "wrong_client"}),  # what the server answers a foreign client (live, 29.11.2026)
+        (400, {"error": "invalid_grant", "error_description": "Invalid refresh token"}),
+        (200, grant_json(client_endpoint="https://evil.example.com/rest/")),
+        (200, grant_json(client_endpoint="")),
+        (200, grant_json(member_id="../x")),
+        (200, grant_json(refresh_token="")),
+        (200, "not json"),
+    ],
+)
+async def test_what_does_not_prove_a_portal_is_refused(status: int, body: object) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(body, str):
+            return httpx.Response(status, text=body)
+        return httpx.Response(status, json=body)
+
+    with pytest.raises(CrmAuthError) as caught:
+        await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=httpx.MockTransport(handler))
+    assert "secret-x" not in str(caught.value) and "RT-old" not in str(caught.value)
+
+
+async def test_no_token_sends_nothing_and_a_dead_server_is_unavailable() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    with pytest.raises(CrmAuthError):
+        await bitrix24_refresh("app.x", "secret-x", "", transport=httpx.MockTransport(handler))
+    with pytest.raises(CrmUnavailable):
+        await bitrix24_refresh("app.x", "secret-x", "RT", transport=httpx.MockTransport(handler))
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="bad gateway")
+
+    with pytest.raises(CrmUnavailable):
+        await bitrix24_refresh("app.x", "secret-x", "RT", transport=httpx.MockTransport(broken))
