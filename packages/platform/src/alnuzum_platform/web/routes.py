@@ -186,6 +186,8 @@ def build_router(
             "csrf": sessions.csrf(sid) if sid else "",
             "quota": settings_quota,
             "path": request.url.path,
+            # inside a Bitrix24 portal's frame the portal is the CRM: other CRMs connect in a tab of their own
+            "frame": getattr(request.state, "frame", None),
         }
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 

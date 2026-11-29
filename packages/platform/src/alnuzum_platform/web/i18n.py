@@ -244,6 +244,12 @@ _T: dict[str, tuple[str, str]] = {
         "connection. Open the solutions in a tab of their own and connect Bitrix24 by an inbound webhook.",
     ),
     "b24_new_tab": ("Открыть в отдельной вкладке", "Open in a new tab"),
+    "b24_other_crm": (
+        "Внутри Битрикс24 решения работают с порталом {portal}. Другую CRM подключите в отдельной вкладке: "
+        "окно её входа не открывается внутри портала, а подключение там будет своё, отдельное от портала.",
+        "Inside Bitrix24 the solutions work with portal {portal}. Connect another CRM in a tab of its own: "
+        "its sign-in window does not open inside the portal, and the connection there is a separate one.",
+    ),
     # footer: documents and support
     "f_privacy": ("Политика конфиденциальности", "Privacy policy"),
     "f_license": ("Лицензионное соглашение", "License agreement"),

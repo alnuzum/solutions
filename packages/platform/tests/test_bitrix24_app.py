@@ -406,6 +406,23 @@ async def test_opening_gives_the_frame_its_session_and_only_that_portal_may_fram
     assert "__Host-an_fsid=" in home.headers.get("set-cookie", "")
 
 
+async def test_inside_the_frame_the_home_offers_no_sign_in_of_another_crm(app: FastAPI, net: B24Net) -> None:
+    """The consent windows of amoCRM, Kommo and Zoho refuse a frame: inside the portal the home page shows
+    the portal's connection and a link to a tab of its own instead of the forms of other CRMs."""
+    await install(app, net)
+    client = frame(app)
+    await open_app(client, net)
+    home = await client.get("/ru/connect/amocrm")
+    assert home.status_code == 200
+    assert "data-frame" in home.text and A in home.text
+    for crm in ("amocrm", "kommo", "zoho"):
+        assert f"/ru/connect/{crm}/start" not in home.text
+    assert 'action="/ru/connect/' not in home.text
+    assert "/ru/connections/" in home.text
+    top = await client.get("/ru/connect/amocrm", headers={"sec-fetch-dest": "document"})
+    assert "data-frame" not in top.text
+
+
 async def test_a_top_level_page_never_takes_the_frame_cookie(app: FastAPI, net: B24Net) -> None:
     await install(app, net)
     client = frame(app)
