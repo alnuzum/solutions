@@ -243,15 +243,6 @@ class Connectors:
                 if "already" not in str(exc).lower():
                     raise
 
-    async def bitrix24_account(self, grant: Bitrix24Grant) -> AccountInfo:
-        async with Bitrix24(
-            portal=grant.portal,
-            tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
-            transport=self._transport,
-            retry=QUICK,
-        ) as adapter:
-            return await adapter.account()
-
     # --- forms ---
 
     async def link_bitrix24(self, webhook_url: str) -> Linked:
