@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     kommo_client_secret: SecretStr = SecretStr("")
     zoho_client_id: str = ""
     zoho_client_secret: SecretStr = SecretStr("")
+    # our Bitrix24 Market application (its card in the vendor cabinet); unset keeps the application off
+    bitrix24_client_id: str = ""
+    bitrix24_client_secret: SecretStr = SecretStr("")
 
     # records written into one connected CRM per 24 hours
     quota_writes_per_day: int = 20

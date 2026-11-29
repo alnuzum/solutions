@@ -55,3 +55,20 @@ docker exec restore psql -U alnuzum -d alnuzum -c 'select count(*) from crm_conn
 ```
 
 The encrypted CRM secrets in a dump need the `SECRET_KEYS` of that environment, which are not in it.
+
+## The Bitrix24 application
+
+The secrets `BITRIX24_CLIENT_ID` and `BITRIX24_CLIENT_SECRET` of an environment turn the application on (unset:
+`/b24/app` answers 503 and installations are ignored). Production takes the keys of the Market application
+from the vendor cabinet; the stand takes the keys of a local application on the test portal, whose addresses
+point at the stand. In both the application's addresses are:
+
+| Field of the version | Address |
+|---|---|
+| handler (the application's page) | `https://<host>/b24/app` |
+| handler of the installation event | `https://<host>/hooks/bitrix24/events` |
+| rights | `crm`, `catalog`, `user_brief` |
+
+There is no installation wizard: the portal installs at once and posts `ONAPPINSTALL`, the platform keeps a hash
+of the portal's application token and binds `ONAPPUNINSTALL` to the same address. Removing the application
+deletes the portal's connections and all the solutions kept for them.

@@ -33,6 +33,7 @@ from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.db import make_engine, make_sessionmaker, ping
 from alnuzum_platform.solutions import Kit, Solution, discover
 from alnuzum_platform.store import ConnectionDisabled, ConnectionInfo, ConnectionNotFound, ConnectionStore
+from alnuzum_platform.web.bitrix24_app import build_bitrix24_router
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import percent
 from alnuzum_platform.web.routes import HookRefused, PageError, build_router, render_error
@@ -268,6 +269,7 @@ def create_app(
                 settings, sessions, connectors, templates, settings.quota_writes_per_day, solution.texts
             )
             app.include_router(solution.router(kit))
+        app.include_router(build_bitrix24_router(sessions, connectors, templates))
         app.include_router(build_router(settings.quota_writes_per_day, sessions, connectors, templates))
     return app
 

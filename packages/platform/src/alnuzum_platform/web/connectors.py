@@ -6,7 +6,10 @@
 - Kommo: OAuth with our integration (one per environment). Stored: tokens.
 - Zoho CRM: OAuth with our server-based client, the code is exchanged at the data centre named in the
   redirect. Stored: tokens and the accounts server.
-- Bitrix24: an inbound webhook pasted by the user. Stored: the webhook address.
+- Bitrix24: an inbound webhook pasted by the user. Stored: the webhook address. Or our Market application:
+  the portal opens its page with the tokens of the user who opened it; they are refreshed at the token
+  server with our client secret, which proves the portal and the user. Stored: those tokens and the portal's
+  ``member_id``.
 - Odoo: address, database, login and API key. Stored: database, login, key.
 
 Every address that came from the browser (amoCRM ``referer``, Zoho ``accounts-server``, the Bitrix24
@@ -32,8 +35,10 @@ from alnuzum_crm.oauth import (
     ZOHO_ACCOUNTS_HOSTS,
     ZOHO_DEVELOPER_API,
     ZOHO_US_API,
+    Bitrix24Grant,
     amo_exchange_code,
     amo_refresh,
+    bitrix24_refresh,
     normalize_amo_domain,
     zoho_authorize_url,
     zoho_exchange_code,
@@ -55,6 +60,10 @@ ZOHO_SCOPES = "ZohoCRM.modules.ALL,ZohoCRM.settings.ALL,ZohoCRM.org.READ,ZohoCRM
 AMO_NAME = "Al-Nuzum"
 AMO_DESCRIPTION = "Открытые решения Al-Nuzum: запись сделок, контактов и задач из ваших документов"
 QUICK = RetryPolicy(max_retries=1, backoff=0.5)
+#: the rights our Bitrix24 application asks for: deals, contacts, companies, to-dos and the timeline (crm),
+#: products with stock (catalog), names of the users who lead deals (user_brief)
+BITRIX24_SCOPES = ("crm", "catalog", "user_brief")
+BITRIX24_EVENTS = "/hooks/bitrix24/events"
 
 
 class LinkError(Exception):
@@ -200,6 +209,49 @@ class Connectors:
         ) as adapter:
             return await adapter.account()
 
+    # --- the Bitrix24 application ---
+
+    def bitrix24_app_on(self) -> bool:
+        s = self.settings
+        return bool(s.bitrix24_client_id and s.bitrix24_client_secret.get_secret_value())
+
+    async def bitrix24_grant(self, refresh_token: str) -> Bitrix24Grant:
+        """New tokens for a refresh token a portal sent, and whose they are (CrmAuthError when it is not a
+        token of our application)."""
+        return await bitrix24_refresh(
+            self.settings.bitrix24_client_id,
+            self.settings.bitrix24_client_secret.get_secret_value(),
+            refresh_token,
+            transport=self._transport,
+        )
+
+    async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
+        """Ask the portal to tell us when the application is removed there (the installer's token, once)."""
+        async with Bitrix24(
+            portal=grant.portal,
+            tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
+            transport=self._transport,
+            retry=QUICK,
+        ) as adapter:
+            try:
+                await adapter.call(
+                    "event.bind",
+                    {"event": "ONAPPUNINSTALL", "handler": f"{self.settings.origin}{BITRIX24_EVENTS}"},
+                )
+            except CrmValidationError as exc:
+                # bound already (an update of the application): the portal keeps the first binding
+                if "already" not in str(exc).lower():
+                    raise
+
+    async def bitrix24_account(self, grant: Bitrix24Grant) -> AccountInfo:
+        async with Bitrix24(
+            portal=grant.portal,
+            tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
+            transport=self._transport,
+            retry=QUICK,
+        ) as adapter:
+            return await adapter.account()
+
     # --- forms ---
 
     async def link_bitrix24(self, webhook_url: str) -> Linked:
@@ -283,8 +335,22 @@ class Connectors:
             return ZohoCRM(
                 info.endpoint, store.token_source(info.id, zoho_refresher), transport=self._transport
             )
-        if crm is CrmKind.BITRIX24:
+        if crm is CrmKind.BITRIX24 and "webhook_url" in secrets:
             return Bitrix24(secrets["webhook_url"], transport=self._transport)
+        if crm is CrmKind.BITRIX24:
+            member = secrets["member_id"]
+
+            async def b24_refresher(current: TokenSet) -> TokenSet:
+                grant = await self.bitrix24_grant(current.refresh_token)
+                if grant.member_id != member or grant.portal != info.endpoint:
+                    raise CrmAuthError("the token server named another portal", crm="bitrix24", status=401)
+                return grant.tokens
+
+            return Bitrix24(
+                portal=info.endpoint,
+                tokens=store.token_source(info.id, b24_refresher),
+                transport=self._transport,
+            )
         return Odoo(
             info.endpoint,
             secrets["database"],

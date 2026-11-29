@@ -7,16 +7,23 @@ Secrets of a connection (one JSON object, encrypted as a whole):
 | amocrm, kommo | ``access_token``; with OAuth also ``refresh_token``, ``expires_at`` (ISO 8601) |
 | amocrm, external integration | also ``client_id``, ``client_secret``: its own keys in each account |
 | bitrix24 | ``webhook_url`` |
+| bitrix24, application | ``access_token``, ``refresh_token``, ``expires_at``, ``member_id``, ``user_id`` |
 | zoho | ``access_token``, ``refresh_token``, ``expires_at``, ``accounts_server`` |
 | odoo | ``database``, ``login``, ``api_key`` |
 
 Every address that came from a user is checked before it is stored: the amoCRM/Kommo domain and
 the Zoho hosts against the CRM's own domains, the Bitrix24 webhook against the cloud portals, and
-the Odoo address for https and public IPs (and again on every connect, see ``netguard``).
+the Odoo address for https and public IPs (and again on every connect, see ``netguard``), the portal of
+the Bitrix24 application against the cloud portals.
+
+A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the portal's
+uninstall event erases exactly those, and leaves webhook connections of the same portal (``account`` is
+their host) alone.
 """
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 import secrets as _secrets
@@ -30,14 +37,14 @@ from typing import Any
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from alnuzum_crm.bitrix24 import parse_webhook
+from alnuzum_crm.bitrix24 import parse_webhook, portal_host
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.netguard import check_public_url
 from alnuzum_crm.oauth import ZOHO_ACCOUNTS_HOSTS, ZOHO_API_HOSTS, normalize_amo_domain, zoho_host
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.crypto import Keyring, SecretError
-from alnuzum_platform.models import CrmConnection, CrmWrite, OAuthState
+from alnuzum_platform.models import Bitrix24Install, CrmConnection, CrmWrite, OAuthState
 
 SECRET_KEYS: dict[CrmKind, tuple[frozenset[str], frozenset[str]]] = {
     # (required, optional)
@@ -53,6 +60,11 @@ SECRET_KEYS: dict[CrmKind, tuple[frozenset[str], frozenset[str]]] = {
     ),
     CrmKind.ODOO: (frozenset({"database", "login", "api_key"}), frozenset()),
 }
+#: a Bitrix24 connection made by our application instead of a webhook
+BITRIX24_APP_KEYS = (
+    frozenset({"access_token", "refresh_token", "expires_at", "member_id"}),
+    frozenset({"user_id"}),
+)
 
 Refresher = Callable[[TokenSet], Awaitable[TokenSet]]
 
@@ -194,7 +206,8 @@ def tokens_of(secrets: dict[str, str]) -> TokenSet:
 
 async def validate(crm: CrmKind, endpoint: str, secrets: dict[str, str]) -> str:
     """The endpoint to store (normalised), or ValueError for anything that does not belong."""
-    required, optional = SECRET_KEYS[crm]
+    app = crm is CrmKind.BITRIX24 and "webhook_url" not in secrets
+    required, optional = BITRIX24_APP_KEYS if app else SECRET_KEYS[crm]
     keys = set(secrets)
     if not required <= keys or not keys <= required | optional:
         raise ValueError(f"{crm.value} secrets need {sorted(required)} (optional {sorted(optional)})")
@@ -207,6 +220,8 @@ async def validate(crm: CrmKind, endpoint: str, secrets: dict[str, str]) -> str:
             raise ValueError("expires_at is an ISO 8601 time") from None
     if crm in (CrmKind.AMOCRM, CrmKind.KOMMO):
         return normalize_amo_domain(endpoint, crm)
+    if app:
+        return portal_host(endpoint)
     if crm is CrmKind.BITRIX24:
         host, _ = parse_webhook(secrets["webhook_url"])
         return host
@@ -278,6 +293,42 @@ class ConnectionStore:
                     self._erase(old, "replaced")
             session.add(row)
         return ConnectionInfo.of(row)
+
+    async def put(
+        self,
+        owner: str,
+        crm: CrmKind,
+        endpoint: str,
+        secrets: dict[str, str],
+        *,
+        label: str = "",
+        account: str,
+        meta: dict[str, Any] | None = None,
+    ) -> ConnectionInfo:
+        """The owner's live connection to this CRM account with new secrets, under the same id (so what the
+        solutions keep per connection stays with it); a new one when there is none."""
+        clean = await validate(crm, endpoint, secrets)
+        async with self._sessions.begin() as session:
+            found = await session.execute(
+                select(CrmConnection)
+                .where(
+                    CrmConnection.owner == owner,
+                    CrmConnection.crm == crm.value,
+                    CrmConnection.account == account,
+                    CrmConnection.status != "disabled",
+                )
+                .order_by(CrmConnection.created_at.desc())
+                .limit(1)
+                .with_for_update()
+            )
+            row = found.scalar_one_or_none()
+            if row is not None:
+                row.endpoint, row.label, row.meta, row.status = clean, label, meta or {}, "active"
+                row.last_error = None
+                self._seal(row, secrets)
+                row.token_version += 1
+                return ConnectionInfo.of(row)
+        return await self.create(owner, crm, endpoint, secrets, label=label, account=account, meta=meta)
 
     @staticmethod
     def _erase(row: CrmConnection, reason: str | None) -> None:
@@ -480,6 +531,61 @@ class ConnectionStore:
                 delete(OAuthState).where(OAuthState.expires_at < func.now() - STATE_TTL)
             )
             return int(getattr(result, "rowcount", 0) or 0)
+
+    # --- the Bitrix24 application: portals where it is installed ---
+
+    async def record_install(self, member_id: str, portal: str, app_token: str) -> None:
+        """The portal installed the application (again): its application token, as a hash, replaces any
+        earlier one."""
+        digest = hashlib.sha256(app_token.encode()).hexdigest()
+        async with self._sessions.begin() as session:
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is None:
+                session.add(Bitrix24Install(member_id=member_id, portal=portal, app_token_hash=digest))
+            else:
+                row.portal, row.app_token_hash, row.installed_at = portal, digest, datetime.now(UTC)
+
+    async def installed(self, member_id: str) -> str | None:
+        """The portal host of an installation, or None."""
+        async with self._sessions() as session:
+            row = await session.get(Bitrix24Install, member_id)
+            return None if row is None else row.portal
+
+    async def uninstall(self, member_id: str, app_token: str) -> int | None:
+        """The portal removed the application: when ``app_token`` is the one it installed with, all that is
+        kept for the portal goes (the Market's terms: all data once the product is no longer used): the
+        connections the application made there, whoever owns them, with their keys and journal, every row of a
+        solution that names one of them in a ``connection_id`` column, and the installation. Returns how many
+        connections went, or None for a token that does not match."""
+        digest = hashlib.sha256(app_token.encode()).hexdigest()
+        async with self._sessions.begin() as session:
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is None or not hmac.compare_digest(row.app_token_hash, digest):
+                return None
+            await session.delete(row)
+            found = await session.execute(
+                select(CrmConnection.id)
+                .where(CrmConnection.crm == CrmKind.BITRIX24.value, CrmConnection.account == member_id)
+                .with_for_update()
+            )
+            ids = [str(i) for i in found.scalars()]
+            if ids:
+                tables = await session.execute(
+                    text(
+                        "SELECT DISTINCT table_name FROM information_schema.columns"
+                        " WHERE table_schema = current_schema() AND column_name = 'connection_id'"
+                        " AND table_name <> 'crm_connections' ORDER BY 1"
+                    )
+                )
+                for (table,) in tables.all():
+                    # a name read from the schema, quoted; the ids are bound
+                    sql = f"DELETE FROM {_quoted(table)} WHERE connection_id::text = ANY(:ids)"  # noqa: S608  # nosec B608
+                    drop = text(sql)
+                    await session.execute(drop, {"ids": ids})
+                await session.execute(
+                    delete(CrmConnection).where(CrmConnection.id.in_([uuid.UUID(i) for i in ids]))
+                )
+            return len(ids)
 
     # --- journal of CRM writes and the daily quota ---
 

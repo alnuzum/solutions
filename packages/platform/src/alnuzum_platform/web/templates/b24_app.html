@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}{{ t.b24_title }}{% endblock %}
+{% block body %}
+<div class="head"><div><h1>{{ t.b24_title }}</h1><p>{{ t.b24_lead.format(portal=portal) }}</p></div></div>
+<section>
+  {% if solutions %}
+  <div class="kept sols"><h3>{{ t.b24_pick }}</h3>
+    <ul class="conns">{% for s in solutions %}<li><a href="/b24/go/{{ lang }}/{{ s.slug }}"><svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg><span><b>{{ s.titles[lang] }}</b></span></a></li>{% endfor %}</ul>
+  </div>
+  {% endif %}
+  <p><a class="btn" href="/{{ lang }}/connections/{{ conn.id }}">{{ t.b24_conn }}<svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg></a></p>
+</section>
+{% endblock %}

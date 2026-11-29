@@ -2,12 +2,18 @@
 
 A session is a random id in a signed cookie. The database never sees the id itself: a connection's
 ``owner`` is a hash of it, so a leaked database row cannot be turned back into a cookie.
+
+Inside a Bitrix24 portal our pages live in a frame, where a browser does not send the ``SameSite=Lax``
+cookie. There the session rides a second cookie (``SameSite=None; Partitioned``) that the application page
+issues after the portal proved itself; it names the portal, only that portal may frame the pages it opens,
+and a top-level page (``Sec-Fetch-Dest: document``) never takes it.
 """
 
 import base64
 import hashlib
 import hmac
 import ipaddress
+import re
 import secrets
 import time
 from collections import defaultdict
@@ -18,6 +24,7 @@ from starlette.responses import PlainTextResponse, Response
 
 SESSION_DAYS = 30
 _SID_BYTES = 32
+_PORTAL_HOST = re.compile(r"[a-z0-9][a-z0-9.-]{3,250}")
 
 
 def _b64(data: bytes) -> str:
@@ -34,6 +41,7 @@ class Sessions:
         self.secure = secure
         # __Host- binds the cookie to this exact host over https: the stand cannot set it for prod
         self.cookie = "__Host-an_sid" if secure else "an_sid"
+        self.frame_cookie = "__Host-an_fsid" if secure else "an_fsid"
 
     @staticmethod
     def new_sid() -> str:
@@ -51,6 +59,36 @@ class Sessions:
             return None
         expected = _mac(self._secret, "sid", sid)
         return sid if hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode()) else None
+
+    def sign_frame(self, sid: str, portal: str) -> str:
+        return f"{sid}!{portal}!{_mac(self._secret, 'frame', f'{sid}!{portal}')}"
+
+    def verify_frame(self, value: str | None) -> tuple[str, str] | None:
+        """(session id, portal host) of a frame cookie, or None for a missing, forged or malformed one."""
+        if not value or value.count("!") != 2:
+            return None
+        sid, portal, sig = value.split("!")
+        if len(sid) != 43 or not sid.isascii() or not _PORTAL_HOST.fullmatch(portal):
+            return None
+        expected = _mac(self._secret, "frame", f"{sid}!{portal}")
+        if not hmac.compare_digest(sig.encode("utf-8", "replace"), expected.encode()):
+            return None
+        return sid, portal
+
+    def set_frame_cookie(self, response: Response, sid: str, portal: str) -> None:
+        """A cookie of the portal's frame: sent there (``SameSite=None``) and kept apart from the top-level
+        one (``Partitioned``: keyed by the portal's site). Written by hand: the cookie module of Python before
+        3.14 has no ``Partitioned``. Without https there is no frame session at all."""
+        if not self.secure:
+            return
+        value = self.sign_frame(sid, portal)
+        response.raw_headers.append(
+            (
+                b"set-cookie",
+                f"{self.frame_cookie}={value}; Max-Age={SESSION_DAYS * 86400}; Path=/; Secure; HttpOnly;"
+                f" SameSite=None; Partitioned".encode("latin-1"),
+            )
+        )
 
     @staticmethod
     def owner(sid: str) -> str:
@@ -114,8 +152,10 @@ class RateLimiter:
         return True
 
 
-def content_security_policy() -> str:
-    # no script at all: every page works with plain links and forms
+def content_security_policy(frame: str | None = None) -> str:
+    """No script at all: every page works with plain links and forms. ``frame``: the one portal that may
+    show the page in its frame (the session's portal); nobody else may."""
+    ancestors = f"https://{frame}" if frame else "'none'"
     return "; ".join(
         (
             "default-src 'none'",
@@ -123,7 +163,7 @@ def content_security_policy() -> str:
             "font-src 'self'",
             "img-src 'self' data:",
             "form-action 'self'",
-            "frame-ancestors 'none'",
+            f"frame-ancestors {ancestors}",
             "base-uri 'none'",
         )
     )
@@ -158,15 +198,34 @@ def make_middleware(
         sessions = sessions_of(request)
         request.state.sid = None
         request.state.issue_cookie = False
+        # the portal whose frame this request lives in (from the frame cookie, or set by the application
+        # page that has just verified the portal) and the session it issues the frame cookie for
+        request.state.frame = None
+        request.state.issue_frame = None
+        framed = False
         if sessions is not None:
             request.state.sid = sessions.verify(request.cookies.get(sessions.cookie))
+            if request.state.sid is None and request.headers.get("sec-fetch-dest", "iframe") == "iframe":
+                found = sessions.verify_frame(request.cookies.get(sessions.frame_cookie))
+                if found is not None:
+                    request.state.sid, request.state.frame = found
+                    framed = True
         response = await call_next(request)
         # a new session gets its cookie; a known one has it renewed on every page, so it lasts
-        # SESSION_DAYS from the last visit, not from the first
+        # SESSION_DAYS from the last visit, not from the first. A frame session renews its own cookie and
+        # never gets the top-level one
         is_page = response.headers.get("content-type", "").startswith("text/html")
-        if sessions is not None and request.state.sid and (request.state.issue_cookie or is_page):
+        if sessions is not None and request.state.issue_frame and request.state.frame:
+            sessions.set_frame_cookie(response, request.state.issue_frame, request.state.frame)
+        elif sessions is not None and framed and is_page and request.state.sid:
+            sessions.set_frame_cookie(response, request.state.sid, str(request.state.frame))
+        elif sessions is not None and request.state.sid and (request.state.issue_cookie or is_page):
             sessions.set_cookie(response, request.state.sid)
+        if request.state.frame:
+            response.headers["Content-Security-Policy"] = content_security_policy(request.state.frame)
         for name, value in SECURITY_HEADERS.items():
+            if name == "X-Frame-Options" and request.state.frame:
+                continue  # frame-ancestors names the portal; X-Frame-Options cannot name one
             response.headers.setdefault(name, value)
         if response.headers.get("content-type", "").startswith("text/html"):
             response.headers["Cache-Control"] = "no-store"

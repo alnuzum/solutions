@@ -1,16 +1,18 @@
-"""OAuth 2.0 of amoCRM, Kommo and Zoho CRM: consent URL, code exchange, refresh.
+"""OAuth 2.0 of amoCRM, Kommo, Zoho CRM and our Bitrix24 application: consent URL, code exchange, refresh.
 
 Every host that receives a secret is checked against the CRM's own domains first: the account
 domain and the accounts server come from the browser redirect, which the user controls.
 """
 
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from alnuzum_crm.bitrix24 import portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmUnavailable
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -237,3 +239,69 @@ async def zoho_refresh(
     }
     data = await _post("zoho", f"https://{host}/oauth/v2/token", transport=transport, data=form)
     return TokenSet(data["access_token"], tokens.refresh_token, _expires(data, 3600))
+
+
+#: the token server of Bitrix24 applications: a fixed host, so no address from a request decides where our
+#: client secret goes (``oauth.bitrix.info`` answers the same, 29.11.2026)
+BITRIX24_OAUTH = "https://oauth.bitrix24.tech/oauth/token/"
+
+
+@dataclass(frozen=True)
+class Bitrix24Grant:
+    """What the token server says about a refresh token of our application: new tokens, and on which
+    portal (``member_id``, the host of ``client_endpoint``) and for which user they work."""
+
+    tokens: TokenSet
+    member_id: str
+    portal: str
+    user_id: str
+    scope: str
+
+    def __repr__(self) -> str:
+        return f"Bitrix24Grant(portal={self.portal!r}, member_id={self.member_id!r}, user={self.user_id!r})"
+
+
+async def bitrix24_refresh(
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Bitrix24Grant:
+    """Exchange a refresh token at the token server. Only a token issued to our ``client_id`` passes with our
+    secret, so the answer also proves where a request of a portal came from. Each answer carries the next
+    refresh token: store it."""
+    if not (client_id and client_secret and refresh_token):
+        raise CrmAuthError("authorisation refused: no token", crm="bitrix24", status=400)
+    params = {
+        "grant_type": "refresh_token",
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+    }
+    async with httpx.AsyncClient(timeout=20.0, transport=transport, follow_redirects=False) as http:
+        try:
+            resp = await http.get(BITRIX24_OAUTH, params=params)
+        except httpx.TransportError as exc:
+            raise CrmUnavailable(
+                f"token endpoint unreachable ({type(exc).__name__})", crm="bitrix24"
+            ) from None
+    if resp.status_code >= 500:
+        status = resp.status_code
+        raise CrmUnavailable(f"token endpoint answered {status}", crm="bitrix24", status=status)
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    # a foreign client or a dead token: 200 {"error": "wrong_client"}, 400 {"error": "invalid_grant"}
+    if not isinstance(data, dict) or not data.get("access_token") or not data.get("refresh_token"):
+        raise CrmAuthError(f"authorisation refused: {_error(resp)}", crm="bitrix24", status=resp.status_code)
+    try:
+        portal = portal_host(urlsplit(str(data.get("client_endpoint", ""))).hostname or "")
+    except ValueError:
+        raise CrmAuthError("the token server named no cloud portal", crm="bitrix24") from None
+    member = str(data.get("member_id", ""))
+    if not re.fullmatch(r"[A-Za-z0-9]{8,64}", member):
+        raise CrmAuthError("the token server named no portal id", crm="bitrix24")
+    tokens = TokenSet(str(data["access_token"]), str(data["refresh_token"]), _expires(data, 3600))
+    return Bitrix24Grant(tokens, member, portal, str(data.get("user_id", "")), str(data.get("scope", "")))
