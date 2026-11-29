@@ -238,12 +238,14 @@ def build_bitrix24_router(
     async def go(request: Request, lang: str, slug: str) -> Response:
         """From the application page to a solution, inside the frame: when the frame's cookie came back,
         on to the solution; when the browser keeps no cookie in frames, say so instead of a blank solution."""
-        lang = lang if lang in ("ru", "en") else "ru"
+        # the address is built from our own values only: the language and the solution matched, not taken
+        lang = "en" if lang == "en" else "ru"
         found: list[Solution] = list(templates.env.globals.get("solutions") or [])  # type: ignore[call-overload]
-        if slug not in {x.slug for x in found}:
+        solution = next((x for x in found if x.slug == slug), None)
+        if solution is None:
             raise PageError(404, "e_404_t", "e_404", lang)
         if request.state.frame is None:
-            return page(request, "b24_nocookie.html", lang, slug=slug)
-        return redirect(f"/{lang}/{slug}")
+            return page(request, "b24_nocookie.html", lang, slug=solution.slug)
+        return redirect(f"/{lang}/{solution.slug}")
 
     return router
