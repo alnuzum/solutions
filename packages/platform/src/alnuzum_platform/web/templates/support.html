@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ t.f_support }}{% endblock %}
+{% block body %}
+<article class="doc">
+{% if lang == "ru" %}
+<h1>Поддержка</h1>
+<p>Вопросы о приложении «Al-Nuzum» для Битрикс24 и открытых решениях Al-Nuzum:</p>
+<ul>
+<li>почта: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>;</li>
+<li>Telegram: <a href="https://t.me/marina_alnuzum">@marina_alnuzum</a>;</li>
+<li>WhatsApp: <a href="https://wa.me/998946370416">+998 94 637 04 16</a>;</li>
+<li>ошибки и предложения по коду: <a href="https://github.com/alnuzum/solutions/issues">github.com/alnuzum/solutions/issues</a>.</li>
+</ul>
+<p>Напишите адрес портала, какое решение вы открывали и что произошло. Токены, пароли и адреса вебхуков не присылайте: они нам не нужны.</p>
+<h2>Как отключиться</h2>
+<p>Удалите приложение с портала Битрикс24 или нажмите «Отключить» на странице подключения: ключи доступа стираются сразу. Подробнее о данных: <a href="/ru/legal/privacy">политика конфиденциальности</a>.</p>
+<p>Компания: ООО «QUASAR79», ИНН 311190614, Республика Узбекистан.</p>
+{% else %}
+<h1>Support</h1>
+<p>Questions about the Al-Nuzum application for Bitrix24 and the open solutions of Al-Nuzum:</p>
+<ul>
+<li>e-mail: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>;</li>
+<li>Telegram: <a href="https://t.me/marina_alnuzum">@marina_alnuzum</a>;</li>
+<li>WhatsApp: <a href="https://wa.me/998946370416">+998 94 637 04 16</a>;</li>
+<li>bugs and suggestions about the code: <a href="https://github.com/alnuzum/solutions/issues">github.com/alnuzum/solutions/issues</a>.</li>
+</ul>
+<p>Write the address of the portal, which solution you opened and what happened. Do not send tokens, passwords or webhook addresses: we do not need them.</p>
+<h2>How to disconnect</h2>
+<p>Remove the application from the Bitrix24 portal or press "Disconnect" on the connection's page: the access keys are erased at once. More about data: <a href="/en/legal/privacy">privacy policy</a>.</p>
+<p>Company: QUASAR79 LLC, taxpayer number 311190614, Republic of Uzbekistan.</p>
+{% endif %}
+</article>
+{% endblock %}

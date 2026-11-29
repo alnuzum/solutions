@@ -204,6 +204,56 @@ _T: dict[str, tuple[str, str]] = {
     ),
     "e_busy_t": ("Слишком много запросов", "Too many requests"),
     "home": ("На главную", "Home"),
+    # the Bitrix24 application
+    "e_b24_t": ("Приложение Al-Nuzum", "The Al-Nuzum application"),
+    "e_b24_open": (
+        "Откройте приложение из меню своего Битрикс24: портал не подтвердил этот вход.",
+        "Open the application from the menu of your Bitrix24: the portal did not confirm this visit.",
+    ),
+    "e_b24_not_installed": (
+        "Установка приложения на этом портале не завершена. Удалите приложение и установите его снова.",
+        "The installation on this portal was not finished. Remove the application and install it again.",
+    ),
+    "e_b24_off": (
+        "Приложение для Битрикс24 здесь не настроено.",
+        "The Bitrix24 application is not set up here.",
+    ),
+    "b24_title": ("Al-Nuzum в вашем Битрикс24", "Al-Nuzum in your Bitrix24"),
+    "b24_lead": (
+        "Портал {portal} подключён к открытым решениям Al-Nuzum. Решения пишут в CRM с вашими правами: "
+        "что вам не разрешено в Битрикс24, им тоже не разрешено. Подключение живёт в этом окне портала "
+        "и стирается, когда приложение удаляют с портала.",
+        "Portal {portal} is connected to the open solutions of Al-Nuzum. They write into the CRM with your "
+        "own rights: what Bitrix24 does not allow you, it does not allow them. The connection lives in this "
+        "window of the portal and is erased when the application is removed from the portal.",
+    ),
+    "b24_pick": ("Выберите решение", "Pick a solution"),
+    "b24_conn": ("Подключение и журнал записей", "The connection and its journal"),
+    "b24_about": (
+        "Эта страница открывается внутри Битрикс24: установите приложение Al-Nuzum из Маркета Битрикс24 и "
+        "откройте его из меню портала. Без приложения CRM подключается входящим вебхуком на главной.",
+        "This page opens inside Bitrix24: install the Al-Nuzum application from the Bitrix24 Market and "
+        "open it from the portal's menu. Without the application, connect the CRM by an inbound webhook "
+        "on the home page.",
+    ),
+    "b24_nocookie_t": ("Браузер не хранит cookie во фрейме", "The browser keeps no cookies in frames"),
+    "b24_nocookie": (
+        "Ваш браузер не сохраняет cookie внутри окна портала, поэтому решение не узнает подключение. "
+        "Откройте решения в отдельной вкладке и подключите Битрикс24 входящим вебхуком.",
+        "Your browser keeps no cookies inside the portal's window, so the solution would not know the "
+        "connection. Open the solutions in a tab of their own and connect Bitrix24 by an inbound webhook.",
+    ),
+    "b24_new_tab": ("Открыть в отдельной вкладке", "Open in a new tab"),
+    "b24_other_crm": (
+        "Внутри Битрикс24 решения работают с порталом {portal}. Другую CRM подключите в отдельной вкладке: "
+        "окно её входа не открывается внутри портала, а подключение там будет своё, отдельное от портала.",
+        "Inside Bitrix24 the solutions work with portal {portal}. Connect another CRM in a tab of its own: "
+        "its sign-in window does not open inside the portal, and the connection there is a separate one.",
+    ),
+    # footer: documents and support
+    "f_privacy": ("Политика конфиденциальности", "Privacy policy"),
+    "f_license": ("Лицензионное соглашение", "License agreement"),
+    "f_support": ("Поддержка", "Support"),
 }
 
 CRM_NAMES: dict[str, tuple[str, str]] = {

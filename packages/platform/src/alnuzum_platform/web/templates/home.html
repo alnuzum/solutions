@@ -6,6 +6,13 @@
 
 <div class="grid">
  <section class="side">
+  {% if frame %}
+  <div class="plate" id="connect" data-frame>
+    <h2><svg class="ic" aria-hidden="true"><use href="#c-bitrix24"/></svg>{{ t.crm_bitrix24 }}</h2>
+    <p>{{ t.b24_other_crm.format(portal=frame) }}</p>
+    <a class="btn ghost" href="/{{ lang }}" target="_blank" rel="noopener">{{ t.b24_new_tab }}<svg class="ic" aria-hidden="true"><use href="#i-ext"/></svg></a>
+  </div>
+  {% else %}
   <nav class="tabs" aria-label="{{ t.pick }}">
     {% for k in crms %}<a href="/{{ lang }}/connect/{{ k }}"{% if k == crm %} aria-current="page"{% endif %}><svg class="ic" aria-hidden="true"><use href="#c-{{ k }}"/></svg>{{ t['crm_' ~ k] }}</a>{% endfor %}
   </nav>
@@ -45,6 +52,7 @@
       <small><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>{{ t.odoo_hint }}</small>
     {% endif %}
   </div>
+  {% endif %}
  </section>
 
  <section class="card">

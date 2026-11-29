@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}{{ t.b24_nocookie_t }}{% endblock %}
+{% block body %}
+<div class="head"><div><h1>{{ t.b24_nocookie_t }}</h1><p>{{ t.b24_nocookie }}</p></div></div>
+<p><a class="btn" href="/{{ lang }}/{{ slug }}" target="_blank" rel="noopener">{{ t.b24_new_tab }}<svg class="ic" aria-hidden="true"><use href="#i-ext"/></svg></a></p>
+{% endblock %}

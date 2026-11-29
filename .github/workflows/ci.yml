@@ -166,6 +166,8 @@ jobs:
           KOMMO_CLIENT_SECRET: ${{ secrets.KOMMO_CLIENT_SECRET }}
           ZOHO_CLIENT_ID: ${{ vars.ZOHO_CLIENT_ID }}
           ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
+          BITRIX24_CLIENT_ID: ${{ secrets.BITRIX24_CLIENT_ID }}
+          BITRIX24_CLIENT_SECRET: ${{ secrets.BITRIX24_CLIENT_SECRET }}
           QUOTA_WRITES_PER_DAY: ${{ vars.QUOTA_WRITES_PER_DAY }}
           ANTHROPIC_OAUTH_TOKEN: ${{ secrets.ANTHROPIC_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -227,6 +229,8 @@ jobs:
           KOMMO_CLIENT_SECRET: ${{ secrets.KOMMO_CLIENT_SECRET }}
           ZOHO_CLIENT_ID: ${{ vars.ZOHO_CLIENT_ID }}
           ZOHO_CLIENT_SECRET: ${{ secrets.ZOHO_CLIENT_SECRET }}
+          BITRIX24_CLIENT_ID: ${{ secrets.BITRIX24_CLIENT_ID }}
+          BITRIX24_CLIENT_SECRET: ${{ secrets.BITRIX24_CLIENT_SECRET }}
           QUOTA_WRITES_PER_DAY: ${{ vars.QUOTA_WRITES_PER_DAY }}
           ANTHROPIC_OAUTH_TOKEN: ${{ secrets.ANTHROPIC_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

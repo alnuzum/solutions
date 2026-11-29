@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}{{ t.f_license }}{% endblock %}
+{% block body %}
+<article class="doc">
+{% if lang == "ru" %}
+<h1>Лицензионное соглашение</h1>
+<p class="muted">Бесплатное приложение «Al-Nuzum» для Битрикс24 и открытые решения Al-Nuzum (apps.alnuzum.com). Редакция от 29 ноября 2026 года.</p>
+<h2>1. Стороны</h2>
+<p>Правообладатель: ООО «QUASAR79» (QUASAR79 MChJ), ИНН 311190614, Республика Узбекистан, юридический адрес: Uzbekistan, Toshkent shahri, Yakkasaroy tumani, BELARIQ MFY, BAXODIR KO'CHASI, 88A-UY, <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>; правообладатель — фактический владелец приложения. Пользователь: тот, кто устанавливает приложение на портал Битрикс24, открывает его или пользуется сервисом apps.alnuzum.com. Приложение из Маркета Битрикс24 устанавливается только после согласия с этим соглашением; работа с сервисом apps.alnuzum.com тоже означает согласие с ним.</p>
+<h2>2. Что предоставляется</h2>
+<p>Правообладатель бесплатно даёт право пользоваться приложением и сервисом для своих задач, без ограничения срока и территории. Платы за приложение, подписки и встроенных покупок нет. Код сервиса открыт под лицензией MIT (<a href="https://github.com/alnuzum/solutions">github.com/alnuzum/solutions</a>); это соглашение не сужает прав, которые даёт лицензия MIT.</p>
+<h2>3. Что делает приложение</h2>
+<p>Приложение подключает портал Битрикс24 к открытым решениям Al-Nuzum и открывает их внутри портала. Решения читают и записывают данные CRM портала (сделки, контакты, компании, товары, дела) с правами сотрудника, который открыл приложение. Права приложения: <code>crm</code>, <code>catalog</code>, <code>user_brief</code>. Сервис ограничивает число записей в CRM в сутки.</p>
+<h2>4. Чего делать нельзя</h2>
+<ul>
+<li>пытаться получить доступ к чужим подключениям и данным;</li>
+<li>обходить лимиты сервиса и мешать его работе;</li>
+<li>пользоваться приложением для действий, запрещённых законом.</li>
+</ul>
+<h2>5. Как есть</h2>
+<p>Приложение и сервис предоставляются «как есть». Правообладатель не гарантирует, что они подойдут для конкретной задачи и будут работать без перерывов и ошибок, и не отвечает за убытки от их использования в пределах, которые допускает закон. Проверяйте то, что решения записали в CRM.</p>
+<h2>6. Ответственность и поддержка</h2>
+<p>За приложение, его работу и соответствие описанию, поддержку пользователей, а также за претензии пользователей и третьих лиц отвечает только правообладатель. ООО «1С-Битрикс» не является стороной этого соглашения, не оказывает поддержку по приложению и не даёт по нему гарантий. Поддержка оказывается весь срок использования приложения, контакты — на странице <a href="/ru/support">поддержки</a>.</p>
+<h2>7. Данные</h2>
+<p>Что сервис хранит, сколько и как стирает, описано в <a href="/ru/legal/privacy">политике конфиденциальности</a>.</p>
+<h2>8. Прекращение</h2>
+<p>Пользователь прекращает пользование, когда удаляет приложение с портала или отключает CRM на странице подключения; что при этом удаляется, сказано в политике конфиденциальности. Правообладатель может изменить сервис или прекратить его работу; новая редакция соглашения публикуется на этой странице с датой.</p>
+<h2>9. Право и связь</h2>
+<p>К соглашению применяется право Республики Узбекистан. Вопросы и претензии: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>.</p>
+{% else %}
+<h1>License agreement</h1>
+<p class="muted">The free Al-Nuzum application for Bitrix24 and the open solutions of Al-Nuzum (apps.alnuzum.com). Version of 29 November 2026.</p>
+<h2>1. Parties</h2>
+<p>Right holder: QUASAR79 LLC (QUASAR79 MChJ), taxpayer number 311190614, Republic of Uzbekistan, registered address: Uzbekistan, Toshkent shahri, Yakkasaroy tumani, BELARIQ MFY, BAXODIR KO'CHASI, 88A-UY, <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>; the right holder is the actual owner of the application. User: whoever installs the application on a Bitrix24 portal, opens it or uses the apps.alnuzum.com service. The application is installed from the Bitrix24 Market only after accepting this agreement; using the apps.alnuzum.com service also means accepting it.</p>
+<h2>2. What is granted</h2>
+<p>The right holder grants, free of charge, the right to use the application and the service for one's own tasks, without limits of time or territory. There is no fee for the application, no subscription and no in-app purchase. The code of the service is open under the MIT license (<a href="https://github.com/alnuzum/solutions">github.com/alnuzum/solutions</a>); this agreement does not narrow the rights the MIT license gives.</p>
+<h2>3. What the application does</h2>
+<p>The application connects a Bitrix24 portal to the open solutions of Al-Nuzum and opens them inside the portal. The solutions read and write the portal's CRM data (deals, contacts, companies, products, to-dos) with the rights of the employee who opened the application. Rights of the application: <code>crm</code>, <code>catalog</code>, <code>user_brief</code>. The service limits the number of CRM writes per day.</p>
+<h2>4. What is not allowed</h2>
+<ul>
+<li>trying to reach other people's connections and data;</li>
+<li>getting round the service's limits or disrupting it;</li>
+<li>using the application for anything the law forbids.</li>
+</ul>
+<h2>5. As is</h2>
+<p>The application and the service are provided "as is". The right holder does not warrant that they fit a particular task or work without interruptions and errors, and is not liable for losses from their use to the extent the law allows. Check what the solutions wrote into the CRM.</p>
+<h2>6. Liability and support</h2>
+<p>Only the right holder is responsible for the application, its working and matching its description, support of its users, and claims of users and third parties. 1C-Bitrix LLC is not a party to this agreement, provides no support for the application and gives no warranties for it. Support is given for the whole time the application is used; the contacts are on the <a href="/en/support">support</a> page.</p>
+<h2>7. Data</h2>
+<p>What the service keeps, for how long and how it erases it is described in the <a href="/en/legal/privacy">privacy policy</a>.</p>
+<h2>8. Ending</h2>
+<p>The user stops using the application by removing it from the portal or disconnecting the CRM on the connection's page; what is deleted then is said in the privacy policy. The right holder may change the service or stop it; a new version of this agreement is published on this page with its date.</p>
+<h2>9. Law and contact</h2>
+<p>The agreement is governed by the law of the Republic of Uzbekistan. Questions and claims: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>.</p>
+{% endif %}
+</article>
+{% endblock %}

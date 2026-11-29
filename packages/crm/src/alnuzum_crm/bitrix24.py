@@ -1,4 +1,4 @@
-"""Bitrix24 (cloud) through an inbound webhook.
+"""Bitrix24 (cloud) through an inbound webhook or the OAuth tokens of our Market application.
 
 What differs from other CRMs, checked live:
 - the INN lives in a requisite (``crm.requisite``, preset "Organisation") of the company;
@@ -10,7 +10,9 @@ What differs from other CRMs, checked live:
   tasks of the Tasks module without the extra task scope;
 - the portal allows about two requests a second and answers 503 ``QUERY_LIMIT_EXCEEDED``.
 
-The webhook URL is a secret (the token is in the path): it never appears in errors or logs.
+The webhook URL is a secret (the token is in the path): it never appears in errors or logs. Through the
+application the same methods go to ``https://<portal>/rest/<method>.json`` with the access token in the
+body (never in the address), and a token the portal calls expired is refreshed once and the call repeated.
 """
 
 import base64
@@ -53,6 +55,7 @@ from alnuzum_crm.errors import (
     CrmValidationError,
 )
 from alnuzum_crm.http import HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.tokens import TokenSource
 from alnuzum_crm.types import (
     AccountInfo,
     ClientTask,
@@ -99,6 +102,7 @@ CLOUD_SUFFIXES = (
     ".bitrix24.co",
     ".bitrix24.com.br",
     ".bitrix24.com.tr",
+    ".bitrix24.uz",
 )
 _PORTAL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _PATH = re.compile(r"^/rest/(\d{1,10})/([A-Za-z0-9]{8,64})/?$")
@@ -110,19 +114,28 @@ SCOPE_CODES = frozenset(
 )
 
 
+def portal_host(raw: str) -> str:
+    """The host of a cloud portal ("acme.bitrix24.kz"), lower case; ValueError for anything else. A portal
+    name (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server
+    sends anything to it."""
+    host = raw.strip().lower().rstrip(".")
+    suffix = next((s for s in CLOUD_SUFFIXES if host.endswith(s)), None)
+    # fullmatch: "$" of a pattern also matches before a final newline
+    if suffix is None or not _PORTAL.fullmatch(host[: -len(suffix)]):
+        raise ValueError("not a Bitrix24 cloud portal")
+    return host
+
+
 def parse_webhook(url: str) -> tuple[str, str]:
     """ "https://portal.bitrix24.ru/rest/1/token/" → (host, base URL without the trailing slash).
 
     Only https on the default port, a cloud Bitrix24 host and the inbound-webhook path pass."""
     parts = urlsplit(url.strip())
-    host = (parts.hostname or "").lower().rstrip(".")
     if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
         raise ValueError("a Bitrix24 webhook is an https address")
     if parts.query or parts.fragment:
         raise ValueError("a Bitrix24 webhook has no query")
-    suffix = next((s for s in CLOUD_SUFFIXES if host.endswith(s)), None)
-    if suffix is None or not _PORTAL.match(host[: -len(suffix)]):
-        raise ValueError("not a Bitrix24 cloud portal")
+    host = portal_host(parts.hostname or "")
     m = _PATH.match(parts.path)
     if not m:
         raise ValueError("not an inbound webhook address (/rest/<user>/<token>/)")
@@ -131,6 +144,20 @@ def parse_webhook(url: str) -> tuple[str, str]:
 
 def _limit_answer(resp: httpx.Response) -> bool:
     return resp.status_code in (429, 503) and "QUERY_LIMIT_EXCEEDED" in resp.text
+
+
+#: what a portal answers about an application token it no longer takes: refresh once and repeat
+TOKEN_REFUSED = frozenset({"expired_token", "invalid_token", "NO_AUTH_FOUND"})
+
+
+def _token_refused(resp: httpx.Response) -> bool:
+    if resp.status_code != 401:
+        return False
+    try:
+        data = resp.json()
+    except ValueError:
+        return False
+    return isinstance(data, dict) and str(data.get("error", "")) in TOKEN_REFUSED
 
 
 def _dt(value: Any) -> datetime | None:
@@ -184,14 +211,26 @@ class Bitrix24(CRM):
 
     def __init__(
         self,
-        webhook_url: str,
+        webhook_url: str | None = None,
         *,
+        portal: str | None = None,
+        tokens: TokenSource | None = None,
         rate: float = 2,
         retry: RetryPolicy | None = None,
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.host, self._base = parse_webhook(webhook_url)
+        """Either an inbound ``webhook_url``, or a cloud ``portal`` host and the ``tokens`` of our
+        application installed there."""
+        self._tokens: TokenSource | None = None
+        if webhook_url is not None and portal is None and tokens is None:
+            self.host, self._base = parse_webhook(webhook_url)
+        elif webhook_url is None and portal is not None and tokens is not None:
+            self.host = portal_host(portal)
+            self._base = f"https://{self.host}/rest"
+            self._tokens = tokens
+        else:
+            raise ValueError("a Bitrix24 adapter takes a webhook address or a portal with tokens")
         # httpx logs every request URL at INFO, and this URL holds the token
         logging.getLogger("httpx").setLevel(
             max(logging.getLogger("httpx").getEffectiveLevel(), logging.WARNING)
@@ -224,10 +263,22 @@ class Bitrix24(CRM):
         """One REST method; the whole answer (``result``, ``total``, ``next``)."""
         if not re.fullmatch(r"[a-z0-9_.]+", method):
             raise ValueError("not a REST method name")
-        resp = await self._core.send(
-            "POST", f"{self._base}/{method}.json", json=params or {}, retry_if=_limit_answer
-        )
+        if self._tokens is None:
+            resp = await self._core.send(
+                "POST", f"{self._base}/{method}.json", json=params or {}, retry_if=_limit_answer
+            )
+            return self._parse(method, resp)
+        token = await self._tokens.token()
+        resp = await self._send_with(method, params, token)
+        if _token_refused(resp):
+            resp = await self._send_with(method, params, await self._tokens.refresh(token))
         return self._parse(method, resp)
+
+    async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
+        # the token goes in the body: an address may reach a log, a body never does
+        body = dict(params or {})
+        body["auth"] = token
+        return await self._core.send("POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer)
 
     def _parse(self, method: str, resp: httpx.Response) -> dict[str, Any]:
         crm, status = self.kind.value, resp.status_code

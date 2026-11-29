@@ -95,3 +95,16 @@ class CrmWrite(Base):
     ok: Mapped[bool | None] = mapped_column(Boolean)
     error: Mapped[str | None] = mapped_column(String(60))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Bitrix24Install(Base):
+    """A portal where our Bitrix24 application is installed. Only a hash of the application token is kept:
+    the portal sends that token with every event, so the hash tells its events from anybody else's. No
+    token of the installing administrator is stored."""
+
+    __tablename__ = "bitrix24_installs"
+
+    member_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    portal: Mapped[str] = mapped_column(String(255))
+    app_token_hash: Mapped[str] = mapped_column(String(64))
+    installed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
