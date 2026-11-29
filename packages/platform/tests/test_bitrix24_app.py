@@ -224,6 +224,32 @@ async def test_events_come_as_json_too_and_junk_is_refused(
     assert (await client.post("/hooks/bitrix24/events", data={"event": "ONCRMDEALADD"})).status_code == 200
 
 
+async def test_the_installation_step_in_the_frame_only_finishes_the_installation(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """The Market opens the installation address in the portal's frame: the page calls the portal's library
+    and nothing else, framed by that portal only; a request that does not name a cloud portal gets none."""
+    form = {"AUTH_ID": "AT-x", "REFRESH_ID": net.issue(A), "member_id": MEMBER[A], "status": "L"}
+    step = await frame(app).post(f"/hooks/bitrix24/events?DOMAIN={A}&PROTOCOL=1&LANG=ru&APP_SID=s", data=form)
+    assert step.status_code == 200 and step.headers["content-type"].startswith("text/html")
+    csp = step.headers["content-security-policy"]
+    assert f"frame-ancestors https://{A};" in csp
+    assert "script-src https://api.bitrix24.com/api/v1/ 'self'" in csp
+    assert "x-frame-options" not in step.headers and "set-cookie" not in step.headers
+    assert '<script src="/static/b24-install.js"></script>' in step.text
+    assert (await hook(app).get("/static/b24-install.js")).text.count("installFinish") == 1
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert net.bound == []
+    for query, headers in (
+        ("DOMAIN=evil.example.com", {}),
+        (f"DOMAIN={A}", {"origin": "https://evil.example.com"}),
+    ):
+        refused = await frame(app).post(f"/hooks/bitrix24/events?{query}", data=form, headers=headers)
+        assert refused.text == "ok" and refused.headers["x-frame-options"] == "DENY"
+    top = await hook(app).post(f"/hooks/bitrix24/events?DOMAIN={A}", data=form)
+    assert top.text == "ok" and "script-src" not in top.headers["content-security-policy"]
+
+
 async def test_removal_deletes_all_the_portal_keeps_and_only_with_its_token(
     app: FastAPI, net: B24Net, engine: AsyncEngine
 ) -> None:

@@ -80,6 +80,10 @@ async def event_fields(request: Request) -> dict[str, str]:
     return out
 
 
+# the portal's own JavaScript library: the installation step calls its installFinish
+BX24_LIBRARY = "https://api.bitrix24.com/api/v1/"
+
+
 def portal_lang(value: str | None) -> str:
     return "ru" if (value or "ru").lower() in RU_PORTAL_LANGS else "en"
 
@@ -139,12 +143,32 @@ def build_bitrix24_router(
         gone = await store.record_install(grant.member_id, grant.portal, app_token, refs)
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
+    def install_step(request: Request) -> Response | None:
+        """The portal also opens this address in its frame once, as the installation step of the Market
+        application: the page only tells the portal's library that the installation is finished, and the
+        portal then posts ``ONAPPINSTALL`` here, which proves everything itself. Nothing is read or kept."""
+        if request.headers.get("sec-fetch-dest") != "iframe":
+            return None
+        try:
+            portal = portal_host(str(request.query_params.get("DOMAIN", "")))
+        except ValueError:
+            return None
+        origin = request.headers.get("origin")
+        if origin is not None and origin != f"https://{portal}":
+            return None
+        request.state.frame, request.state.scripts = portal, (BX24_LIBRARY, "'self'")
+        lang = portal_lang(request.query_params.get("LANG"))
+        return page(request, "b24_install.html", lang, lib=BX24_LIBRARY)
+
     @router.post("/hooks/bitrix24/events")
-    async def events(request: Request) -> PlainTextResponse:
+    async def events(request: Request) -> Response:
         """Events of portals where the application is installed. Always 200 for what the portal may send
         (it would retry); nothing changes unless the request proves its portal."""
         p = await event_fields(request)
         event = p.get("event", "").upper()
+        if not event and (step := install_step(request)) is not None:
+            log.info("bitrix24 install step shown")
+            return step
         store = store_of(request)
         result = "ignored"
         if event == "ONAPPINSTALL" and connectors.bitrix24_app_on():
