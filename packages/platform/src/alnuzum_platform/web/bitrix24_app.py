@@ -19,8 +19,10 @@ The page then gives the frame a session of its own (``security``) that holds thi
 the user's tokens, so the solutions write with the user's own rights in the portal.
 """
 
+import asyncio
 import json
 import logging
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
@@ -83,9 +85,26 @@ async def event_fields(request: Request) -> dict[str, str]:
 # the portal's own JavaScript library: the installation step calls its installFinish
 BX24_LIBRARY = "https://api.bitrix24.com/api/v1/"
 
+# after the installation step's installFinish the portal opens the application page at once, and its
+# ONAPPINSTALL may reach us a moment later: the first opening waits that long for the installation
+INSTALL_WAIT = 25.0
+INSTALL_POLL = 0.5
+
 
 def portal_lang(value: str | None) -> str:
     return "ru" if (value or "ru").lower() in RU_PORTAL_LANGS else "en"
+
+
+async def installed_soon(store: ConnectionStore, member_id: str) -> str | None:
+    """The portal host of the installation, waiting up to ``INSTALL_WAIT`` seconds for its ONAPPINSTALL: the
+    portal opens the application page right after the installation step, and the event may come later."""
+    # a poll of the database: the event may come to another worker process
+    deadline = time.monotonic() + INSTALL_WAIT
+    while True:
+        portal = await store.installed(member_id)
+        if portal is not None or time.monotonic() >= deadline:
+            return portal
+        await asyncio.sleep(INSTALL_POLL)
 
 
 def build_bitrix24_router(
@@ -224,7 +243,7 @@ def build_bitrix24_router(
         member = form.get("member_id")
         if grant.portal != portal or (isinstance(member, str) and member and member != grant.member_id):
             raise PageError(403, "e_b24_t", "e_b24_open", lang)
-        if await store_of(request).installed(grant.member_id) is None:
+        if await installed_soon(store_of(request), grant.member_id) is None:
             raise PageError(409, "e_b24_t", "e_b24_not_installed", lang)
         return portal, grant
 
