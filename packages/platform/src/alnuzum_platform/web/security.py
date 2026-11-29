@@ -152,13 +152,15 @@ class RateLimiter:
         return True
 
 
-def content_security_policy(frame: str | None = None) -> str:
+def content_security_policy(frame: str | None = None, scripts: tuple[str, ...] = ()) -> str:
     """No script at all: every page works with plain links and forms. ``frame``: the one portal that may
-    show the page in its frame (the session's portal); nobody else may."""
+    show the page in its frame (the session's portal); nobody else may. ``scripts``: the sources of the one
+    page that needs a script (the Bitrix24 installation step, which must call the portal's own library)."""
     ancestors = f"https://{frame}" if frame else "'none'"
     return "; ".join(
         (
             "default-src 'none'",
+            *((f"script-src {' '.join(scripts)}",) if scripts else ()),
             "style-src 'self'",
             "font-src 'self'",
             "img-src 'self' data:",
@@ -202,6 +204,7 @@ def make_middleware(
         # page that has just verified the portal) and the session it issues the frame cookie for
         request.state.frame = None
         request.state.issue_frame = None
+        request.state.scripts = ()
         framed = False
         if sessions is not None:
             request.state.sid = sessions.verify(request.cookies.get(sessions.cookie))
@@ -222,7 +225,9 @@ def make_middleware(
         elif sessions is not None and request.state.sid and (request.state.issue_cookie or is_page):
             sessions.set_cookie(response, request.state.sid)
         if request.state.frame:
-            response.headers["Content-Security-Policy"] = content_security_policy(request.state.frame)
+            response.headers["Content-Security-Policy"] = content_security_policy(
+                request.state.frame, request.state.scripts
+            )
         for name, value in SECURITY_HEADERS.items():
             if name == "X-Frame-Options" and request.state.frame:
                 continue  # frame-ancestors names the portal; X-Frame-Options cannot name one

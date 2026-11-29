@@ -80,6 +80,10 @@ async def event_fields(request: Request) -> dict[str, str]:
     return out
 
 
+# the portal's own JavaScript library: the installation step calls its installFinish
+BX24_LIBRARY = "https://api.bitrix24.com/api/v1/"
+
+
 def portal_lang(value: str | None) -> str:
     return "ru" if (value or "ru").lower() in RU_PORTAL_LANGS else "en"
 
@@ -139,12 +143,51 @@ def build_bitrix24_router(
         gone = await store.record_install(grant.member_id, grant.portal, app_token, refs)
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
+    async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
+        """The portal also opens this address in its frame once, as the installation step of the Market
+        application. A portal binds ``ONAPPINSTALL`` by itself only for an application without that step, so
+        the step binds it here with the installing user's token (proven at the token server like an opening
+        of the application page), and the page tells the portal's library that the installation is
+        finished: the portal then posts ``ONAPPINSTALL``, which proves everything itself. Nothing is kept."""
+        if request.headers.get("sec-fetch-dest") != "iframe":
+            return None
+        try:
+            portal = portal_host(str(request.query_params.get("DOMAIN", "")))
+        except ValueError:
+            return None
+        origin = request.headers.get("origin")
+        if origin is not None and origin != f"https://{portal}":
+            return None
+        lang = portal_lang(request.query_params.get("LANG"))
+        request.state.frame = portal
+        refresh = form.get("REFRESH_ID", "")
+        if not refresh or not connectors.bitrix24_app_on():
+            raise PageError(403, "e_b24_t", "e_b24_open", lang)
+        try:
+            grant = await connectors.bitrix24_grant(refresh)
+        except CrmAuthError:
+            raise PageError(403, "e_b24_t", "e_b24_open", lang) from None
+        except CrmError:
+            raise PageError(503, "e_b24_t", "e_unreachable", lang) from None
+        member = form.get("member_id", "")
+        if grant.portal != portal or (member and member != grant.member_id):
+            raise PageError(403, "e_b24_t", "e_b24_open", lang)
+        try:
+            await connectors.bitrix24_bind_install(grant)
+        except CrmError:
+            raise PageError(503, "e_b24_t", "e_unreachable", lang) from None
+        request.state.scripts = (BX24_LIBRARY, "'self'")
+        return page(request, "b24_install.html", lang, lib=BX24_LIBRARY)
+
     @router.post("/hooks/bitrix24/events")
-    async def events(request: Request) -> PlainTextResponse:
+    async def events(request: Request) -> Response:
         """Events of portals where the application is installed. Always 200 for what the portal may send
         (it would retry); nothing changes unless the request proves its portal."""
         p = await event_fields(request)
         event = p.get("event", "").upper()
+        if not event and (step := await install_step(request, p)) is not None:
+            log.info("bitrix24 install step shown")
+            return step
         store = store_of(request)
         result = "ignored"
         if event == "ONAPPINSTALL" and connectors.bitrix24_app_on():

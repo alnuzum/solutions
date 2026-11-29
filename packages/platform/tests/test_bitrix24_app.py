@@ -224,6 +224,59 @@ async def test_events_come_as_json_too_and_junk_is_refused(
     assert (await client.post("/hooks/bitrix24/events", data={"event": "ONCRMDEALADD"})).status_code == 200
 
 
+async def test_the_installation_step_binds_the_installation_event_and_finishes(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """The Market opens the installation address in the portal's frame. The step proves its portal at the token
+    server, asks the portal for ``ONAPPINSTALL`` (a portal binds it by itself only without the step) and
+    gives a page that calls the portal's installFinish, framed by that portal only. Nothing is kept: the
+    installation counts when ``ONAPPINSTALL`` comes and proves itself."""
+    url = f"/hooks/bitrix24/events?DOMAIN={A}&PROTOCOL=1&LANG=ru&APP_SID=s"
+    form = {"AUTH_ID": "AT-x", "REFRESH_ID": net.issue(A), "member_id": MEMBER[A], "status": "L"}
+    step = await frame(app).post(url, data=form)
+    assert step.status_code == 200 and step.headers["content-type"].startswith("text/html")
+    csp = step.headers["content-security-policy"]
+    assert f"frame-ancestors https://{A};" in csp
+    assert "script-src https://api.bitrix24.com/api/v1/ 'self'" in csp
+    assert "x-frame-options" not in step.headers and "set-cookie" not in step.headers
+    assert '<script src="/static/b24-install.js"></script>' in step.text
+    assert (await hook(app).get("/static/b24-install.js")).text.count("installFinish") == 1
+    assert [b["event"] for b in net.bound] == ["ONAPPINSTALL"]
+    assert net.bound[0]["handler"].endswith("/hooks/bitrix24/events")
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    # the event the step asked for makes the installation
+    assert (await install(app, net)).status_code == 200
+    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
+
+
+async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing(
+    app: FastAPI, net: B24Net
+) -> None:
+    url = f"/hooks/bitrix24/events?DOMAIN={A}"
+    good = {"REFRESH_ID": net.issue(A), "member_id": MEMBER[A]}
+    for query, form, headers in (
+        ("DOMAIN=evil.example.com", good, {}),
+        (f"DOMAIN={A}", good, {"origin": "https://evil.example.com"}),
+    ):
+        refused = await frame(app).post(f"/hooks/bitrix24/events?{query}", data=form, headers=headers)
+        assert refused.text == "ok" and refused.headers["x-frame-options"] == "DENY"
+    top = await hook(app).post(url, data=good)
+    assert top.text == "ok" and "script-src" not in top.headers["content-security-policy"]
+    for form in (
+        {"member_id": MEMBER[A]},  # no token
+        {"REFRESH_ID": "RT-forged", "member_id": MEMBER[A]},  # the token server does not know it
+        {"REFRESH_ID": net.issue(B), "member_id": MEMBER[B]},  # another portal's token
+        {"REFRESH_ID": net.issue(A), "member_id": MEMBER[B]},  # another portal's member
+    ):
+        step = await frame(app).post(url, data=form)
+        assert (
+            step.status_code == 403
+            and "installFinish" not in step.text
+            and "script-src" not in (step.headers["content-security-policy"])
+        )
+    assert net.bound == []
+
+
 async def test_removal_deletes_all_the_portal_keeps_and_only_with_its_token(
     app: FastAPI, net: B24Net, engine: AsyncEngine
 ) -> None:
