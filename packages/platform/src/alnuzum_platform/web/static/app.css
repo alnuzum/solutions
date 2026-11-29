@@ -130,3 +130,12 @@ span.deal.muted{font-size:20px}
   .btn{width:100%}
   .out{grid-template-columns:1fr}
 }
+
+/* documents and the footer that links them on every page */
+.doc{max-width:46rem;line-height:1.55}
+.doc h2{font-size:1.05rem;margin:1.6rem 0 .4rem}
+.doc ul{padding-left:1.2rem}
+.doc code{font-family:"JetBrains Mono",monospace;font-size:.9em}
+.foot{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;margin:3rem 0 1.4rem;font-size:.86rem}
+.foot a{color:inherit;opacity:.7}
+.foot a:hover{opacity:1}

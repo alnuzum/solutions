@@ -54,6 +54,7 @@ _LANG_OF = {code: code for code in LANGS}
 
 
 HOOK_BODY_LIMIT = 64 * 1024
+LEGAL = {"privacy": "legal_privacy.html", "license": "legal_license.html"}
 
 
 class HookRefused(Exception):
@@ -214,6 +215,18 @@ def build_router(
     @router.get("/{lang}")
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await home(request, _lang(lang), CrmKind.AMOCRM)
+
+    @router.get("/{lang}/legal/{doc}")
+    async def legal(request: Request, lang: str, doc: str) -> HTMLResponse:
+        """The privacy policy and the license agreement of the service and the Bitrix24 application."""
+        lang = _lang(lang)
+        if doc not in LEGAL:
+            raise PageError(404, "e_404_t", "e_404", lang)
+        return page(request, LEGAL[doc], lang)
+
+    @router.get("/{lang}/support")
+    async def support(request: Request, lang: str) -> HTMLResponse:
+        return page(request, "support.html", _lang(lang))
 
     @router.get("/{lang}/connect/{crm}")
     async def connect_page(request: Request, lang: str, crm: str) -> HTMLResponse:

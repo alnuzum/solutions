@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ t.f_privacy }}{% endblock %}
+{% block body %}
+<article class="doc">
+{% if lang == "ru" %}
+<h1>Политика конфиденциальности</h1>
+<p class="muted">Открытые решения Al-Nuzum (apps.alnuzum.com) и приложение «Al-Nuzum» для Битрикс24. Редакция от 29 ноября 2026 года.</p>
+<h2>Кто обрабатывает данные</h2>
+<p>Сервис принадлежит ООО «QUASAR79» (QUASAR79 MChJ), ИНН 311190614, Республика Узбекистан, юридический адрес: Uzbekistan, Toshkent shahri, Yakkasaroy tumani, BELARIQ MFY, BAXODIR KO'CHASI, 88A-UY. Оператор персональных данных — эта компания. Связь: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>. Код сервиса открыт: <a href="https://github.com/alnuzum/solutions">github.com/alnuzum/solutions</a>, всё сказанное ниже можно проверить по нему.</p>
+<h2>Зачем</h2>
+<p>Данные обрабатываются только для того, чтобы решения работали: подключиться к вашей CRM, прочитать то, что вы дали решению, и записать результат в CRM; а также чтобы держать суточные лимиты и находить ошибки сервиса. Данные не продаются, не передаются для рекламы и не используются для обучения моделей сервисом.</p>
+<h2>Согласие</h2>
+<p>Подключая CRM, устанавливая или открывая приложение, вы соглашаетесь на обработку данных по этой политике. Отозвать согласие можно в любой момент: кнопкой «Отключить» на странице подключения или удалив приложение с портала. Без подключения своей CRM решения можно попробовать на демонстрационных CRM.</p>
+<h2>Регистрации нет</h2>
+<p>Сервис не спрашивает имени, телефона и почты. Браузер получает сессию: случайный номер в подписанном cookie, в базе хранится не он, а его хэш. Cookie живёт 30 дней с последнего посещения. Внутри портала Битрикс24 сессия живёт в отдельном cookie окна этого портала. Других cookie, счётчиков и скриптов аналитики на страницах нет.</p>
+<h2>Подключение CRM</h2>
+<p>Чтобы обращаться к вашей CRM, сервис хранит её адрес и ключи доступа: токены OAuth, адрес входящего вебхука или ключ API. Ключи зашифрованы AES-256-GCM, шифротекст привязан к своей записи, ключи шифрования лежат вне базы. Ключи стираются:</p>
+<ul>
+<li>сразу, кнопкой «Отключить» на странице подключения;</li>
+<li>через 30 дней, если сессия за это время не открывала страниц сервиса;</li>
+<li>когда приложение Al-Nuzum удаляют с портала Битрикс24: у всех подключений, которые приложение сделало на этом портале.</li>
+</ul>
+<p>После стирания остаётся запись подключения без ключей: какая CRM, её адрес и название, время. О записях в CRM ведётся журнал: действие, номер и ссылка записи в CRM, результат и короткий код ошибки, без значений полей. Журнал хранится вместе с записью подключения.</p>
+<h2>Приложение для Битрикс24</h2>
+<p>Приложение просит права <code>crm</code>, <code>catalog</code> и <code>user_brief</code>. При установке сервис сохраняет идентификатор портала (<code>member_id</code>), его адрес и хэш токена приложения: по нему сервис узнаёт события этого портала. Токены администратора, который установил приложение, нужны один раз, чтобы подписаться на событие удаления, и не сохраняются.</p>
+<p>Когда сотрудник открывает приложение, сервис сохраняет его токены (зашифрованными, как выше) и номер пользователя портала. Решения пишут в CRM с правами этого сотрудника. Когда приложение удаляют с портала, удаляются все данные этого портала: подключения, сделанные приложением, их ключи и журнал записей, всё, что решения хранили для этих подключений, и запись об установке.</p>
+<h2>Документы, письма и голос</h2>
+<p>Решения читают то, что вы им даёте: заявки, голосовые заметки, договоры, письма и данные вашей CRM. Загруженные файлы и аудио не сохраняются. То, что из них прочитано, и результат хранятся 24 часа и стираются автоматически или сразу вашей кнопкой; тексты договоров, писем и найденные клиенты хранятся зашифрованными. Эталон договора и правила разбора писем, которые вы задали для своей CRM, хранятся без срока; эталон договора удаляется на странице решения.</p>
+<p>Для суточных лимитов вместе с запуском решения хранятся хэш сессии и IP-адрес (для IPv6 сеть /64). Журналы платных вызовов моделей и задач, поставленных решением «Возврат ушедших клиентов», хранятся 30 дней.</p>
+<h2>Кому передаются данные</h2>
+<ul>
+<li>Чтобы прочитать заявку, договор, письмо или расшифровку заметки, их текст и изображения отправляются в API Anthropic (модели Claude).</li>
+<li>Голосовая заметка отправляется на распознавание в API ElevenLabs.</li>
+<li>Если вы пишете боту решения в Telegram, сообщения идут через Telegram.</li>
+<li>Данные CRM ходят только между сервисом и вашей CRM.</li>
+</ul>
+<p>Сервис работает на сервере DigitalOcean в Нидерландах. Ночная копия базы хранится 14 дней на отдельном сервере резервных копий; ключей шифрования там нет.</p>
+<h2>Защита</h2>
+<p>Страницы и запросы к CRM идут только по HTTPS. Ключи доступа и тексты документов хранятся зашифрованными, ключей шифрования нет ни в базе, ни в её резервных копиях. Сессия хранится в базе только хэшем. Подключение видно только сессии, которая его создала.</p>
+<h2>Журналы сервера</h2>
+<p>Веб-сервер записывает запросы: время, адрес страницы без параметров, IP-адрес и заголовки запроса без cookie и авторизации. Журнал ограничен объёмом (5 файлов по 10 МБ) и перезаписывается. Токены и ключи в журналы не попадают.</p>
+<h2>Как удалить данные</h2>
+<p>Отключите CRM кнопкой «Отключить» или удалите приложение с портала Битрикс24: ключи стираются сразу. Результат решения удаляется кнопкой на его странице. С остальными вопросами пишите на <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>.</p>
+<p>Новая редакция политики публикуется на этой странице с датой.</p>
+{% else %}
+<h1>Privacy policy</h1>
+<p class="muted">The open solutions of Al-Nuzum (apps.alnuzum.com) and the Al-Nuzum application for Bitrix24. Version of 29 November 2026.</p>
+<h2>Who processes the data</h2>
+<p>The service belongs to QUASAR79 LLC (QUASAR79 MChJ), taxpayer number 311190614, Republic of Uzbekistan, registered address: Uzbekistan, Toshkent shahri, Yakkasaroy tumani, BELARIQ MFY, BAXODIR KO'CHASI, 88A-UY. This company is the operator of personal data. Contact: <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>. The code of the service is open: <a href="https://github.com/alnuzum/solutions">github.com/alnuzum/solutions</a>; everything below can be checked against it.</p>
+<h2>Why</h2>
+<p>Data is processed only to make the solutions work: to reach your CRM, read what you gave a solution and write the result into the CRM; and to keep the daily limits and find faults of the service. Data is not sold, not passed on for advertising and not used by the service to train models.</p>
+<h2>Consent</h2>
+<p>By connecting a CRM, installing or opening the application you agree to the processing of data under this policy. You can withdraw the consent at any time: by the "Disconnect" button on the connection's page or by removing the application from the portal. Without connecting your own CRM the solutions can be tried on demo CRMs.</p>
+<h2>No sign-up</h2>
+<p>The service asks for no name, phone or e-mail. A browser gets a session: a random number in a signed cookie; the database keeps a hash of it, not the number. The cookie lasts 30 days from the last visit. Inside a Bitrix24 portal the session lives in a separate cookie of that portal's window. The pages carry no other cookies, counters or analytics scripts.</p>
+<h2>Connecting a CRM</h2>
+<p>To reach your CRM the service keeps its address and access keys: OAuth tokens, an inbound webhook address or an API key. The keys are encrypted with AES-256-GCM, each ciphertext is bound to its record, and the encryption keys live outside the database. The keys are erased:</p>
+<ul>
+<li>at once, by the "Disconnect" button on the connection's page;</li>
+<li>after 30 days in which the session opened no page of the service;</li>
+<li>when the Al-Nuzum application is removed from a Bitrix24 portal: for every connection the application made on that portal.</li>
+</ul>
+<p>After erasure a record of the connection stays without keys: which CRM, its address and name, the times. Writes into the CRM are journalled: the action, the record's number and link in the CRM, the result and a short error code, never field values. The journal stays with the connection's record.</p>
+<h2>The Bitrix24 application</h2>
+<p>The application asks for the rights <code>crm</code>, <code>catalog</code> and <code>user_brief</code>. On installation the service keeps the portal's id (<code>member_id</code>), its address and a hash of the application token, by which it tells this portal's events. The tokens of the administrator who installed the application are used once, to subscribe to the removal event, and are not kept.</p>
+<p>When an employee opens the application, the service keeps their tokens (encrypted as above) and their user number in the portal. The solutions write into the CRM with this employee's rights. When the application is removed from the portal, all data of this portal is deleted: the connections the application made, their keys and journal, all the solutions kept for these connections, and the record of the installation.</p>
+<h2>Documents, letters and voice</h2>
+<p>The solutions read what you give them: orders, voice notes, contracts, letters and the data of your CRM. Uploaded files and audio are not kept. What was read out of them and the result are kept for 24 hours and erased automatically, or at once by your button; texts of contracts and letters and the clients found are kept encrypted. A contract standard and letter routing rules you set for your CRM are kept without a time limit; a contract standard is deleted on the solution's page.</p>
+<p>For daily limits a run of a solution keeps a hash of the session and the IP address (for IPv6 its /64 network). Journals of paid model calls and of the tasks set by the "Win back lapsed clients" solution are kept for 30 days.</p>
+<h2>Who receives data</h2>
+<ul>
+<li>To read an order, a contract, a letter or the transcript of a note, its text and images are sent to the Anthropic API (Claude models).</li>
+<li>A voice note is sent for recognition to the ElevenLabs API.</li>
+<li>When you write to a solution's bot in Telegram, the messages go through Telegram.</li>
+<li>CRM data travels only between the service and your CRM.</li>
+</ul>
+<p>The service runs on a DigitalOcean server in the Netherlands. A nightly copy of the database is kept for 14 days on a separate backup server; the encryption keys are not there.</p>
+<h2>Protection</h2>
+<p>Pages and requests to CRMs go over HTTPS only. Access keys and texts of documents are kept encrypted; the encryption keys are neither in the database nor in its backups. A session is kept in the database only as a hash. A connection is visible only to the session that created it.</p>
+<h2>Server logs</h2>
+<p>The web server logs requests: the time, the page address without parameters, the IP address and the request headers without cookies and authorization. The log is limited in size (5 files of 10 MB) and overwritten. Tokens and keys never reach the logs.</p>
+<h2>How to delete data</h2>
+<p>Disconnect the CRM with the "Disconnect" button or remove the application from the Bitrix24 portal: the keys are erased at once. A solution's result is deleted by the button on its page. For anything else write to <a href="mailto:hello@alnuzum.com">hello@alnuzum.com</a>.</p>
+<p>A new version of this policy is published on this page with its date.</p>
+{% endif %}
+</article>
+{% endblock %}
