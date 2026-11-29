@@ -3,7 +3,9 @@
 How a request proves where it came from:
 - ``ONAPPINSTALL`` (``/hooks/bitrix24/events``) carries the installing administrator's refresh token: it is
   exchanged at the token server with our client secret, which works only for a token of our application and
-  names its portal. Then the portal's application token is kept as a hash, and the portal is asked to send
+  names its portal, and the portal must say the token's user is its administrator (``user.admin``): every
+  employee who opened the application holds a refresh token of it too, and must not replace the portal's
+  application token with one of their own. Then that token is kept as a hash, and the portal is asked to send
   ``ONAPPUNINSTALL``. The administrator's tokens are used for that and dropped.
 - ``ONAPPUNINSTALL`` carries no token, only the portal's ``member_id`` and its application token: it erases
   the portal's connections only when that token matches the hash kept at installation.
@@ -115,6 +117,12 @@ def build_bitrix24_router(
             return "refused"
         if grant.member_id != member:
             return "refused"
+        try:
+            admin = await connectors.bitrix24_admin(grant)
+        except CrmError:
+            return "refused"
+        if not admin:
+            return "refused: not an administrator"
         await store.record_install(grant.member_id, grant.portal, app_token)
         try:
             await connectors.bitrix24_bind_uninstall(grant)

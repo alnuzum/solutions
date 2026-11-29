@@ -225,6 +225,17 @@ class Connectors:
             transport=self._transport,
         )
 
+    async def bitrix24_admin(self, grant: Bitrix24Grant) -> bool:
+        """Whether the user of these tokens administers the portal (``user.admin``, answered by the portal
+        the token server named)."""
+        async with Bitrix24(
+            portal=grant.portal,
+            tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
+            transport=self._transport,
+            retry=QUICK,
+        ) as adapter:
+            return (await adapter.call("user.admin")).get("result") is True
+
     async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
         """Ask the portal to tell us when the application is removed there (the installer's token, once)."""
         async with Bitrix24(

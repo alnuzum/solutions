@@ -36,6 +36,7 @@ class B24Net(Net):
         self.n = 0
         self.access: list[str] = []  # access tokens handed out
         self.expired: set[str] = set()  # ones the portals call expired
+        self.user_of: dict[str, str] = {}  # access token -> its user; user "1" is the portal's administrator
 
     def issue(self, portal: str, user: str = "1") -> str:
         self.n += 1
@@ -54,6 +55,7 @@ class B24Net(Net):
             portal, user = found
             nxt = self.issue(portal, user)
             self.access.append(f"AT-{nxt}")
+            self.user_of[f"AT-{nxt}"] = user
             return httpx.Response(
                 200,
                 json={
@@ -75,6 +77,10 @@ class B24Net(Net):
             if auth is not None and auth in self.expired:
                 self.requests.append(request)
                 return httpx.Response(401, json={"error": "expired_token", "error_description": "expired"})
+        if host in (A, B) and path == "/rest/user.admin.json":
+            self.requests.append(request)
+            auth = json.loads(request.content or b"{}").get("auth", "")
+            return httpx.Response(200, json={"result": self.user_of.get(auth) == "1"})
         if host in (A, B) and path.endswith("/crm.deal.list.json"):
             self.requests.append(request)
             return httpx.Response(200, json={"result": [], "total": 0})
@@ -112,12 +118,14 @@ def hook(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN)
 
 
-async def install(app: FastAPI, net: B24Net, portal: str = A, *, token: str | None = None) -> httpx.Response:
+async def install(
+    app: FastAPI, net: B24Net, portal: str = A, *, token: str | None = None, user: str = "1"
+) -> httpx.Response:
     form = {
         "event": "ONAPPINSTALL",
         "data[VERSION]": "1",
         "auth[access_token]": "AT-install",
-        "auth[refresh_token]": net.issue(portal),
+        "auth[refresh_token]": net.issue(portal, user),
         "auth[domain]": portal,
         "auth[member_id]": MEMBER[portal],
         "auth[application_token]": token or APP_TOKEN[portal],
@@ -242,6 +250,28 @@ async def test_removal_deletes_all_the_portal_keeps_and_only_with_its_token(
     )[0][0] == 1
     # the frame of the removed portal has nothing left
     assert "connections/" not in (await a1.get("/ru")).text
+
+
+async def test_only_an_administrator_installs_so_nobody_else_replaces_the_portals_token(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """Any employee who opens the application holds a refresh token of it. Posting ONAPPINSTALL with it and a
+    token of their own must not replace the portal's application token: else they could erase the portal's
+    connections with a removal of their own, and the portal's real removal would no longer match."""
+    await install(app, net)
+    kept = await rows(engine, "SELECT app_token_hash FROM bitrix24_installs")
+    client = frame(app)
+    await open_app(client, net, A, user="2")
+    assert (await install(app, net, A, token="apptoken-forged-0000000", user="2")).status_code == 200
+    assert await rows(engine, "SELECT app_token_hash FROM bitrix24_installs") == kept
+    await uninstall(app, A, token="apptoken-forged-0000000")
+    assert len(await rows(engine, "SELECT id FROM crm_connections WHERE status = 'active'")) == 1
+    await uninstall(app, A)  # the portal's own removal still erases everything
+    assert await rows(engine, "SELECT id FROM crm_connections") == []
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    # and a non-administrator cannot install the portal in the first place
+    assert (await install(app, net, B, user="2")).status_code == 200
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
 
 
 # --- the page inside the portal ---
