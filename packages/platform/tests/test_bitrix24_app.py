@@ -1,6 +1,7 @@
 """Our Bitrix24 Market application on the platform: installation, the page inside the portal, removal, and who
 may do what. The token server and the portals are an ``httpx.MockTransport``; the database is real."""
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Callable
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_platform.api import sweep
 from alnuzum_platform.solutions import Solution
+from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
 
 from .test_web import ORIGIN, SESSION_SECRET, WEBHOOK, Browser, Net, make, rows  # noqa: F401  (fixture)
@@ -94,6 +96,13 @@ class B24Net(Net):
             self.requests.append(request)
             return httpx.Response(200, json={"result": "KZT"})
         return super().handler(request)
+
+
+@pytest.fixture(autouse=True)
+def short_install_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An opening of a portal that is not installed waits for its ONAPPINSTALL; here not for long."""
+    monkeypatch.setattr(bitrix24_app, "INSTALL_WAIT", 1.0)
+    monkeypatch.setattr(bitrix24_app, "INSTALL_POLL", 0.05)
 
 
 @pytest.fixture
@@ -340,6 +349,22 @@ async def test_an_installation_whose_removal_event_is_not_bound_does_not_count(
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
     assert (await open_app(frame(app), net)).status_code == 409
     assert await rows(engine, "SELECT id FROM crm_connections") == []
+
+
+async def test_the_first_opening_waits_for_the_installation_event_that_comes_after_it(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """After the installation step the portal opens the application page at once, and its ONAPPINSTALL may
+    reach us a moment later: the opening waits for it instead of calling the portal not installed."""
+
+    async def late_install() -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return await install(app, net)
+
+    opened, installed = await asyncio.gather(open_app(frame(app), net), late_install())
+    assert installed.status_code == 200
+    assert opened.status_code == 200
+    assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
 
 
 async def test_a_new_installation_of_the_portal_deletes_what_the_lost_removal_left(
