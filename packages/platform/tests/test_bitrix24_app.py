@@ -725,6 +725,16 @@ async def test_documents_open_without_a_session(app: FastAPI, path: str) -> None
         assert f'href="/{path[1:3]}{link}"' in resp.text  # the footer of every page
 
 
+@pytest.mark.parametrize("path", ["/ru/legal/privacy", "/en/legal/license", "/ru/support"])
+async def test_documents_answer_head_as_the_market_checks_them(app: FastAPI, path: str) -> None:
+    """The Bitrix24 Market checks the support, license and privacy links of a card with HEAD (200, 301 or
+    302): 405 there stops the card at submission."""
+    resp = await hook(app).head(path)
+    assert resp.status_code == 200
+    assert resp.content == b""
+    assert (await hook(app).head("/ru/legal/cookies")).status_code == 404
+
+
 async def test_unknown_document_is_404(app: FastAPI) -> None:
     assert (await hook(app).get("/ru/legal/cookies")).status_code == 404
     assert (await hook(app).get("/de/support")).status_code == 404

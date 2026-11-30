@@ -218,7 +218,8 @@ def build_router(
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await home(request, _lang(lang), CrmKind.AMOCRM)
 
-    @router.get("/{lang}/legal/{doc}")
+    # the documents also answer HEAD: the Bitrix24 Market checks the links of an application card with it
+    @router.api_route("/{lang}/legal/{doc}", methods=["GET", "HEAD"])
     async def legal(request: Request, lang: str, doc: str) -> HTMLResponse:
         """The privacy policy and the license agreement of the service and the Bitrix24 application."""
         lang = _lang(lang)
@@ -226,7 +227,7 @@ def build_router(
             raise PageError(404, "e_404_t", "e_404", lang)
         return page(request, LEGAL[doc], lang)
 
-    @router.get("/{lang}/support")
+    @router.api_route("/{lang}/support", methods=["GET", "HEAD"])
     async def support(request: Request, lang: str) -> HTMLResponse:
         return page(request, "support.html", _lang(lang))
 
