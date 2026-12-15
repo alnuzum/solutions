@@ -23,7 +23,8 @@ esac
 [ "$(id -un)" = "deploy-$ENV_NAME" ] || { echo "apps-deploy $ENV_NAME runs only as deploy-$ENV_NAME" >&2; exit 2; }
 DIR="/srv/apps/$ENV_NAME"
 REPO="alnuzum/platform-$ENV_NAME"
-COMPOSE=(docker compose -p "apps-$ENV_NAME" -f /srv/apps/compose.app.yml --env-file "$DIR/.env")
+# 12.12.2026, AlNuzum server 85.209.51.46: Caddy runs on the host; compose.host-<env>.yml publishes the platform on 127.0.0.1 only
+COMPOSE=(docker compose -p "apps-$ENV_NAME" -f /srv/apps/compose.app.yml -f "/srv/apps/compose.host-$ENV_NAME.yml" --env-file "$DIR/.env")
 # any upper-case name may come with a deploy, so a new setting needs no step on the server; these may not:
 # the deploy sets them itself, or they would change how the interpreter, docker compose or the network run
 ALLOWED='^[A-Z][A-Z0-9_]{1,63}$'

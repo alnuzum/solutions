@@ -1,0 +1,79 @@
+# Caddy on the host of the AlNuzum server (85.209.51.46): /etc/caddy/sites.d/alnuzum-apps.caddy, imported by /etc/caddy/Caddyfile
+# next to the server's other sites; installed by bootstrap.sh, never by a deploy. The platform answers on 127.0.0.1:18110 (prod)
+# and :18111 (stand), the test Odoo on :18112 (compose.host-<env>.yml). Snippet names carry the prefix alnuzum_apps_: they share
+# one Caddyfile with other sites. No global options here; the log files are made as caddy's before a reload
+# (install -o caddy -g caddy -m 640 /dev/null).
+
+# access log per site as JSON lines; the query string (OAuth codes), the Referer and the Telegram webhook secret never reach
+# it, Cookie and Authorization are redacted by Caddy itself
+(alnuzum_apps_access) {
+	log alnuzum_apps_{args[0]} {
+		output file /var/log/caddy/apps-{args[0]}.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp "\?.*$" "?_"
+				request>headers>Referer delete
+				# the webhook secret of the Telegram bots comes in a header of its own
+				request>headers>X-Telegram-Bot-Api-Secret-Token delete
+			}
+		}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}
+
+# hooks take at most 64 KB, an order, a voice note or a contract with its file 9 MB, anything else 1 MB; the admin API
+# (/connections) answers only from inside the server
+(alnuzum_apps_platform) {
+	@hooks path /hooks/*
+	request_body @hooks {
+		max_size 64KB
+	}
+	@order {
+		method POST
+		path_regexp ^/(ru|en)/(orders|voice|contracts|contracts/standard/[0-9a-f-]+|mail)$
+	}
+	request_body @order {
+		max_size 9MB
+	}
+	@other {
+		not path /hooks/*
+		not {
+			method POST
+			path_regexp ^/(ru|en)/(orders|voice|contracts|contracts/standard/[0-9a-f-]+|mail)$
+		}
+	}
+	request_body @other {
+		max_size 1MB
+	}
+	@admin path /connections /connections/*
+	respond @admin 404
+}
+
+apps.alnuzum.com {
+	import alnuzum_apps_access prod
+	import alnuzum_apps_platform
+	reverse_proxy 127.0.0.1:18110
+}
+
+apps-stand.alnuzum.com {
+	import alnuzum_apps_access stand
+	import alnuzum_apps_platform
+	reverse_proxy 127.0.0.1:18111
+}
+
+# test Odoo for the platform's e2e and demo connection (compose.odoo.yml + compose.host-odoo.yml); like the old edge: log, no body limits
+# 12.12.2026 (brief 20, narrow check M-odoo1): the database manager /web/database/* answers 404 from outside (db management is off in
+# Odoo anyway, master password is the default; nobody uses it). XML-RPC and /web/login are untouched: the platform's demo goes there.
+odoo-e2e.alnuzum.com {
+	import alnuzum_apps_access odoo
+	@odoo_dbmanager path /web/database /web/database/*
+	respond @odoo_dbmanager 404
+	reverse_proxy 127.0.0.1:18112
+}

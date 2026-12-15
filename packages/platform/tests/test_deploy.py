@@ -127,6 +127,19 @@ def test_every_setting_of_the_deploy_jobs_is_sent() -> None:
         assert re.search(r"ci-deploy\.sh (stand|prod)", step["run"])
 
 
+def test_every_deploy_keeps_the_loopback_port_the_host_caddy_proxies_to() -> None:
+    """Caddy runs on the host: a deploy without compose.host-<env>.yml would start the platform with no port."""
+    script = (DEPLOY / "server" / "apps-deploy").read_text()
+    compose = next(line for line in script.splitlines() if line.startswith("COMPOSE=("))
+    assert '-f "/srv/apps/compose.host-$ENV_NAME.yml"' in compose
+    caddy = (DEPLOY / "server" / "alnuzum-apps.caddy").read_text()
+    for name, service, port, inner in (("prod", "platform", 18110, 8000), ("stand", "platform", 18111, 8000),
+                                       ("odoo", "odoo", 18112, 8069)):  # fmt: skip
+        host = yaml.safe_load((DEPLOY / "server" / f"compose.host-{name}.yml").read_text())
+        assert host["services"][service]["ports"] == [f"127.0.0.1:{port}:{inner}"], name
+        assert f"reverse_proxy 127.0.0.1:{port}\n" in caddy, name
+
+
 def test_the_access_log_drops_every_header_that_carries_a_secret() -> None:
     caddy = (DEPLOY / "server" / "Caddyfile").read_text()
     for header in ("Referer", "X-Telegram-Bot-Api-Secret-Token"):
