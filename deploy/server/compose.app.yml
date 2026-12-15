@@ -1,4 +1,5 @@
-# One environment of the platform (prod or stand): `docker compose -p apps-<env> --env-file /srv/apps/<env>/.env`.
+# One environment of the platform (prod or stand): `docker compose -p apps-<env> -f compose.app.yml
+# -f compose.host-<env>.yml --env-file /srv/apps/<env>/.env` (apps-deploy); the host file publishes it on the loopback.
 # Installed by an administrator; deploys only change IMAGE_TAG and the settings in .env. The platform gets the
 # whole .env (env_file), so a new setting reaches it without touching this file; `environment` below wins over
 # it and keeps the defaults.
@@ -82,6 +83,8 @@ volumes:
 networks:
   internal:
     internal: true
+  # the way out (the CRMs, the model): `internal` has none. Caddy runs on the host and comes in through the
+  # loopback port of compose.host-<env>.yml
   edge:
     name: edge-${APP_ENV}
     external: true

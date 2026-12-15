@@ -57,7 +57,8 @@ if docker ps --format '{{.Names}}' | grep -q '^odoo-e2e-odoo-'; then
 fi
 
 for site in prod stand; do
-  log="/var/log/caddy/$site.log"
+  # Caddy on the host writes apps-<site>.log (alnuzum-apps.caddy)
+  log="/var/log/caddy/apps-$site.log"
   deployed "$site" && [ -f "$log" ] || continue
   # the restart of a deploy answers 502 for a moment: count only after the last deploy finished
   t=$((now - 300))
