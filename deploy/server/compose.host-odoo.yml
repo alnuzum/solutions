@@ -1,0 +1,9 @@
+# 12.12.2026, AlNuzum server 85.209.51.46: Caddy runs on the host, not in the edge network; Odoo e2e answers only on the loopback
+# 12.12.2026, brief 20 task 6 (word of the alnuzum owner): under memory pressure the kernel kills Odoo e2e and its database first
+# (oom_score_adj 500, like the stands avia and isco), not the site, the platform prod/stand, the hiring service or Caddy.
+services:
+  odoo:
+    ports: ["127.0.0.1:18112:8069"]
+    oom_score_adj: 500
+  db:
+    oom_score_adj: 500

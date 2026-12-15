@@ -127,19 +127,34 @@ def test_every_setting_of_the_deploy_jobs_is_sent() -> None:
         assert re.search(r"ci-deploy\.sh (stand|prod)", step["run"])
 
 
+def test_every_deploy_keeps_the_loopback_port_the_host_caddy_proxies_to() -> None:
+    """Caddy runs on the host: a deploy without compose.host-<env>.yml would start the platform with no port."""
+    script = (DEPLOY / "server" / "apps-deploy").read_text()
+    compose = next(line for line in script.splitlines() if line.startswith("COMPOSE=("))
+    assert '-f "/srv/apps/compose.host-$ENV_NAME.yml"' in compose
+    caddy = (DEPLOY / "server" / "alnuzum-apps.caddy").read_text()
+    for name, service, port, inner in (("prod", "platform", 18110, 8000), ("stand", "platform", 18111, 8000),
+                                       ("odoo", "odoo", 18112, 8069)):  # fmt: skip
+        host = yaml.safe_load((DEPLOY / "server" / f"compose.host-{name}.yml").read_text())
+        assert host["services"][service]["ports"] == [f"127.0.0.1:{port}:{inner}"], name
+        assert f"reverse_proxy 127.0.0.1:{port}\n" in caddy, name
+
+
 def test_the_access_log_drops_every_header_that_carries_a_secret() -> None:
-    caddy = (DEPLOY / "server" / "Caddyfile").read_text()
+    caddy = (DEPLOY / "server" / "alnuzum-apps.caddy").read_text()
     for header in ("Referer", "X-Telegram-Bot-Api-Secret-Token"):
         assert f"request>headers>{header} delete" in caddy
     assert 'request>uri regexp "\\?.*$" "?_"' in caddy
 
 
-def test_the_caddyfile_is_replaced_in_place_and_reloaded() -> None:
-    """Caddy mounts the file itself: a new inode would leave the running Caddy on the old rules."""
+def test_the_caddy_site_reaches_a_reload_only_when_it_validates() -> None:
+    """Caddy on the host serves the server's other sites too: a broken site file must not stop them."""
     boot = (DEPLOY / "server" / "bootstrap.sh").read_text()
-    assert 'install -m 0644 "$HERE/Caddyfile"' not in boot
-    assert 'cat "$HERE/Caddyfile" > /srv/apps/edge/Caddyfile' in boot
-    assert "caddy reload --config /etc/caddy/Caddyfile" in boot
+    put = boot.index('install -m 0644 "$HERE/alnuzum-apps.caddy" /etc/caddy/sites.d/alnuzum-apps.caddy')
+    check = boot.index("caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile")
+    assert put < check < boot.index("systemctl reload caddy")
+    for name in ("compose.app.yml", "compose.odoo.yml", "compose.host-prod.yml", "compose.host-stand.yml"):
+        assert name in boot
 
 
 def test_the_paid_voice_job_does_not_run_on_a_push_of_documents() -> None:
@@ -160,7 +175,7 @@ def test_the_contract_set_runs_on_a_push_of_code_by_hand_and_not_on_documents() 
 def test_a_contract_and_a_standard_get_the_9_mb_rule_and_the_ceiling_is_sent() -> None:
     """Solution 3 takes drafts up to 8 MB at /{lang}/contracts and standards at /{lang}/contracts/standard/<id>;
     every other POST stays at 1 MB."""
-    caddy = (DEPLOY / "server" / "Caddyfile").read_text()
+    caddy = (DEPLOY / "server" / "alnuzum-apps.caddy").read_text()
     found = re.findall(r"path_regexp (\S+)", caddy)
     assert len(found) == 2 and found[0] == found[1], found  # @order and the exception in @other
     rule = re.compile(found[0])

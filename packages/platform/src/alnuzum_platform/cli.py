@@ -77,7 +77,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "rotate-keys":
         return rotate_command(settings.database_url, settings.secret_keys.get_secret_value())
     if args.cmd == "serve":
-        # behind Caddy only (no published port): the client address comes from X-Forwarded-For.
+        # behind Caddy only: the client address comes from X-Forwarded-For, which Caddy sets itself and never
+        # takes from the client. On the server Caddy runs on the host and the port is published on 127.0.0.1
+        # only (compose.host-<env>.yml); the host's users that reach it there (the deploy users) are in the
+        # docker group, root's equal anyway, and the hiring service's uid 2601 is cut off by ufw.
         # The access log is off: query strings carry OAuth codes; Caddy keeps its own log without them.
         # The app's own lines (INFO of alnuzum_*) go to stdout through serve_app's configure_logs.
         uvicorn.run(

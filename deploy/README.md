@@ -1,16 +1,18 @@
 # Deploy and operations
 
-One server (Ubuntu 24.04) runs production (`apps.alnuzum.com`), the stand (`apps-stand.alnuzum.com`) and a
-test Odoo Community (`odoo-e2e.alnuzum.com`) behind one Caddy. All three names are A and AAAA records
-pointing at the server; Caddy gets their certificates itself.
+Production (`apps.alnuzum.com`), the stand (`apps-stand.alnuzum.com`) and a test Odoo Community
+(`odoo-e2e.alnuzum.com`) run on the AlNuzum server (Ubuntu 24.04, `85.209.51.46`), which other services
+share. All three names are A records pointing at it; Caddy on the host gets their certificates itself.
 
 | what | where |
 |---|---|
-| hardening, Docker, Caddy, users, timers | `server/bootstrap.sh`, run by root; deploys never change these files |
-| an environment | compose project `apps-<env>` from `/srv/apps/compose.app.yml`, its own Postgres, no published ports |
+| ssh, firewall, fail2ban, security updates, Docker, Caddy itself | the server's owner, not this repository |
+| deploy users, compose files, the Caddy site, timers | `server/bootstrap.sh`, run by root; deploys never change these files |
+| an environment | compose project `apps-<env>` from `/srv/apps/compose.app.yml` and `/srv/apps/compose.host-<env>.yml`, its own Postgres; the platform is published on the loopback only: `127.0.0.1:18110` (prod), `127.0.0.1:18111` (stand) |
 | secrets of an environment | GitHub environments `stand` and `production`; on the server `/srv/apps/<env>/.env` (0600, owner `deploy-<env>`) |
-| test Odoo | compose project `odoo-e2e` from `/srv/apps/compose.odoo.yml`; `/srv/apps/odoo/.env` (0600) for its Postgres, `/srv/apps/odoo/odoo.conf` (0600, owner uid 100 of the image, directory 0700 root) for Odoo, so the password is not a command-line argument |
-| edge | Caddy publishes 80 and 443 over its own network `edge-v6` (IPv6 with a ULA subnet), so an IPv6 visitor reaches it with his own address, not the gateway's; it reaches the environments over `edge-<env>`. Hooks take at most 64 KB, an order with its file (`POST /{ru,en}/orders`) 9 MB, other requests 1 MB; `/connections` (admin API) answers 404 from outside |
+| test Odoo | compose project `odoo-e2e` from `/srv/apps/compose.odoo.yml` and `compose.host-odoo.yml` (`127.0.0.1:18112`); `/srv/apps/odoo/.env` (0600) for its Postgres, `/srv/apps/odoo/odoo.conf` (0600, owner uid 100 of the image, directory 0700 root) for Odoo, so the password is not a command-line argument |
+| Caddy | the system Caddy of the host; our site is `/etc/caddy/sites.d/alnuzum-apps.caddy` (`server/alnuzum-apps.caddy`), imported next to the server's other sites. Hooks take at most 64 KB, an order, a voice note or a contract with its file 9 MB, other requests 1 MB; `/connections` (admin API) and the Odoo database manager (`/web/database/*`) answer 404 from outside. Access logs: `/var/log/caddy/apps-{prod,stand,odoo}.log` |
+| the way out | the networks `edge-prod`, `edge-stand`, `edge-odoo` (the compose network `internal` has none) |
 
 ## Deploy
 
@@ -21,9 +23,10 @@ the stand, a push to `main` to production. `ci-deploy.sh` builds the image and t
 `deploy <sha>` (migrations in a separate container, `up --wait`, `/health` through Caddy with this
 version, otherwise back to the previous one), `status`.
 
-`DEPLOY_KNOWN_HOSTS` holds one line per host key type for the name and both addresses:
-`apps.alnuzum.com,<ipv4>,<ipv6> <type> <key>`. Build it with `ssh-keyscan` and compare fingerprints with
-a login you already trust.
+The repository variables `DEPLOY_HOST` (`apps.alnuzum.com`) and `DEPLOY_KNOWN_HOSTS` serve both
+environments; `DEPLOY_SSH_KEY` is a secret of each. `DEPLOY_KNOWN_HOSTS` holds one line per host key type
+for the name and the address: `apps.alnuzum.com,85.209.51.46 <type> <key>`. Build it with `ssh-keyscan` and
+compare fingerprints with a login you already trust (ed25519 `SHA256:T/83GUnlHe/bUwGIhc78Whj1tJd1SlpTbM2dPS/hkCA`).
 
 ## Watching
 
@@ -38,12 +41,10 @@ a login you already trust.
 
 ## Backups
 
-`apps-backup.timer` at 22:30 UTC: `pg_dump -Fc` of production, piped over ssh to the backup host. There
-the key of `apps-backup` works only from the server's addresses and only runs `apps-backup-receive`,
-which takes a pg_dump archive of exactly the announced size and checksum, named within 15 minutes of
-now, and never replaces or deletes a stored one (`/var/backups/apps`). A daily cron job on the backup
-host, `apps-backup-prune`, removes dumps whose name is older than 14 days. Set the backup host up with `backup-host/setup.sh "<backup_key.pub>"
-"<server addresses>"`. The database keeps serving during the dump.
+`apps-backup.timer` at 22:30 UTC: `pg_dump -Fc` of production into `/var/backups/alnuzum-apps` on the server
+(0700), the last 14 kept; a dump that does not start with `PGDMP` or holds less than 1 KB is a failure. The
+database keeps serving during the dump. Copies off the server are the administrator's own job
+(`do-backup alnuzum-apps`).
 
 Restore into a fresh Postgres and compare row counts before trusting a dump:
 

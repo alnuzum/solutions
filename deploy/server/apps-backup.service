@@ -1,5 +1,5 @@
 [Unit]
-Description=Nightly pg_dump of production to the backup host
+Description=Nightly pg_dump of production into /var/backups/alnuzum-apps
 After=docker.service
 
 [Service]

@@ -1,0 +1,5 @@
+# 12.12.2026, AlNuzum server 85.209.51.46: Caddy runs on the host, not in the edge
+# network; the platform answers only on the loopback (uid 2601 cannot reach 127.0.0.0/8: ufw before.rules)
+services:
+  platform:
+    ports: ["127.0.0.1:18110:8000"]
