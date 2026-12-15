@@ -25,7 +25,7 @@ for n in edge-prod edge-stand edge-odoo; do docker network inspect "$n" >/dev/nu
 install -d -m 0755 -o root -g root /srv/apps
 
 # --- deploy users: one per environment, no password, one key each, forced into apps-deploy ---
-if id deploy >/dev/null 2>&1; then pkill -u deploy || true; userdel -f -r deploy; fi
+# (the server's own user `deploy`, uid 1000, is its owner's: never touched here)
 for env in stand prod; do
   user="deploy-$env"
   key="$STAND_KEY"; [ "$env" = prod ] && key="$PROD_KEY"
