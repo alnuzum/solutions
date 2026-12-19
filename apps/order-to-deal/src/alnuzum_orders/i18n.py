@@ -198,8 +198,8 @@ _T: dict[str, tuple[str, str]] = {
         "Reading orders is paused and will be back on December 24.",
     ),
     "e_model_away_undated": (
-        "Разбор заявок временно не работает. Попробуйте завтра.",
-        "Reading orders is paused. Try tomorrow.",
+        "Разбор заявок временно не работает. Попробуйте позже.",
+        "Reading orders is paused. Try again later.",
     ),
     "e_model_unreadable": (
         "Система не смогла прочитать документ.",
