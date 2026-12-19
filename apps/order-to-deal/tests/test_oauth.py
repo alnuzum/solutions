@@ -1,8 +1,10 @@
 """The model by the subscription token: the system line the channel wants, no key next to the token, the key
 for what the token refuses (and for a while after), no credential in a log."""
 
+import importlib
 import json
 import logging
+from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -10,6 +12,7 @@ import httpx2
 import pytest
 
 from alnuzum_orders.model import (
+    BACK_AT,
     BENCH_SECONDS,
     CHOOSE_SYSTEM,
     OAUTH_BETA,
@@ -47,16 +50,21 @@ def _refusal(status: int, message: str = "Error") -> httpx2.Response:
 
 
 class Api:
-    """api.anthropic.com as the reader sees it: the token's answer is set per test, the key always answers."""
+    """api.anthropic.com as the reader sees it: the answers of the token and of the key are set per test."""
 
-    def __init__(self, token_answer: httpx2.Response | None = None) -> None:
+    def __init__(
+        self, token_answer: httpx2.Response | None = None, key_answer: httpx2.Response | None = None
+    ) -> None:
         self.token_answer = token_answer
+        self.key_answer = key_answer
         self.seen: list[httpx2.Request] = []
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.seen.append(request)
-        if request.headers.get("authorization") == f"Bearer {TOKEN}" and self.token_answer is not None:
-            return self.token_answer
+        by_token = request.headers.get("authorization") == f"Bearer {TOKEN}"
+        answer = self.token_answer if by_token else self.key_answer
+        if answer is not None:
+            return answer
         return httpx2.Response(200, json=_message(ANSWER))
 
     def by(self) -> list[str]:
@@ -175,6 +183,64 @@ async def test_a_refusal_with_no_key_behind_it_is_what_it_was() -> None:
     assert raised.value.code == "e_model_busy"
     assert api.by() == ["oauth", "oauth"]  # one more try under a booking of its own, as before
     assert len(gate.booked) == 2 and [ok for _, ok in gate.done] == [False, False]
+
+
+NO_CREDIT = "Your credit balance is too low to access the Anthropic API."
+
+
+@pytest.mark.parametrize(
+    "refusal", [_refusal(400, NO_CREDIT), _refusal(401), _refusal(403)], ids=["no-credit", "401", "403"]
+)
+@pytest.mark.parametrize("token", [TOKEN, ""], ids=["after-the-token", "key-alone"])
+async def test_with_both_refused_the_message_names_the_day_and_no_minute(
+    refusal: httpx2.Response, token: str
+) -> None:
+    api = Api(_refusal(429), refusal)
+    reader = _reader(api, token=token)
+    gate = Gate()
+    reader.now = lambda: BACK_AT - timedelta(seconds=1)
+    with pytest.raises(ModelError) as raised:
+        await reader.choose(QUESTIONS, gate)
+    assert raised.value.code == "e_model_away"
+    assert api.by() == (["oauth", "key"] if token else ["key"])  # asked once: a second try is as vain
+    # nothing was read: the booking is given back, the day's ceiling is not eaten by refusals
+    assert gate.done == [(Usage(), False)] and Usage().usd == 0
+
+    reader.now = lambda: BACK_AT
+    with pytest.raises(ModelError) as raised:
+        await reader.choose(QUESTIONS, Gate())
+    assert raised.value.code == "e_model_away_undated"
+
+
+async def test_the_key_spent_while_the_token_sits_out_is_the_same_refusal() -> None:
+    api = Api(_refusal(429))
+    reader = _reader(api)
+    reader.now = lambda: BACK_AT - timedelta(days=1)
+    await reader.choose(QUESTIONS, Gate())
+    api.key_answer = _refusal(400, NO_CREDIT)
+    with pytest.raises(ModelError) as raised:
+        await reader.choose(QUESTIONS, Gate())
+    assert raised.value.code == "e_model_away" and api.by() == ["oauth", "key", "key"]
+
+
+async def test_a_busy_key_after_a_refused_token_is_still_a_matter_of_a_minute() -> None:
+    api = Api(_refusal(429), _refusal(429))
+    gate = Gate()
+    with pytest.raises(ModelError) as raised:
+        await _reader(api).choose(QUESTIONS, gate)
+    assert raised.value.code == "e_model_busy"
+    assert api.by() == ["oauth", "key", "oauth", "key"] and gate.done == [(None, False), (None, False)]
+
+
+@pytest.mark.parametrize("package", ["alnuzum_orders", "alnuzum_contracts", "alnuzum_mail", "alnuzum_voice"])
+def test_each_solution_says_it_is_away_without_a_reason_or_a_minute(package: str) -> None:
+    texts = importlib.import_module(f"{package}.i18n").texts
+    for lang, day, minute in (("ru", "24 декабря", "минут"), ("en", "December 24", "minute")):
+        t = texts(lang)
+        assert day in t["e_model_away"] and day not in t["e_model_away_undated"]
+        for code in ("e_model_away", "e_model_away_undated"):
+            said = t[code].lower()
+            assert not any(w in said for w in (minute, "модел", "model", "claude", "лимит", "limit", "ключ"))
 
 
 async def test_by_the_key_alone_the_request_is_the_one_of_before() -> None:
