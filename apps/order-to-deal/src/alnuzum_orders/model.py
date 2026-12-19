@@ -15,6 +15,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Protocol, Self
 
@@ -60,6 +61,11 @@ OAUTH_BETA = "oauth-2025-04-20"
 OAUTH_REFUSALS = frozenset({401, 403, 429, 529})
 OUT_OF_USAGE = re.compile(r"out of (?:\w+ )?usage", re.IGNORECASE)
 BENCH_SECONDS = 15 * 60
+# a refusal of the key itself (revoked, its account with nothing left): no later try of the same day helps
+KEY_REFUSALS = frozenset({401, 402, 403})
+OUT_OF_CREDIT = re.compile(r"credit balance", re.IGNORECASE)
+# the plan's week starts again at this moment: while it is ahead, the message names the day; past it, no day
+BACK_AT = datetime(2026, 12, 24, 10, 0, tzinfo=UTC)  # 15:00 in Tashkent
 
 
 class ModelError(RuntimeError):
@@ -68,6 +74,13 @@ class ModelError(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class ModelAway(ModelError):
+    """Neither channel will answer soon: «try in a minute» would be a lie. Nothing was read, nothing is owed."""
+
+    def __init__(self, now: datetime) -> None:
+        super().__init__("e_model_away" if now < BACK_AT else "e_model_away_undated")
 
 
 @dataclass
@@ -184,6 +197,11 @@ def token_refused(exc: anthropic.APIStatusError) -> bool:
     if exc.status_code in OAUTH_REFUSALS:
         return True
     return bool(OUT_OF_USAGE.search(f"{exc.message} {exc.body}"))
+
+
+def key_refused(exc: anthropic.APIStatusError) -> bool:
+    """A refusal of the key or of its account, not of the request and not a busy moment."""
+    return exc.status_code in KEY_REFUSALS or bool(OUT_OF_CREDIT.search(f"{exc.message} {exc.body}"))
 
 
 class Reader(Protocol):
@@ -365,6 +383,7 @@ class ClaudeReader:
         self.model = model
         self.bench = BENCH if bench is None else bench
         self.clock = time.monotonic
+        self.now: Callable[[], datetime] = lambda: datetime.now(UTC)
         # no retries inside the clients: each attempt is booked against the ceiling on its own. Each client gets
         # its credential explicitly, so the SDK takes none from the environment: the token's request carries
         # no key. ``_client`` is the key's
@@ -416,7 +435,14 @@ class ClaudeReader:
                 refusal = exc
         if self._client is None:  # pragma: no cover - the constructor wants a token or a key
             raise ModelError("e_model_off")
-        response = await self._client.beta.messages.create(**request)
+        try:
+            response = await self._client.beta.messages.create(**request)
+        except anthropic.APIStatusError as exc:
+            if not key_refused(exc):
+                raise
+            # the token refused before it, sits out or is absent: there is no one left to ask
+            log.warning("model away: the key refused too, %s", exc.status_code)
+            raise ModelAway(self.now()) from None
         if refusal is not None:
             # the key took it: the token sits out (refused by the key too, it is tried first next time)
             self.bench.sit(self.clock())
@@ -485,6 +511,9 @@ class ClaudeReader:
         except (anthropic.RateLimitError, anthropic.APIConnectionError, anthropic.InternalServerError):
             # no answer: whatever the request may have cost stays booked
             raise _NoAnswer from None
+        except ModelAway:
+            usage = Usage()  # both refused before reading a word: the booking is given back
+            raise
         except anthropic.APIStatusError as exc:
             log.warning("model call refused: %s %s", exc.status_code, type(exc).__name__)
             raise ModelError("e_model_busy") from None
