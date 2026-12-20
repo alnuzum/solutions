@@ -139,6 +139,7 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
             lang,
             status,
             own=own,
+            target=kit.portal_target(request, own),
             standards=standards,
             demos=sorted(await contracts.demo_ids(request.app)),
             demo_standards=demo_standards(),

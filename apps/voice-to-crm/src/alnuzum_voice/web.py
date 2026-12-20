@@ -181,6 +181,7 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
             lang,
             status,
             own=own,
+            target=kit.portal_target(request, own),
             bound=bound,
             demos=demos,
             samples=list(SAMPLES.values()),

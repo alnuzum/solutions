@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import parse_qs, urlencode
@@ -856,6 +857,61 @@ async def test_the_solutions_open_inside_the_frame_and_say_so_when_cookies_are_b
     finally:
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM bitrix24_installs"))
+
+
+def chosen(page: str) -> list[str]:
+    """The targets ("where to write") a page opens with: the checked radio buttons."""
+    return [
+        value
+        for value, rest in re.findall(r'<input type="radio" name="target" value="([^"]+)"([^>]*)>', page)
+        if " checked" in rest
+    ]
+
+
+@pytest.mark.parametrize("slug", ["orders", "voice", "contracts", "mail", "winback"])
+async def test_inside_the_frame_the_portal_itself_is_the_default_target(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, slug: str
+) -> None:
+    """Opened from a portal, a solution writes to that portal unless the person picks a demo account; outside
+    a portal the first demo account stays the default, with an own Bitrix24 connected too."""
+    app.state.orders_demo = {"amocrm": uuid.uuid4(), "bitrix24": uuid.uuid4()}
+    await install(app, net)
+    client = frame(app)
+    await open_app(client, net)
+    (conn,) = await connections(engine)
+    inside = await client.get(f"/ru/{slug}")
+    assert inside.status_code == 200
+    assert 'value="demo:amocrm"' in inside.text  # the demo accounts are still offered
+    assert chosen(inside.text) == [f"conn:{conn}"]
+
+    browser = Browser(app)
+    assert chosen((await browser.http.get(f"/ru/{slug}")).text) == ["demo:amocrm"]
+    await browser.connect_bitrix24(WEBHOOK)
+    own = (await browser.http.get(f"/ru/{slug}")).text
+    assert 'value="conn:' in own and chosen(own) == ["demo:amocrm"]
+
+
+async def test_a_target_the_person_picked_in_the_frame_stays_after_an_error(
+    app: FastAPI, net: B24Net
+) -> None:
+    from alnuzum_platform.store import ConnectionStore
+
+    store: ConnectionStore = app.state.store
+    from alnuzum_crm.types import CrmKind
+
+    demo = await store.put("demo", CrmKind.BITRIX24, WEBHOOK, {"webhook_url": WEBHOOK}, account="demo")
+    app.state.orders_demo = {"bitrix24": demo.id}
+    await install(app, net)
+    client = frame(app)
+    await open_app(client, net)
+    csrf = re.findall(r'name="csrf" value="([^"]+)"', (await client.get("/ru/orders")).text)[0]
+    again = await client.post(
+        "/ru/orders",
+        data={"csrf": csrf, "target": "demo:bitrix24", "text": ""},
+        headers={"origin": ORIGIN},
+    )
+    assert again.status_code == 400
+    assert chosen(again.text) == ["demo:bitrix24"]
 
 
 # --- writing with the user's tokens, refreshing them, the sweep ---
