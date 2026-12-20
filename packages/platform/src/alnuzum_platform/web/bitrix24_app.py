@@ -8,7 +8,9 @@ How a request proves where it came from:
   application token with one of their own. Then that token is kept as a hash, and the portal is asked to send
   ``ONAPPUNINSTALL``. The administrator's tokens are used for that and dropped.
 - ``ONAPPUNINSTALL`` carries no token, only the portal's ``member_id`` and its application token: it erases
-  the portal's connections only when that token matches the hash kept at installation.
+  the portal's connections only when that token matches the hash kept at installation. It comes minutes after
+  the removal, and the token does not change when the portal installs again: a removal sent before the
+  installation that stands now erases only what the earlier one left (``ConnectionStore.uninstall``).
 - The application page (``/b24/app``) is opened by the portal in its frame with the tokens of the user who
   opened it: the refresh token goes to the token server the same way, and its answer (portal, user) must
   match ``DOMAIN`` and ``member_id`` of the request and a portal where the application is installed. The
@@ -22,8 +24,10 @@ the user's tokens, so the solutions write with the user's own rights in the port
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
@@ -80,6 +84,13 @@ async def event_fields(request: Request) -> dict[str, str]:
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise HookRefused(400) from None
     return out
+
+
+def sent_at(p: Mapping[str, str]) -> datetime | None:
+    """When the portal sent an event. It sets ``ts`` as the event happens, before the event enters the cloud's
+    queue, which may hold a removal for many minutes. None: no time, or not one."""
+    ts = p.get("ts", "")
+    return datetime.fromtimestamp(int(ts), UTC) if re.fullmatch(r"[0-9]{1,10}", ts) else None
 
 
 # the portal's own JavaScript library: the installation step calls its installFinish
@@ -159,7 +170,7 @@ def build_bitrix24_router(
                 "bitrix24 install: ONAPPUNINSTALL not bound (%s)", (exc.code or type(exc).__name__)[:40]
             )
             return "refused: removal event not bound"
-        gone = await store.record_install(grant.member_id, grant.portal, app_token, refs)
+        gone = await store.record_install(grant.member_id, grant.portal, app_token, refs, sent=sent_at(p))
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
     async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
@@ -214,9 +225,16 @@ def build_bitrix24_router(
         elif event == "ONAPPUNINSTALL":
             member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
             if member and app_token:
-                erased = await store.uninstall(member, app_token, refs)
-                result = "refused" if erased is None else f"uninstalled, {erased} connection(s) erased"
-        log.info("bitrix24 event %s: %s", event[:20] or "-", result)
+                done = await store.uninstall(member, app_token, refs, sent=sent_at(p))
+                if done is None:
+                    result = "refused"
+                elif done.late:
+                    result = f"a late removal, {done.erased} earlier connection(s) erased, installation kept"
+                else:
+                    result = f"uninstalled, {done.erased} connection(s) erased"
+        sent = sent_at(p)
+        age = "" if sent is None else f", sent {time.time() - sent.timestamp():.0f} s ago"
+        log.info("bitrix24 event %s: %s%s", event[:20] or "-", result, age)
         return PlainTextResponse("ok")
 
     async def verified(request: Request, form: Mapping[str, Any], lang: str) -> tuple[str, Bitrix24Grant]:
@@ -290,7 +308,12 @@ def build_bitrix24_router(
             secrets,
             label=portal,
             account=grant.member_id,
-            meta={"web": f"https://{portal}", "via": "app", "user": grant.user_id},
+            meta={
+                "web": f"https://{portal}",
+                "via": "app",
+                "user": grant.user_id,
+                "opened": int(time.time()),
+            },
         )
         request.state.sid, request.state.frame, request.state.issue_frame = sid, portal, sid
         log.info("bitrix24 app opened: connection %s", info.id)

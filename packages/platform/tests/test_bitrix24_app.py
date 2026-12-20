@@ -4,6 +4,7 @@ may do what. The token server and the portals are an ``httpx.MockTransport``; th
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import parse_qs, urlencode
@@ -131,11 +132,18 @@ def hook(app: FastAPI) -> httpx.AsyncClient:
 
 
 async def install(
-    app: FastAPI, net: B24Net, portal: str = A, *, token: str | None = None, user: str = "1"
+    app: FastAPI,
+    net: B24Net,
+    portal: str = A,
+    *,
+    token: str | None = None,
+    user: str = "1",
+    ts: int | str | None = None,
 ) -> httpx.Response:
     form = {
         "event": "ONAPPINSTALL",
         "data[VERSION]": "1",
+        "ts": str(int(time.time()) if ts is None else ts),
         "auth[access_token]": "AT-install",
         "auth[refresh_token]": net.issue(portal, user),
         "auth[domain]": portal,
@@ -146,11 +154,17 @@ async def install(
 
 
 async def uninstall(
-    app: FastAPI, portal: str = A, *, token: str | None = None, member: str | None = None
+    app: FastAPI,
+    portal: str = A,
+    *,
+    token: str | None = None,
+    member: str | None = None,
+    ts: int | str | None = None,
 ) -> None:
     form = {
         "event": "ONAPPUNINSTALL",
         "data[CLEAN]": "1",
+        "ts": str(int(time.time()) if ts is None else ts),
         "auth[domain]": portal,
         "auth[member_id]": member or MEMBER[portal],
         "auth[application_token]": token or APP_TOKEN[portal],
@@ -383,6 +397,194 @@ async def test_a_new_installation_of_the_portal_deletes_what_the_lost_removal_le
     await open_app(frame(app), net)
     await install(app, net, token="apptoken-acme-second-000")
     assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
+
+
+# --- a removal that comes after the next installation ---
+# Bitrix24 stamps an event (``ts``) when the portal raises it, and its queue delivers a removal 4 to 16 minutes
+# later; the application token stays the same when the portal installs again (both measured on a live portal).
+
+
+async def opened_at(engine: AsyncEngine, conn: str, at: int) -> None:
+    """Move an opening into the past: the tests do not wait for minutes."""
+    async with engine.begin() as c:
+        await c.execute(
+            text(
+                "UPDATE crm_connections SET created_at = to_timestamp(:at),"
+                " meta = meta || jsonb_build_object('opened', CAST(:at AS bigint)) WHERE id::text = :id"
+            ),
+            {"at": at, "id": conn},
+        )
+
+
+async def wrote_at(engine: AsyncEngine, conn: str, record: str, at: int) -> None:
+    """A row of the CRM journal and a price rule of this connection, made at ``at``."""
+    async with engine.begin() as c:
+        await c.execute(
+            text(
+                "INSERT INTO crm_writes (id, connection_id, owner, crm, action, record_id, created_at)"
+                " SELECT gen_random_uuid(), id, owner, crm, 'deal', :r, to_timestamp(:at)"
+                " FROM crm_connections WHERE id::text = :id"
+            ),
+            {"id": conn, "r": record, "at": at},
+        )
+        await c.execute(
+            text(
+                "INSERT INTO orders_rules (owner, target, rules, updated_at)"
+                " VALUES (:r, 'conn:' || :id, '{}', to_timestamp(:at))"
+            ),
+            {"id": conn, "r": record, "at": at},
+        )
+
+
+async def connections(engine: AsyncEngine) -> set[str]:
+    return {i for (i,) in await rows(engine, "SELECT id::text FROM crm_connections")}
+
+
+async def kept_rows(engine: AsyncEngine) -> tuple[list[str], list[str]]:
+    return (
+        [r for (r,) in await rows(engine, "SELECT record_id FROM crm_writes ORDER BY 1")],
+        [r for (r,) in await rows(engine, "SELECT owner FROM orders_rules ORDER BY 1")],
+    )
+
+
+@pytest.fixture
+async def no_rules(engine: AsyncEngine) -> AsyncIterator[None]:
+    yield
+    async with engine.begin() as c:
+        await c.execute(text("DELETE FROM orders_rules"))
+
+
+@pytest.mark.usefixtures("no_rules")
+async def test_a_late_removal_takes_the_earlier_installation_and_leaves_the_new_one(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Removed, installed again, and only then the event of that removal comes. The new installation stands:
+    its page opens, its connections and what they made stay. What the removal was about goes: connections
+    nobody opened since, and the rows older than the removal of one that the same browser opened again."""
+    now = int(time.time())
+    installed, removed, again = now - 900, now - 600, now - 540
+    await install(app, net, ts=installed)
+    returning, gone, newcomer = frame(app), frame(app), frame(app)
+    await open_app(returning, net, user="1")
+    (back,) = await connections(engine)
+    await open_app(gone, net, user="2")
+    (left,) = await connections(engine) - {back}
+    for conn in (back, left):
+        await opened_at(engine, conn, installed + 30)
+        await wrote_at(engine, conn, f"old-{conn[:4]}", installed + 60)
+
+    await install(app, net, ts=again)
+    assert (await open_app(returning, net, user="1")).status_code == 200  # the same connection goes on
+    await open_app(newcomer, net, user="3")
+    (new,) = await connections(engine) - {back, left}
+    await wrote_at(engine, back, "new-back", now - 60)
+    await wrote_at(engine, new, "new-new", now - 60)
+
+    with caplog.at_level("INFO", logger="alnuzum_platform.web.bitrix24"):
+        await uninstall(app, ts=removed)
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == [(MEMBER[A],)]
+    assert await connections(engine) == {back, new}
+    assert await kept_rows(engine) == (["new-back", "new-new"], ["new-back", "new-new"])
+    assert "a late removal" in caplog.text and "1 earlier connection(s) erased" in caplog.text
+    # the frames of the new installation go on, and the page opens from the portal
+    for client in (returning, newcomer):
+        assert "connections/" in (await client.get("/ru")).text
+    assert (await open_app(frame(app), net)).status_code == 200
+
+    # the event once more changes nothing; the removal of the new installation erases everything
+    await uninstall(app, ts=removed)
+    assert {back, new} < await connections(engine)
+    await uninstall(app, ts=now + 1)
+    assert await connections(engine) == set()
+    assert await kept_rows(engine) == ([], [])
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert (await open_app(frame(app), net)).status_code == 409
+
+
+@pytest.mark.parametrize("sent", ["same second", "soon after", "no time", "junk"])
+async def test_a_removal_not_proven_late_erases_everything(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, sent: str
+) -> None:
+    """Only a removal sent before the installation is late. One sent in the same second or with no readable
+    time erases everything, as the Market asks. The installation's own event came 30 s after it was sent:
+    the removal is compared with the sending, not with the arrival."""
+    now = int(time.time())
+    await install(app, net, ts=now - 900)
+    await install(app, net, ts=now - 30)
+    await open_app(frame(app), net)
+    times: dict[str, int | str] = {
+        "same second": now - 30,
+        "soon after": now - 10,
+        "no time": "",
+        "junk": "9" * 40,
+    }
+    await uninstall(app, ts=times[sent])
+    assert await connections(engine) == set()
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+@pytest.mark.parametrize("second", ["older", "no time"])
+async def test_the_last_installation_is_the_one_a_removal_is_compared_with(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, second: str
+) -> None:
+    """An installation event delivered twice, the older one last, does not move the installation back; one
+    without a time counts from its arrival."""
+    now = int(time.time())
+    await install(app, net, ts=now - 60)
+    await install(app, net, ts=now - 900 if second == "older" else "")
+    await open_app(frame(app), net)
+    await uninstall(app, ts=now - 300)
+    assert len(await connections(engine)) == 1
+    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
+
+
+async def test_an_installation_from_the_future_does_not_make_its_removal_late(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    now = int(time.time())
+    await install(app, net, ts=now + 10**8)
+    await open_app(frame(app), net)
+    await uninstall(app, ts=now + 5)
+    assert await connections(engine) == set()
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+@pytest.mark.parametrize("age", [600, 0, -60])
+async def test_a_removal_without_the_portals_token_changes_nothing_whatever_its_time(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, age: int
+) -> None:
+    """Late, current or from the future: a guessed token, another portal's token, another portal's id and no
+    token at all erase nothing of either portal, the earlier installation's connections included."""
+    now = int(time.time())
+    for portal in (A, B):
+        await install(app, net, portal, ts=now - 300)
+        await open_app(frame(app), net, portal)
+    for conn in await connections(engine):
+        await opened_at(engine, conn, now - 800)  # what a late removal would take
+    before = await connections(engine)
+    assert len(before) == 2
+    for token, member in (
+        ("apptoken-guessed-000000", MEMBER[A]),
+        (APP_TOKEN[B], MEMBER[A]),
+        (APP_TOKEN[A], MEMBER[B]),
+        (APP_TOKEN[A], "c" * 32),
+    ):
+        await uninstall(app, A, token=token, member=member, ts=now - age)
+    bare = {"event": "ONAPPUNINSTALL", "ts": str(now - age), "auth[member_id]": MEMBER[A]}
+    for form in (bare, bare | {"auth[application_token]": ""}):
+        assert (await hook(app).post("/hooks/bitrix24/events", data=form)).status_code == 200
+    assert await connections(engine) == before
+    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 2
+
+
+async def test_every_table_of_a_connection_says_when_its_row_was_made(engine: AsyncEngine) -> None:
+    """A late removal tells the earlier installation's rows by that time: a table without one would lose its
+    new rows too."""
+    named = "SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema()"
+    dated = {t for (t,) in await rows(engine, f"{named} AND column_name IN ('created_at', 'updated_at')")}
+    tables = {t for (t,) in await rows(engine, f"{named} AND column_name = 'connection_id'")}
+    assert len(tables) >= 9
+    assert tables | {"orders_rules", "mail_rules"} <= dated
 
 
 async def test_removal_deletes_the_rules_solutions_keep_by_connection(

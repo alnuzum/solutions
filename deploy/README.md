@@ -73,3 +73,8 @@ point at the stand. In both the application's addresses are:
 There is no installation wizard: the portal installs at once and posts `ONAPPINSTALL`, the platform keeps a hash
 of the portal's application token and binds `ONAPPUNINSTALL` to the same address. Removing the application
 deletes the portal's connections and all the solutions kept for them.
+
+Bitrix24 delivers `ONAPPUNINSTALL` minutes after the removal (4 to 16 measured), and the application token stays the
+same when the portal installs again. So the platform compares the times at which the portal sent the two events
+(`ts`): a removal sent before the installation that stands now erases only what the earlier installation left, and the
+log says `a late removal, N earlier connection(s) erased, installation kept, sent N s ago`.
