@@ -104,6 +104,7 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
             lang,
             status,
             own=own,
+            target=kit.portal_target(request, own),
             demos=sorted(await mail.demo_ids(request.app)),
             samples=list(samples().values()),
             q=quality(),

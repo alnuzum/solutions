@@ -458,6 +458,7 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
         used = await orders.store(request).runs_today(owner=owner)
         used_here = await orders.store(request).runs_today(ip_key=ip_key(request))
         full = await orders.store(request).demo_full({k: s.demo_limits(k) for k in demo})
+        ctx.setdefault("target", kit.portal_target(request, conns))
         return kit.page(
             request,
             "orders.html",

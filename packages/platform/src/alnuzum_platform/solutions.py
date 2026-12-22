@@ -6,7 +6,7 @@ templates and static files; the solution's startup and sweep run with the platfo
 """
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -88,6 +88,15 @@ class Kit:
             return await self.store_of(request).get(conn_id, Sessions.owner(sid))
         except ConnectionNotFound:
             raise PageError(404, "e_404_t", "e_404", lang) from None
+
+    @staticmethod
+    def portal_target(request: Request, own: Iterable[ConnectionInfo]) -> str:
+        """The target ("where to write") a start page opens with inside a Bitrix24 portal's frame: that portal
+        (``conn:<id>``), so nobody writes a real order into a demo account by not looking. Empty outside a
+        frame: the page's own default stands."""
+        frame = request.state.frame
+        mine = (c for c in own if c.meta.get("via") == "app" and c.endpoint == frame)
+        return next((f"conn:{c.id}" for c in mine), "") if frame else ""
 
     def page(self, request: Request, name: str, lang: str, status: int = 200, **ctx: Any) -> HTMLResponse:
         sid = request.state.sid

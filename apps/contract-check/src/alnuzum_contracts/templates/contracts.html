@@ -18,14 +18,14 @@
     {% if demos %}
     <h3>{{ t.c_demo }}</h3>
     <div class="picks">
-      {% for k in demos %}<label class="pick"><input type="radio" name="target" value="demo:{{ k }}" required{% if loop.first %} checked{% endif %}><span><svg class="ic" aria-hidden="true"><use href="#c-{{ k }}"/></svg>{{ t['crm_' ~ k] }}</span></label>{% endfor %}
+      {% for k in demos %}<label class="pick"><input type="radio" name="target" value="demo:{{ k }}" required{% if loop.first and not target %} checked{% endif %}><span><svg class="ic" aria-hidden="true"><use href="#c-{{ k }}"/></svg>{{ t['crm_' ~ k] }}</span></label>{% endfor %}
     </div>
     <p class="muted small">{{ t.c_demo_hint }}</p>
     {% endif %}
     <h3>{{ t.c_own }}</h3>
     {% if own %}
     <div class="picks">
-      {% for c in own %}<label class="pick"><input type="radio" name="target" value="conn:{{ c.id }}" required><span><svg class="ic" aria-hidden="true"><use href="#c-{{ c.crm.value }}"/></svg>{{ t['crm_' ~ c.crm.value] }} · {{ c.label }}</span></label>{% endfor %}
+      {% for c in own %}<label class="pick"><input type="radio" name="target" value="conn:{{ c.id }}" required{% if target == 'conn:' ~ c.id %} checked{% endif %}><span><svg class="ic" aria-hidden="true"><use href="#c-{{ c.crm.value }}"/></svg>{{ t['crm_' ~ c.crm.value] }} · {{ c.label }}</span></label>{% endfor %}
     </div>
     {% else %}
     <p class="muted small">{{ t.c_own_none }} <a class="open" href="/{{ lang }}">→</a></p>

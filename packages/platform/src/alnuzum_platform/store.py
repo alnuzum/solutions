@@ -18,7 +18,8 @@ the Bitrix24 application against the cloud portals.
 
 A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the portal's
 uninstall event erases exactly those, and leaves webhook connections of the same portal (``account`` is
-their host) alone.
+their host) alone. Its ``meta["opened"]`` (epoch seconds) is the last time the portal opened the application
+page for it: a removal that comes late is told from the installation after it by that time.
 """
 
 import asyncio
@@ -194,6 +195,21 @@ class Rotation:
     @property
     def ok(self) -> bool:
         return not (self.broken or self.left or self.unloaded)
+
+
+@dataclass(frozen=True)
+class Removal:
+    """What a portal's removal event did: how many connections went, and whether it was ``late``: sent before
+    the installation that stands now, so that installation stays."""
+
+    erased: int
+    late: bool = False
+
+
+def _opened(row: CrmConnection) -> datetime:
+    """When the portal last opened the application page for this connection."""
+    stamp = (row.meta or {}).get("opened")
+    return datetime.fromtimestamp(stamp, UTC) if isinstance(stamp, int) else row.created_at
 
 
 def _quoted(name: str) -> str:
@@ -553,22 +569,38 @@ class ConnectionStore:
     # --- the Bitrix24 application: portals where it is installed ---
 
     async def record_install(
-        self, member_id: str, portal: str, app_token: str, refs: Iterable[ConnectionRef] = ()
+        self,
+        member_id: str,
+        portal: str,
+        app_token: str,
+        refs: Iterable[ConnectionRef] = (),
+        *,
+        sent: datetime | None = None,
     ) -> int:
-        """The portal installed the application: its application token is kept as a hash. A portal installs
-        again under a new token only after a removal; when that removal never reached us, all the earlier
-        installation left is deleted now (see ``uninstall``). Returns how many connections that took."""
+        """The portal installed the application: its application token is kept as a hash, and the time the
+        portal sent the event (``sent``, its own clock) as the time of the installation, which a removal is
+        compared with (see ``uninstall``). An installation under another token means a removal that never
+        reached us: all the earlier installation left is deleted now. Under the same token it may be a
+        removal still on its way, an update of the application or the same event again: nothing is deleted.
+        Returns how many connections went."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
+        now = datetime.now(UTC)
+        # never in the future: the portal's next removal would look late, and its data would stay
+        at = min(sent or now, now)
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is not None and hmac.compare_digest(row.app_token_hash, digest):
-                row.portal = portal
+                row.portal, row.installed_at = portal, max(row.installed_at, at)
                 return 0
             gone = await self._purge_portal(session, member_id, refs)
             if row is None:
-                session.add(Bitrix24Install(member_id=member_id, portal=portal, app_token_hash=digest))
+                session.add(
+                    Bitrix24Install(
+                        member_id=member_id, portal=portal, app_token_hash=digest, installed_at=at
+                    )
+                )
             else:
-                row.portal, row.app_token_hash, row.installed_at = portal, digest, datetime.now(UTC)
+                row.portal, row.app_token_hash, row.installed_at = portal, digest, at
             return gone
 
     async def installed(self, member_id: str) -> str | None:
@@ -578,49 +610,94 @@ class ConnectionStore:
             return None if row is None else row.portal
 
     async def uninstall(
-        self, member_id: str, app_token: str, refs: Iterable[ConnectionRef] = ()
-    ) -> int | None:
+        self,
+        member_id: str,
+        app_token: str,
+        refs: Iterable[ConnectionRef] = (),
+        *,
+        sent: datetime | None = None,
+    ) -> Removal | None:
         """The portal removed the application: when ``app_token`` is the one it installed with, all that is
         kept for the portal goes (the Market's terms: all data once the product is no longer used) and the
-        installation is forgotten. Returns how many connections went, or None for a token that does not
-        match."""
+        installation is forgotten. None for a token that does not match.
+
+        The event comes minutes after the removal, and the token is the same after the portal installs again.
+        So a removal ``sent`` before the installation that stands now (both times are the portal's own) is
+        about an earlier one: that one's data goes, the installation and what was made since stay. Anything
+        not proven late (no time, the same second) erases everything."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is None or not hmac.compare_digest(row.app_token_hash, digest):
                 return None
+            if sent is not None and sent < row.installed_at:
+                return Removal(await self._purge_portal(session, member_id, refs, sent), late=True)
             await session.delete(row)
-            return await self._purge_portal(session, member_id, refs)
+            return Removal(await self._purge_portal(session, member_id, refs))
 
-    @staticmethod
-    async def _purge_portal(session: AsyncSession, member_id: str, refs: Iterable[ConnectionRef]) -> int:
-        """Delete the connections the application made on a portal, whoever owns them, with their keys and
-        journal, every row that names one of them in a ``connection_id`` column, and the rows of ``refs``."""
+    @classmethod
+    async def _purge_portal(
+        cls,
+        session: AsyncSession,
+        member_id: str,
+        refs: Iterable[ConnectionRef],
+        before: datetime | None = None,
+    ) -> int:
+        """Delete the connections the application made on a portal, whoever owns them, with all that is kept
+        for them. ``before``: only what was there at that time, so a connection opened since stays (the same
+        browser goes on with it after the portal installs again) and loses its older rows."""
         found = await session.execute(
-            select(CrmConnection.id)
+            select(CrmConnection)
             .where(CrmConnection.crm == CrmKind.BITRIX24.value, CrmConnection.account == member_id)
             .with_for_update()
         )
-        ids = [str(i) for i in found.scalars()]
-        if not ids:
-            return 0
-        tables = await session.execute(
+        gone: list[uuid.UUID] = []
+        stay: list[uuid.UUID] = []
+        for row in found.scalars():
+            (stay if before is not None and _opened(row) > before else gone).append(row.id)
+        refs = tuple(refs)
+        if gone:
+            await cls._purge_rows(session, gone, refs)
+            await session.execute(delete(CrmConnection).where(CrmConnection.id.in_(gone)))
+        if stay:
+            await cls._purge_rows(session, stay, refs, before)
+        return len(gone)
+
+    @staticmethod
+    async def _purge_rows(
+        session: AsyncSession,
+        conns: Iterable[uuid.UUID],
+        refs: Iterable[ConnectionRef],
+        before: datetime | None = None,
+    ) -> None:
+        """Delete every row that names one of these connections in a ``connection_id`` column, and the rows of
+        ``refs``; ``before``: only rows made (``created_at``) or, where that is not kept, last changed
+        (``updated_at``) by that time. A table that keeps neither loses them all."""
+        ids = [str(i) for i in conns]
+        columns = await session.execute(
             text(
-                "SELECT DISTINCT table_name FROM information_schema.columns"
-                " WHERE table_schema = current_schema() AND column_name = 'connection_id'"
-                " AND table_name <> 'crm_connections' ORDER BY 1"
+                "SELECT table_name, column_name FROM information_schema.columns"
+                " WHERE table_schema = current_schema() AND table_name <> 'crm_connections'"
+                " AND column_name IN ('connection_id', 'created_at', 'updated_at') ORDER BY 1, 2"
             )
         )
+        named: list[str] = []
+        dated: dict[str, str] = {}
+        for table, column in columns.all():
+            if column == "connection_id":
+                named.append(table)
+            else:
+                dated.setdefault(table, column)  # created_at sorts first
+        targets = [(table, "connection_id::text", ids) for table in named]
+        targets += [(r.table, _quoted(r.column), [r.template.format(id=i) for i in ids]) for r in refs]
         # names read from the schema or checked plain identifiers from code, quoted; the values are bound
-        for (table,) in tables.all():
-            sql = f"DELETE FROM {_quoted(table)} WHERE connection_id::text = ANY(:ids)"  # noqa: S608  # nosec B608
-            await session.execute(text(sql), {"ids": ids})
-        for ref in refs:
-            values = [ref.template.format(id=i) for i in ids]
-            sql = f"DELETE FROM {_quoted(ref.table)} WHERE {_quoted(ref.column)} = ANY(:values)"  # noqa: S608  # nosec B608
-            await session.execute(text(sql), {"values": values})
-        await session.execute(delete(CrmConnection).where(CrmConnection.id.in_([uuid.UUID(i) for i in ids])))
-        return len(ids)
+        for table, column, values in targets:
+            sql = f"DELETE FROM {_quoted(table)} WHERE {column} = ANY(:values)"  # noqa: S608  # nosec B608
+            bound: dict[str, Any] = {"values": values}
+            if before is not None and table in dated:
+                sql += f" AND {_quoted(dated[table])} <= :before"
+                bound["before"] = before
+            await session.execute(text(sql), bound)
 
     # --- journal of CRM writes and the daily quota ---
 

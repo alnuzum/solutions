@@ -127,6 +127,7 @@ def build(kit: Kit, winback: Winback) -> APIRouter:
             lang,
             status,
             own=own,
+            target=kit.portal_target(request, own),
             demos=sorted(await winback.demo_ids(request.app)),
             **ctx,
         )
