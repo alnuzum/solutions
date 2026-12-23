@@ -295,7 +295,13 @@ async def bitrix24_refresh(
         data = None
     # a foreign client or a dead token: 200 {"error": "wrong_client"}, 400 {"error": "invalid_grant"}
     if not isinstance(data, dict) or not data.get("access_token") or not data.get("refresh_token"):
-        raise CrmAuthError(f"authorisation refused: {_error(resp)}", crm="bitrix24", status=resp.status_code)
+        code = str(data.get("error", ""))[:40] if isinstance(data, dict) else ""
+        raise CrmAuthError(
+            f"authorisation refused: {_error(resp)}",
+            crm="bitrix24",
+            status=resp.status_code,
+            code=code or None,
+        )
     try:
         portal = portal_host(urlsplit(str(data.get("client_endpoint", ""))).hostname or "")
     except ValueError:

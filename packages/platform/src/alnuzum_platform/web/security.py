@@ -182,7 +182,7 @@ SECURITY_HEADERS = {
 
 Handler = Callable[[Request], Awaitable[Response]]
 # exact paths outside the per-address limit (voice-to-crm's ``HOOK`` is the second)
-UNLIMITED = frozenset({"/health", "/hooks/voice/telegram"})
+UNLIMITED = frozenset({"/health", "/hooks/voice/telegram", "/hooks/bitrix24/events"})
 
 
 def make_middleware(
@@ -191,8 +191,9 @@ def make_middleware(
     async def middleware(request: Request, call_next: Handler) -> Response:
         path = request.url.path
         # the Telegram webhook proves itself with its own secret and has its own quotas: Telegram's few shared
-        # addresses must not run into the per-address limit. The CRM hooks go to the database on every
-        # request, so they stay under it
+        # addresses must not run into the per-address limit. Neither must those of the Bitrix24 cloud, which
+        # sends an event once: that route drops junk before the database and counts the rest itself. The
+        # other CRM hooks go to the database on every request, so they stay under the limit
         if path not in UNLIMITED and not path.startswith("/static/"):
             ip = request.client.host if request.client else "?"
             if not limiter.allow(ip, request.method):

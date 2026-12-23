@@ -16,10 +16,10 @@ the Zoho hosts against the CRM's own domains, the Bitrix24 webhook against the c
 the Odoo address for https and public IPs (and again on every connect, see ``netguard``), the portal of
 the Bitrix24 application against the cloud portals.
 
-A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the portal's
-uninstall event erases exactly those, and leaves webhook connections of the same portal (``account`` is
-their host) alone. Its ``meta["opened"]`` (epoch seconds) is the last time the portal opened the application
-page for it: a removal that comes late is told from the installation after it by that time.
+A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the application's
+removal from the portal erases exactly those, and leaves webhook connections of the same portal (``account``
+is their host) alone. Its ``meta["opened"]`` (epoch seconds) is the last time the portal opened the
+application page for it: one opened since a removal belongs to the installation after it, and stays.
 """
 
 import asyncio
@@ -36,6 +36,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from alnuzum_crm.bitrix24 import parse_webhook, portal_host
@@ -198,12 +199,27 @@ class Rotation:
 
 
 @dataclass(frozen=True)
-class Removal:
-    """What a portal's removal event did: how many connections went, and whether it was ``late``: sent before
-    the installation that stands now, so that installation stays."""
+class Installation:
+    """A portal where the Bitrix24 application is installed. ``at``: when the portal sent the last event of
+    an installation or an update we took, by its own clock."""
 
-    erased: int
-    late: bool = False
+    member_id: str
+    portal: str
+    app_token_hash: str
+    at: datetime
+
+    def signed(self, app_token: str) -> bool:
+        return hmac.compare_digest(self.app_token_hash, _token_hash(app_token))
+
+
+def _event_time(sent: datetime | None) -> datetime:
+    """Never in the future: the portal's next removal would look late, and its data would stay."""
+    now = datetime.now(UTC)
+    return min(sent or now, now)
+
+
+def _token_hash(app_token: str) -> str:
+    return hashlib.sha256(app_token.encode()).hexdigest()
 
 
 def _opened(row: CrmConnection) -> datetime:
@@ -568,6 +584,25 @@ class ConnectionStore:
 
     # --- the Bitrix24 application: portals where it is installed ---
 
+    async def forget_earlier(
+        self, member_id: str, refs: Iterable[ConnectionRef], sent: datetime | None = None
+    ) -> int:
+        """The portal had no subscription of ours when it sent an installation event: updates keep them and
+        only a removal takes them away, so the installation we know of was removed and nobody told us. It is
+        forgotten and what is older than the event (``sent``) goes; a connection opened since stays.
+
+        Committed before the portal is asked to subscribe us again, so it does not depend on what comes next:
+        once the subscription is there, no later event can tell such a portal from an updated one. An
+        installation recorded at the time of this very event or later stands. Returns how many connections
+        went."""
+        at = _event_time(sent)
+        async with self._sessions.begin() as session:
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is None or row.installed_at >= at:
+                return 0  # without an installation record_install does the same
+            await session.delete(row)
+            return await self._purge_portal(session, member_id, refs, at)
+
     async def record_install(
         self,
         member_id: str,
@@ -575,67 +610,109 @@ class ConnectionStore:
         app_token: str,
         refs: Iterable[ConnectionRef] = (),
         *,
-        fresh: bool,
         sent: datetime | None = None,
-    ) -> int:
-        """The portal installed the application or updated it: its application token is kept as a hash. An
-        update gives a new token, an installation after a removal may give the same one, so the token does
-        not tell them apart; ``fresh`` does: the portal had no subscription of ours, and only a removal
-        takes them away.
+    ) -> int | None:
+        """The portal installed the application or updated it: its application token is kept as a hash, with
+        the time of the event by the portal's own clock (``sent``). An update brings a new token and deletes
+        nothing (see ``forget_earlier`` for an installation from scratch); with no installation standing,
+        whatever is older was left by an earlier one, and goes.
 
-        ``fresh``: an installation from scratch, ``sent`` (the portal's own clock) is its time, which a
-        removal is compared with (see ``uninstall``). What is older was made by an installation whose removal
-        never reached us, and goes now; a connection opened since stays. Otherwise it is an update or the same
-        event again: only the token changes. Returns how many connections went."""
-        digest = hashlib.sha256(app_token.encode()).hexdigest()
-        now = datetime.now(UTC)
-        # never in the future: the portal's next removal would look late, and its data would stay
-        at = min(sent or now, now)
+        Returns how many connections went; None and no change for an event older than the last one taken, or
+        for another token without a time: an old token brought back would refuse the portal's removal."""
+        digest = _token_hash(app_token)
+        at = _event_time(sent)
         async with self._sessions.begin() as session:
-            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            # two events of a first installation at once: the second waits for the row of the first
+            await session.execute(
+                insert(Bitrix24Install)
+                .values(member_id=member_id, portal=portal, app_token_hash="", installed_at=at)
+                .on_conflict_do_nothing()
+            )
+            row = await session.get_one(Bitrix24Install, member_id, with_for_update=True)
+            new = not row.app_token_hash
+            if not new and (
+                at < row.installed_at
+                or (sent is None and not hmac.compare_digest(row.app_token_hash, digest))
+            ):
+                return None
+            row.portal, row.app_token_hash, row.installed_at = portal, digest, at
+            return await self._purge_portal(session, member_id, refs, at) if new else 0
+
+    async def installation(self, member_id: str) -> Installation | None:
+        async with self._sessions() as session:
+            row = await session.get(Bitrix24Install, member_id)
             if row is None:
-                row = Bitrix24Install(
-                    member_id=member_id, portal=portal, app_token_hash=digest, installed_at=at
-                )
-                session.add(row)
-                fresh = True  # nothing stands: whatever is there was left by an earlier installation
-            row.portal, row.app_token_hash = portal, digest
-            if not fresh:
-                return 0
-            row.installed_at = max(row.installed_at, at)
-            return await self._purge_portal(session, member_id, refs, at)
+                return None
+            return Installation(row.member_id, row.portal, row.app_token_hash, row.installed_at)
 
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
-        async with self._sessions() as session:
-            row = await session.get(Bitrix24Install, member_id)
-            return None if row is None else row.portal
+        found = await self.installation(member_id)
+        return None if found is None else found.portal
 
-    async def uninstall(
+    async def portal_keys(
+        self, member_id: str, limit: int
+    ) -> Sequence[tuple[ConnectionInfo, dict[str, str]]]:
+        """The connections the application made on a portal that still hold keys, to ask the portal with:
+        working ones first, then the last opened."""
+        async with self._sessions() as session:
+            found = await session.execute(
+                select(CrmConnection).where(
+                    CrmConnection.crm == CrmKind.BITRIX24.value,
+                    CrmConnection.account == member_id,
+                    CrmConnection.status != "disabled",
+                    CrmConnection.secret.is_not(None),
+                )
+            )
+            picked = sorted(found.scalars(), key=lambda r: (r.status == "active", _opened(r)), reverse=True)
+            return [
+                (
+                    ConnectionInfo.of(r),
+                    json.loads(self._keyring.decrypt(r.secret or b"", _aad(r.id, r.crm))),
+                )
+                for r in picked[:limit]
+            ]
+
+    async def portals_in_doubt(self) -> Sequence[str]:
+        """``member_id`` of portals the application may be gone from: a key of a connection there does not
+        work any more, or there are connections without an installation."""
+        async with self._sessions() as session:
+            found = await session.execute(
+                select(CrmConnection.account)
+                .outerjoin(Bitrix24Install, Bitrix24Install.member_id == CrmConnection.account)
+                .where(
+                    CrmConnection.crm == CrmKind.BITRIX24.value,
+                    CrmConnection.meta["via"].astext == "app",
+                    or_(
+                        Bitrix24Install.member_id.is_(None),
+                        and_(CrmConnection.status == "reauth_required", CrmConnection.secret.is_not(None)),
+                    ),
+                )
+                .distinct()
+            )
+            return list(found.scalars())
+
+    async def forget_portal(
         self,
         member_id: str,
-        app_token: str,
-        refs: Iterable[ConnectionRef] = (),
-        *,
-        sent: datetime | None = None,
-    ) -> Removal | None:
-        """The portal removed the application: when ``app_token`` is the one it installed with, all that is
-        kept for the portal goes (the Market's terms: all data once the product is no longer used) and the
-        installation is forgotten. None for a token that does not match.
-
-        The event comes minutes after the removal, and the token is the same after the portal installs again.
-        So a removal ``sent`` before the installation that stands now (both times are the portal's own) is
-        about an earlier one, whose data went when this one was recorded: nothing changes. Anything not proven
-        late (no time, the same second) erases everything."""
-        digest = hashlib.sha256(app_token.encode()).hexdigest()
+        refs: Iterable[ConnectionRef],
+        standing: Installation | None,
+        before: datetime,
+    ) -> int | None:
+        """The portal has no application any more: all that is kept for it goes (the Market's terms: all data
+        once the product is no longer used) and the installation is forgotten. ``standing`` and ``before``:
+        the installation the portal was asked about and when. If the portal has installed or updated the
+        application since, None and nothing changes; a connection opened since stays for the installation
+        whose event is still on its way."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
-            if row is None or not hmac.compare_digest(row.app_token_hash, digest):
+            if (None if row is None else (row.app_token_hash, row.installed_at)) != (
+                None if standing is None else (standing.app_token_hash, standing.at)
+            ):
                 return None
-            if sent is not None and sent < row.installed_at:
-                return Removal(0, late=True)
-            await session.delete(row)
-            return Removal(await self._purge_portal(session, member_id, refs))
+            if row is not None:
+                await session.delete(row)
+            return await self._purge_portal(session, member_id, refs, before)
 
     @classmethod
     async def _purge_portal(
@@ -643,11 +720,11 @@ class ConnectionStore:
         session: AsyncSession,
         member_id: str,
         refs: Iterable[ConnectionRef],
-        before: datetime | None = None,
+        before: datetime,
     ) -> int:
         """Delete the connections the application made on a portal, whoever owns them, with all that is kept
-        for them. ``before``: only what was there at that time, so a connection opened since stays (the same
-        browser goes on with it after the portal installs again) and loses its older rows."""
+        for them, as of ``before``: a connection opened since stays (the same browser goes on with it after
+        the portal installs again) and loses its older rows."""
         found = await session.execute(
             select(CrmConnection)
             .where(CrmConnection.crm == CrmKind.BITRIX24.value, CrmConnection.account == member_id)
@@ -656,7 +733,7 @@ class ConnectionStore:
         gone: list[uuid.UUID] = []
         stay: list[uuid.UUID] = []
         for row in found.scalars():
-            (stay if before is not None and _opened(row) > before else gone).append(row.id)
+            (stay if _opened(row) > before else gone).append(row.id)
         refs = tuple(refs)
         if gone:
             await cls._purge_rows(session, gone, refs)

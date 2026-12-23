@@ -11,12 +11,16 @@ How a request proves where it came from:
   ``ONAPPUPDATE``, with a new application token, proven the same way. It replaces the hash and deletes
   nothing. An installation after a removal that never reached us looks the same but for one thing: the portal
   drops our subscriptions with the application and keeps them through updates. So a portal that had no
-  ``ONAPPUNINSTALL`` of ours installs from scratch, and what is older goes
-  (``ConnectionStore.record_install``).
-- ``ONAPPUNINSTALL`` carries no token, only the portal's ``member_id`` and its application token: it erases
-  the portal's connections only when that token matches the hash. It comes minutes after the removal, and the
-  token does not change when the portal installs the same version again: a removal sent before the
-  installation that stands now changes nothing (``ConnectionStore.uninstall``).
+  ``ONAPPUNINSTALL`` installs from scratch, and what is older goes (``ConnectionStore.forget_earlier``).
+- ``ONAPPUNINSTALL`` carries no key, only the portal's ``member_id`` and its application token, which must
+  match the hash. Any employee can learn that token (it comes with every event they subscribe to), so the
+  portal is asked with a key of one of its connections, and only its own word that the application is not
+  there erases the portal's data (``portal_has_it``). With no key left to ask with, the token is all the
+  proof there is. The event comes minutes after the removal, and the token does not change when the portal
+  installs the same version again: a removal sent before the installation that stands now changes nothing.
+- Bitrix24 sends an event once. A removal that did not reach us, or that the portal did not confirm, is
+  found by the sweep: the keys of that portal stop working, it is asked the same way and erased whole
+  (``sweep_portals``).
 - The application page (``/b24/app``) is opened by the portal in its frame with the tokens of the user who
   opened it: the refresh token goes to the token server the same way, and its answer (portal, user) must
   match ``DOMAIN`` and ``member_id`` of the request and a portal where the application is installed. The
@@ -32,8 +36,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
@@ -42,17 +47,17 @@ from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
 from alnuzum_crm.bitrix24 import portal_host
-from alnuzum_crm.errors import CrmAuthError, CrmError
+from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
 from alnuzum_crm.oauth import Bitrix24Grant
 from alnuzum_crm.types import CrmKind
-from alnuzum_platform.store import ConnectionRef, ConnectionStore
+from alnuzum_platform.store import ConnectionDisabled, ConnectionNotFound, ConnectionRef, ConnectionStore
 
 if TYPE_CHECKING:
     from alnuzum_platform.solutions import Solution
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import texts
 from alnuzum_platform.web.routes import HOOK_BODY_LIMIT, HookRefused, PageError, redirect
-from alnuzum_platform.web.security import Sessions
+from alnuzum_platform.web.security import RateLimiter, Sessions
 
 log = logging.getLogger("alnuzum_platform.web.bitrix24")
 
@@ -94,9 +99,11 @@ async def event_fields(request: Request) -> dict[str, str]:
 
 def sent_at(p: Mapping[str, str]) -> datetime | None:
     """When the portal sent an event. It sets ``ts`` as the event happens, before the event enters the cloud's
-    queue, which may hold a removal for many minutes. None: no time, or not one."""
+    queue, which may hold a removal for many minutes. None: no time, or none a real event could have."""
     ts = p.get("ts", "")
-    return datetime.fromtimestamp(int(ts), UTC) if re.fullmatch(r"[0-9]{1,10}", ts) else None
+    if not re.fullmatch(r"[0-9]{1,10}", ts) or abs(time.time() - int(ts)) > EVENT_AGE:
+        return None
+    return datetime.fromtimestamp(int(ts), UTC)
 
 
 # the portal's own JavaScript library: the installation step calls its installFinish
@@ -106,6 +113,20 @@ BX24_LIBRARY = "https://api.bitrix24.com/api/v1/"
 # ONAPPINSTALL may reach us a moment later: the first opening waits that long for the installation
 INSTALL_WAIT = 25.0
 INSTALL_POLL = 0.5
+# the events we act on and what each must carry to be looked at
+PORTAL_PROOF = {
+    "auth[member_id]": r"[0-9A-Za-z]{8,64}",
+    "auth[application_token]": r"[0-9A-Za-z._-]{8,128}",
+}
+EVENTS = {
+    "ONAPPUNINSTALL": PORTAL_PROOF,
+    "ONAPPINSTALL": PORTAL_PROOF | {"auth[refresh_token]": r"[!-~]{1,512}"},
+    "ONAPPUPDATE": PORTAL_PROOF | {"auth[refresh_token]": r"[!-~]{1,512}"},
+}
+# seconds: a time further from now is not the time of an event
+EVENT_AGE = 7 * 86400
+# with how many keys of its connections a portal is asked whether the application is there
+KEYS_ASKED = 5
 
 
 def portal_lang(value: str | None) -> str:
@@ -124,6 +145,57 @@ async def installed_soon(store: ConnectionStore, member_id: str) -> str | None:
         await asyncio.sleep(INSTALL_POLL)
 
 
+class Answer(Enum):
+    """What a portal says about our application on it."""
+
+    YES = "installed"
+    NO = "not installed"
+    UNCLEAR = "no answer that says either"
+    NO_KEY = "nothing to ask with"
+
+
+async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_id: str) -> Answer:
+    """Ask the portal whether our application is installed there, with the keys of the connections it made. A
+    dead key proves nothing (it dies with its employee too), so the next one is tried."""
+    keys = await store.portal_keys(member_id, KEYS_ASKED)
+    for info, secrets in keys:
+        try:
+            there = await connectors.bitrix24_installed(info, secrets, store)
+        except (ConnectionDisabled, ConnectionNotFound):
+            continue  # disconnected or erased a moment ago
+        except (CrmUnavailable, CrmRateLimited):
+            return Answer.UNCLEAR
+        if there is not None:
+            return Answer.YES if there else Answer.NO
+    return Answer.UNCLEAR if keys else Answer.NO_KEY
+
+
+async def sweep_portals(
+    store: ConnectionStore, connectors: Connectors, refs: Iterable[ConnectionRef] = ()
+) -> int:
+    """Bitrix24 does not repeat an event that did not reach us, so a removal may be lost: portals whose keys
+    stopped working are asked, and one that says the application is not there is erased whole. A failure of
+    the network or of a server is not such an answer. Returns how many portals went."""
+    refs = tuple(refs)
+    erased = 0
+    for member in await store.portals_in_doubt():
+        try:
+            asked = datetime.now(UTC)
+            standing = await store.installation(member)
+            there = await portal_has_it(store, connectors, member)
+            # without an installation and a key: a connection put while the portal's removal erased the rest
+            if there is not Answer.NO and not (standing is None and there is Answer.NO_KEY):
+                continue
+            gone = await store.forget_portal(member, refs, standing, asked)
+        except Exception:  # one portal must not stop the round; no details: they may hold data
+            log.warning("bitrix24 sweep: a portal failed")
+            continue
+        if gone is not None:
+            erased += 1
+            log.info("bitrix24 sweep: the application is gone from a portal, %d connection(s) erased", gone)
+    return erased
+
+
 def build_bitrix24_router(
     sessions: Sessions,
     connectors: Connectors,
@@ -133,6 +205,7 @@ def build_bitrix24_router(
     """``refs``: the solutions' columns that name a connection, deleted with the portal's connections."""
     router = APIRouter()
     s = connectors.settings
+    counted = RateLimiter(s.rate_events_per_minute, s.rate_events_per_minute)
 
     def store_of(request: Request) -> ConnectionStore:
         found: ConnectionStore | None = request.app.state.store
@@ -152,9 +225,7 @@ def build_bitrix24_router(
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
     async def install(store: ConnectionStore, p: Mapping[str, str], *, update: bool = False) -> str:
-        member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
-        if not (member and app_token and p.get("auth[refresh_token]")):
-            return "ignored"
+        member, app_token = p["auth[member_id]"], p["auth[application_token]"]
         try:
             grant = await connectors.bitrix24_grant(p["auth[refresh_token]"])
         except CrmError:
@@ -167,27 +238,52 @@ def build_bitrix24_router(
             return "refused"
         if not admin:
             return "refused: not an administrator"
+        sent, gone = sent_at(p), 0
         try:
-            fresh = await connectors.bitrix24_bind_uninstall(grant)
+            # an update never deletes, whatever the portal says about its subscriptions
+            if not update and not await connectors.bitrix24_subscribed(grant):
+                gone = await store.forget_earlier(member, refs, sent)
+            await connectors.bitrix24_bind_uninstall(grant)
         except CrmError as exc:
-            # without the event the portal's removal never reaches us and nothing would delete its data: the
-            # installation does not count, and the application page asks to install again
+            # without the event only the sweep would learn of the portal's removal, and only while a key of a
+            # connection is there to ask with: the installation does not count, and the application page asks
+            # to install again
             log.warning(
                 "bitrix24 install: ONAPPUNINSTALL not bound (%s)", (exc.code or type(exc).__name__)[:40]
             )
             return "refused: removal event not bound"
-        fresh = fresh and not update  # an update never deletes
-        gone = await store.record_install(
-            grant.member_id, grant.portal, app_token, refs, fresh=fresh, sent=sent_at(p)
-        )
+        recorded = await store.record_install(member, grant.portal, app_token, refs, sent=sent)
+        if recorded is None:
+            return "ignored: older than the installation that stands"
         try:
             await connectors.bitrix24_bind_update(grant)
         except CrmError as exc:
             # an update comes as ONAPPINSTALL too: the installation counts without this one
             log.warning("bitrix24 install: ONAPPUPDATE not bound (%s)", (exc.code or type(exc).__name__)[:40])
-        if not fresh:
-            return "updated, the portal's data kept"
+        gone += recorded
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
+
+    async def removal(store: ConnectionStore, p: Mapping[str, str]) -> str:
+        """The application token alone does not prove a removal: any employee can learn it from an event of
+        their own subscription. The portal is asked, and a removal it does not confirm waits for the sweep."""
+        member, app_token = p["auth[member_id]"], p["auth[application_token]"]
+        standing = await store.installation(member)
+        if standing is None or not standing.signed(app_token):
+            return "refused"
+        sent = sent_at(p)
+        if sent is not None and sent < standing.at:
+            return "a late removal, installation kept"
+        asked = datetime.now(UTC)
+        there = await portal_has_it(store, connectors, member)
+        if there is Answer.YES:
+            return "refused: the portal has the application"
+        if there is Answer.UNCLEAR:
+            return "not confirmed by the portal, left to the sweep"
+        # NO, or no key to ask with: then the application token is all the proof there is
+        gone = await store.forget_portal(member, refs, standing, asked)
+        if gone is None:
+            return "installed again meanwhile, kept"
+        return f"uninstalled, {gone} connection(s) erased"
 
     async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
         """The portal also opens this address in its frame once, as the installation step of the Market
@@ -227,30 +323,32 @@ def build_bitrix24_router(
 
     @router.post("/hooks/bitrix24/events")
     async def events(request: Request) -> Response:
-        """Events of portals where the application is installed. Always 200 for what the portal may send
-        (it would retry); nothing changes unless the request proves its portal."""
+        """Events of portals where the application is installed. Bitrix24 sends each of them once, whatever we
+        answer; nothing changes unless the request proves its portal."""
         p = await event_fields(request)
         event = p.get("event", "").upper()
-        if not event and (step := await install_step(request, p)) is not None:
-            log.info("bitrix24 install step shown")
-            return step
+        ip = request.client.host if request.client else "?"
+        if not event:  # a browser's address: the installation step is under the limit of every page
+            if not request.app.state.limiter.allow(ip, request.method):
+                raise HookRefused(429)
+            if (step := await install_step(request, p)) is not None:
+                log.info("bitrix24 install step shown")
+                return step
+        # junk stops here, before the count and the database: any employee of any portal can subscribe this
+        # address to any event, and it comes from the same addresses as the removals
+        if event not in EVENTS or not all(re.fullmatch(v, p.get(k, "")) for k, v in EVENTS[event].items()):
+            return PlainTextResponse("ok")
+        if not counted.allow(ip, request.method):
+            raise HookRefused(429)  # lost: a removal is then found by the sweep
         store = store_of(request)
         result = "ignored"
-        if event in ("ONAPPINSTALL", "ONAPPUPDATE") and connectors.bitrix24_app_on():
+        if event == "ONAPPUNINSTALL":
+            result = await removal(store, p)
+        elif connectors.bitrix24_app_on():
             result = await install(store, p, update=event == "ONAPPUPDATE")
-        elif event == "ONAPPUNINSTALL":
-            member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
-            if member and app_token:
-                done = await store.uninstall(member, app_token, refs, sent=sent_at(p))
-                if done is None:
-                    result = "refused"
-                elif done.late:
-                    result = "a late removal, installation kept"
-                else:
-                    result = f"uninstalled, {done.erased} connection(s) erased"
         sent = sent_at(p)
         age = "" if sent is None else f", sent {time.time() - sent.timestamp():.0f} s ago"
-        log.info("bitrix24 event %s: %s%s", event[:20] or "-", result, age)
+        log.info("bitrix24 event %s: %s%s", event, result, age)
         return PlainTextResponse("ok")
 
     async def verified(request: Request, form: Mapping[str, Any], lang: str) -> tuple[str, Bitrix24Grant]:

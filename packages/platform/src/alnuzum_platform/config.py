@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     # requests per minute from one IP address: all of them, and POSTs
     rate_per_minute: int = 120
     rate_post_per_minute: int = 20
+    # events of the Bitrix24 application from one address: the cloud sends those of every portal from the
+    # same few addresses, once, and one refused here is lost
+    rate_events_per_minute: int = 120
     # how often every active connection is checked for access removed on the CRM side; 0 = never
     sweep_minutes: int = 30
 
