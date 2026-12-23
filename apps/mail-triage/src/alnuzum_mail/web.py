@@ -98,13 +98,14 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
         sid = kit.ensure_session(request)
         st = kit.store_of(request)
         own = [c for c in await st.list(kit.owner(sid)) if c.status == "active"]
+        # a refused form comes back with the CRM the visitor chose, not with the portal's own
+        ctx.setdefault("target", kit.portal_target(request, own))
         return kit.page(
             request,
             "mail.html",
             lang,
             status,
             own=own,
-            target=kit.portal_target(request, own),
             demos=sorted(await mail.demo_ids(request.app)),
             samples=list(samples().values()),
             q=quality(),
@@ -125,7 +126,8 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
             return await start(request, lang, status=413, error="e_size")
         sid = kit.need_csrf(request, form, lang)
         owner = kit.owner(sid)
-        info, demo = await target(request, lang, str(form.get("target") or ""))
+        chosen = str(form.get("target") or "")
+        info, demo = await target(request, lang, chosen)
         # only what costs nothing is checked before the quota: which input and its size
         sample = str(form.get("sample") or "")
         data = await _file(form)
@@ -133,12 +135,12 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
         pasted = text if isinstance(text, str) and text.strip() else None
         if data is None and pasted is None and sample:
             if sample not in samples() or not demo:
-                return await start(request, lang, status=400, error="e_sample")
+                return await start(request, lang, status=400, error="e_sample", target=chosen)
             data = sample_bytes(samples()[sample]["file"])
         if not data and not pasted:
-            return await start(request, lang, status=400, error="e_empty")
+            return await start(request, lang, status=400, error="e_empty", target=chosen)
         if (data and len(data) > intake.MAX_BYTES) or (pasted and len(pasted) > intake.MAX_PASTE):
-            return await start(request, lang, status=413, error="e_size")
+            return await start(request, lang, status=413, error="e_size", target=chosen)
         ms = mail.store(request.app, kit)
         try:
             run_id = await ms.reserve_run(
@@ -150,7 +152,7 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
                 limits=mail.settings.limits(),
             )
         except RunsExceeded:
-            return await start(request, lang, status=429, error="e_runs")
+            return await start(request, lang, status=429, error="e_runs", target=chosen)
         try:
             await mail.read(
                 request.app,
@@ -166,7 +168,9 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
                 ip_key=ip_key(request),
             )
         except MailError as exc:
-            return await start(request, lang, status=422, error=exc.code, error_n=_limit(exc.code))
+            return await start(
+                request, lang, status=422, error=exc.code, error_n=_limit(exc.code), target=chosen
+            )
         return redirect(f"/{lang}/mail/{run_id}")
 
     async def own_run(request: Request, lang: str, run_id: str) -> RunInfo:

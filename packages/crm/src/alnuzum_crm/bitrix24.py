@@ -160,6 +160,17 @@ def _token_refused(resp: httpx.Response) -> bool:
     return isinstance(data, dict) and str(data.get("error", "")) in TOKEN_REFUSED
 
 
+def application_gone(exc: CrmError) -> bool:
+    """The answer says that our application is not installed on the portal: ``APPLICATION_NOT_FOUND`` of the
+    portal (apidocs.bitrix24.ru/settings/app-uninstallation.html), ``ERROR_OAUTH`` "Application not installed"
+    when the portal had to ask the token server (errors of bitrix24/b24pysdk), ``NOT_INSTALLED`` of the token
+    server. A dead token (``invalid_grant``, ``expired_token``) does not say it, and neither does a refusal of
+    our own keys (``wrong_client``, ``invalid_client``)."""
+    return exc.code in ("APPLICATION_NOT_FOUND", "NOT_INSTALLED") or (
+        exc.code == "ERROR_OAUTH" and "not installed" in exc.message.lower()
+    )
+
+
 def _dt(value: Any) -> datetime | None:
     return datetime.fromisoformat(str(value)) if value else None
 

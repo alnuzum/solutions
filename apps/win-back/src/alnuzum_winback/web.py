@@ -121,13 +121,14 @@ def build(kit: Kit, winback: Winback) -> APIRouter:
     async def start(request: Request, lang: str, *, status: int = 200, **ctx: Any) -> HTMLResponse:
         sid = kit.ensure_session(request)
         own = [c for c in await kit.store_of(request).list(kit.owner(sid)) if c.status == "active"]
+        # a refused form comes back with the CRM the visitor chose, not with the portal's own
+        ctx.setdefault("target", kit.portal_target(request, own))
         return kit.page(
             request,
             "winback.html",
             lang,
             status,
             own=own,
-            target=kit.portal_target(request, own),
             demos=sorted(await winback.demo_ids(request.app)),
             **ctx,
         )
@@ -141,7 +142,8 @@ def build(kit: Kit, winback: Winback) -> APIRouter:
         lang = _lang(lang)
         form = await request.form(max_files=0, max_fields=4, max_part_size=1024)
         sid = kit.need_csrf(request, form, lang)
-        info, demo = await target(request, lang, str(form.get("target") or ""))
+        chosen = str(form.get("target") or "")
+        info, demo = await target(request, lang, chosen)
         ws = store_of(request, lang)
         try:
             scan_id = await ws.reserve_scan(
@@ -154,11 +156,11 @@ def build(kit: Kit, winback: Winback) -> APIRouter:
                 now=winback.now(),
             )
         except ScansExceeded:
-            return await start(request, lang, status=429, error="e_scans")
+            return await start(request, lang, status=429, error="e_scans", target=chosen)
         try:
             await winback.scan(request.app, scan_id=scan_id, info=info, demo=demo)
         except WinbackError as exc:
-            return await start(request, lang, status=422, error=exc.code)
+            return await start(request, lang, status=422, error=exc.code, target=chosen)
         return redirect(f"/{lang}/winback/{scan_id}")
 
     async def own_scan(request: Request, lang: str, scan_id: str) -> ScanInfo:

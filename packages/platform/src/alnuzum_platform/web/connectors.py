@@ -27,8 +27,15 @@ import httpx
 
 from alnuzum_crm.amocrm import AmoCRM, Kommo
 from alnuzum_crm.base import CRM
-from alnuzum_crm.bitrix24 import Bitrix24, parse_webhook
-from alnuzum_crm.errors import CrmAuthError, CrmError, CrmPermissionError, CrmValidationError
+from alnuzum_crm.bitrix24 import Bitrix24, application_gone, parse_webhook
+from alnuzum_crm.errors import (
+    CrmAuthError,
+    CrmError,
+    CrmPermissionError,
+    CrmRateLimited,
+    CrmUnavailable,
+    CrmValidationError,
+)
 from alnuzum_crm.http import RetryPolicy
 from alnuzum_crm.netguard import check_public_url
 from alnuzum_crm.oauth import (
@@ -236,31 +243,90 @@ class Connectors:
         ) as adapter:
             return (await adapter.call("user.admin")).get("result") is True
 
+    async def bitrix24_subscribed(self, grant: Bitrix24Grant) -> bool:
+        """Whether the portal has a subscription of the application to its removal (an administrator sees all
+        of them). A portal keeps the subscriptions through updates and drops them only with the application,
+        so False means an installation from scratch. Asked before subscribing: a repeated ``event.bind``
+        answers "already" about its own first try too. The handler's address does not matter: after a move
+        of this site the portals have the old one."""
+        async with self._bitrix24_of(grant) as adapter:
+            found = (await adapter.call("event.get")).get("result")
+        if not isinstance(found, list):
+            raise CrmUnavailable("no list of subscriptions in the answer", crm=CrmKind.BITRIX24.value)
+        return any(isinstance(h, dict) and str(h.get("event", "")).upper() == "ONAPPUNINSTALL" for h in found)
+
     async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
         """Ask the portal to tell us when the application is removed there (the installer's token, once).
         A portal over its request limit is waited for: an installation without the event does not count."""
         await self._bitrix24_bind(grant, "ONAPPUNINSTALL")
+
+    async def bitrix24_bind_update(self, grant: Bitrix24Grant) -> None:
+        """Ask the portal to tell us when the application is updated there: its application token changes."""
+        await self._bitrix24_bind(grant, "ONAPPUPDATE")
 
     async def bitrix24_bind_install(self, grant: Bitrix24Grant) -> None:
         """At the Market's installation step: ask the portal to post ``ONAPPINSTALL`` when the step finishes.
         A portal binds it by itself only for an application without that step."""
         await self._bitrix24_bind(grant, "ONAPPINSTALL")
 
-    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> None:
-        async with Bitrix24(
+    def _bitrix24_of(self, grant: Bitrix24Grant) -> Bitrix24:
+        return Bitrix24(
             portal=grant.portal,
             tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
             transport=self._transport,
             retry=RetryPolicy(max_retries=3, backoff=1.0),
-        ) as adapter:
+        )
+
+    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> None:
+        async with self._bitrix24_of(grant) as adapter:
             try:
                 await adapter.call(
                     "event.bind", {"event": event, "handler": f"{self.settings.origin}{BITRIX24_EVENTS}"}
                 )
             except CrmValidationError as exc:
-                # bound already (an update of the application): the portal keeps the first binding
+                # ERROR_CORE "Handler already binded": the portal keeps the first binding
                 if "already" not in str(exc).lower():
                     raise
+
+    async def bitrix24_installed(
+        self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore"
+    ) -> bool | None:
+        """Whether our application is installed on the portal of this connection, in the portal's own words;
+        None: they say neither. ``app.info`` answers every user of an installed application. When the key does
+        not work and cannot be refreshed, the portal is asked with the old one: it tells a key of a removed
+        application from a dead one (see ``application_gone``), and so may the token server. CrmUnavailable
+        and CrmRateLimited are raised: there is no point in asking with another key."""
+        old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
+        if info.status == "active":
+            answer = await self._bitrix24_ask(info.endpoint, self._bitrix24_tokens(info, secrets, store))
+            return answer if answer is not None else await self._bitrix24_ask(info.endpoint, old)
+        answer = await self._bitrix24_ask(info.endpoint, old)
+        if answer is not None:
+            return answer
+        try:
+            grant = await self.bitrix24_grant(secrets["refresh_token"])
+        except (CrmUnavailable, CrmRateLimited):
+            raise
+        except CrmError as exc:
+            return False if application_gone(exc) else None
+        return await self._bitrix24_ask(
+            info.endpoint, StaticToken(grant.tokens.access_token, crm=CrmKind.BITRIX24.value)
+        )
+
+    async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
+        try:
+            async with Bitrix24(
+                portal=portal, tokens=tokens, transport=self._transport, retry=QUICK, timeout=10.0
+            ) as adapter:
+                await adapter.call("app.info")
+        except (CrmUnavailable, CrmRateLimited):
+            raise
+        except CrmError as exc:
+            if application_gone(exc):
+                return False
+            # the application is there, this employee may not use it
+            return True if exc.code == "user_access_error" else None
+        return True
 
     # --- forms ---
 
@@ -348,17 +414,9 @@ class Connectors:
         if crm is CrmKind.BITRIX24 and "webhook_url" in secrets:
             return Bitrix24(secrets["webhook_url"], transport=self._transport)
         if crm is CrmKind.BITRIX24:
-            member = secrets["member_id"]
-
-            async def b24_refresher(current: TokenSet) -> TokenSet:
-                grant = await self.bitrix24_grant(current.refresh_token)
-                if grant.member_id != member or grant.portal != info.endpoint:
-                    raise CrmAuthError("the token server named another portal", crm="bitrix24", status=401)
-                return grant.tokens
-
             return Bitrix24(
                 portal=info.endpoint,
-                tokens=store.token_source(info.id, b24_refresher),
+                tokens=self._bitrix24_tokens(info, secrets, store),
                 transport=self._transport,
             )
         return Odoo(
@@ -368,6 +426,19 @@ class Connectors:
             secrets["api_key"],
             transport=self._transport,
         )
+
+    def _bitrix24_tokens(
+        self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore"
+    ) -> TokenSource:
+        member = secrets["member_id"]
+
+        async def refresher(current: TokenSet) -> TokenSet:
+            grant = await self.bitrix24_grant(current.refresh_token)
+            if grant.member_id != member or grant.portal != info.endpoint:
+                raise CrmAuthError("the token server named another portal", crm="bitrix24", status=401)
+            return grant.tokens
+
+        return store.token_source(info.id, refresher)
 
     @staticmethod
     def account_of(info: "ConnectionInfo") -> AccountInfo:

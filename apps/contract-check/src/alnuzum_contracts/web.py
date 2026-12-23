@@ -133,13 +133,14 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
         own = [c for c in await st.list(owner) if c.status == "active"]
         cs = contracts.store(request.app, kit)
         standards = await cs.standards(owner) if own else {}
+        # a refused form comes back with the CRM the visitor chose, not with the portal's own
+        ctx.setdefault("target", kit.portal_target(request, own))
         return kit.page(
             request,
             "contracts.html",
             lang,
             status,
             own=own,
-            target=kit.portal_target(request, own),
             standards=standards,
             demos=sorted(await contracts.demo_ids(request.app)),
             demo_standards=demo_standards(),
@@ -163,7 +164,8 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
             return await start(request, lang, status=413, error="e_size")
         sid = kit.need_csrf(request, form, lang)
         owner = kit.owner(sid)
-        info, demo = await target(request, lang, str(form.get("target") or ""))
+        chosen = str(form.get("target") or "")
+        info, demo = await target(request, lang, chosen)
         cs = contracts.store(request.app, kit)
         # which standard: a demo's own for a demo CRM, the connection's for an own CRM
         choice = str(form.get("standard") or "")
@@ -171,26 +173,26 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
         try:
             if demo:
                 if not choice.startswith("demo:"):
-                    return await start(request, lang, status=400, error="e_standard")
+                    return await start(request, lang, status=400, error="e_standard", target=chosen)
                 standard = await contracts.demo_standard(choice[5:])
             else:
                 mine = (await cs.standards(owner)).get(info.id)
                 if mine is None:
-                    return await start(request, lang, status=400, error="e_no_standard")
+                    return await start(request, lang, status=400, error="e_no_standard", target=chosen)
                 standard = await contracts.own_standard(cs, mine.id, owner)
         except (ContractError, NotFound):
-            return await start(request, lang, status=400, error="e_standard")
+            return await start(request, lang, status=400, error="e_standard", target=chosen)
         # only what costs nothing is checked before the quota: which input and its size
         sample = str(form.get("sample") or "")
         data = await _file(form)
         if data is None and sample:
             if sample not in samples() or not demo or samples()[sample]["standard"] != standard.key[5:]:
-                return await start(request, lang, status=400, error="e_sample")
+                return await start(request, lang, status=400, error="e_sample", target=chosen)
             data = sample_bytes(samples()[sample]["file"])
         if not data:
-            return await start(request, lang, status=400, error="e_empty")
+            return await start(request, lang, status=400, error="e_empty", target=chosen)
         if len(data) > intake.MAX_BYTES:
-            return await start(request, lang, status=413, error="e_size")
+            return await start(request, lang, status=413, error="e_size", target=chosen)
         try:
             run_id = await cs.reserve_run(
                 owner=owner,
@@ -202,11 +204,11 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
                 limits=contracts.settings.limits(),
             )
         except RunsExceeded:
-            return await start(request, lang, status=429, error="e_runs")
+            return await start(request, lang, status=429, error="e_runs", target=chosen)
         try:
             await contracts.read(cs, run_id=run_id, owner=owner, standard=standard, data=data, lang=lang)
         except ContractError as exc:
-            return await start(request, lang, status=422, error=exc.code, error_n=exc.n)
+            return await start(request, lang, status=422, error=exc.code, error_n=exc.n, target=chosen)
         return redirect(f"/{lang}/contracts/{run_id}")
 
     @router.post("/{lang}/contracts/standard/{conn_id}")

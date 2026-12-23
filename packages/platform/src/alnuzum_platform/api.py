@@ -12,7 +12,7 @@ import hmac
 import logging
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -26,14 +26,21 @@ from jinja2 import ChoiceLoader, FileSystemLoader
 from pydantic import BaseModel, Field
 from starlette.requests import Request as StarletteRequest
 
+from alnuzum_crm.bitrix24 import application_gone
 from alnuzum_crm.errors import CrmAuthError, CrmError
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.config import Settings, get_settings
 from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.db import make_engine, make_sessionmaker, ping
 from alnuzum_platform.solutions import Kit, Solution, discover
-from alnuzum_platform.store import ConnectionDisabled, ConnectionInfo, ConnectionNotFound, ConnectionStore
-from alnuzum_platform.web.bitrix24_app import build_bitrix24_router
+from alnuzum_platform.store import (
+    ConnectionDisabled,
+    ConnectionInfo,
+    ConnectionNotFound,
+    ConnectionRef,
+    ConnectionStore,
+)
+from alnuzum_platform.web.bitrix24_app import build_bitrix24_router, sweep_portals
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import percent
 from alnuzum_platform.web.routes import HookRefused, PageError, build_router, render_error
@@ -102,27 +109,46 @@ def configure_logs(stream: TextIO | None = None) -> logging.Handler:
     return handler
 
 
-async def sweep(store: ConnectionStore, connectors: Connectors) -> tuple[int, int]:
+async def _check(store: ConnectionStore, connectors: Connectors, info: ConnectionInfo) -> bool:
+    """One connection of a round; whether its access is lost."""
+    try:
+        secrets = await store.secrets(info.id)
+        async with connectors.adapter(info, secrets, store) as crm:
+            await crm.account()
+    except (CrmAuthError, ConnectionDisabled):
+        await store.mark(info.id, status="reauth_required", error="auth")
+        return True
+    except CrmError as exc:
+        # whatever the status of that answer: only a lost connection makes the sweep ask about its portal
+        gone = application_gone(exc)
+        code = "auth" if gone else (exc.code or type(exc).__name__)[:40]
+        await store.mark(info.id, status="reauth_required" if gone else None, error=code)
+        return gone
+    except ConnectionNotFound:
+        raise
+    except Exception:  # one broken connection must not stop the round; no details: they may hold data
+        log.warning("sweep: connection %s failed", info.id)
+        await store.mark(info.id, error="internal")
+    else:
+        await store.mark(info.id)
+    return False
+
+
+async def sweep(
+    store: ConnectionStore, connectors: Connectors, refs: Iterable[ConnectionRef] = ()
+) -> tuple[int, int]:
     """Check every active connection once: access removed on the CRM side (an uninstalled amoCRM
     integration, a deleted Bitrix24 webhook, a revoked Zoho or Odoo key) turns it to
-    ``reauth_required``. Returns (checked, lost)."""
+    ``reauth_required``. A portal that removed our Bitrix24 application is erased whole, with the rows the
+    solutions name its connections in (``refs``). Returns (checked, lost)."""
     checked = lost = 0
     for info in await store.list_active():
         checked += 1
-        try:
-            secrets = await store.secrets(info.id)
-            async with connectors.adapter(info, secrets, store) as crm:
-                await crm.account()
-        except (CrmAuthError, ConnectionDisabled):
-            lost += 1
-            await store.mark(info.id, status="reauth_required", error="auth")
-        except CrmError as exc:
-            await store.mark(info.id, error=(exc.code or type(exc).__name__)[:40])
-        except Exception:  # one broken connection must not stop the round; no details: they may hold data
-            log.warning("sweep: connection %s failed", info.id)
-            await store.mark(info.id, error="internal")
-        else:
-            await store.mark(info.id)
+        # erased meanwhile (a portal's removal event): nothing to mark
+        with contextlib.suppress(ConnectionNotFound):
+            lost += await _check(store, connectors, info)
+    # before the keys nobody uses are erased: a portal is asked with them
+    await sweep_portals(store, connectors, refs)
     for kind, held in await store.expire_unseen(EXPIRE_DAYS):
         await connectors.revoke(kind, held)
     await store.purge_states()
@@ -135,7 +161,7 @@ async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | 
         store: ConnectionStore | None = app.state.store
         if store is not None:
             try:
-                checked, lost = await sweep(store, app.state.connectors)
+                checked, lost = await sweep(store, app.state.connectors, app.state.connection_refs)
                 log.info("sweep: %d checked, %d lost access", checked, lost)
             except Exception:
                 log.exception("sweep round failed")
@@ -196,8 +222,11 @@ def create_app(
         title="Al-Nuzum platform", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
     app.state.connectors = connectors
+    refs = tuple(ref for solution in found for ref in solution.connection_refs)
+    app.state.connection_refs = refs
     app.state.store = None
     limiter = RateLimiter(settings.rate_per_minute, settings.rate_post_per_minute)
+    app.state.limiter = limiter
     app.middleware("http")(make_middleware(lambda _: sessions if web_on else None, limiter))
 
     @app.exception_handler(PageError)
@@ -269,7 +298,6 @@ def create_app(
                 settings, sessions, connectors, templates, settings.quota_writes_per_day, solution.texts
             )
             app.include_router(solution.router(kit))
-        refs = tuple(ref for solution in found for ref in solution.connection_refs)
         app.include_router(build_bitrix24_router(sessions, connectors, templates, refs))
         app.include_router(build_router(settings.quota_writes_per_day, sessions, connectors, templates))
     return app

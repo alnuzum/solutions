@@ -70,11 +70,32 @@ point at the stand. In both the application's addresses are:
 | handler of the installation event | `https://<host>/hooks/bitrix24/events` |
 | rights | `crm`, `catalog`, `user_brief` |
 
-There is no installation wizard: the portal installs at once and posts `ONAPPINSTALL`, the platform keeps a hash
-of the portal's application token and binds `ONAPPUNINSTALL` to the same address. Removing the application
-deletes the portal's connections and all the solutions kept for them.
+The Market opens the installation address in the portal's frame first: that step subscribes the address to
+`ONAPPINSTALL` and finishes the installation. On `ONAPPINSTALL` the platform keeps a hash of the portal's application
+token and subscribes to `ONAPPUNINSTALL` and `ONAPPUPDATE` at the same address. Removing the application deletes the
+portal's connections and all the solutions kept for them.
 
-Bitrix24 delivers `ONAPPUNINSTALL` minutes after the removal (4 to 16 measured), and the application token stays the
-same when the portal installs again. So the platform compares the times at which the portal sent the two events
-(`ts`): a removal sent before the installation that stands now erases only what the earlier installation left, and the
-log says `a late removal, N earlier connection(s) erased, installation kept, sent N s ago`.
+An update of the application is the same installation over the existing one, with a **new application token**: the
+hash is replaced and nothing is deleted. An installation after a removal we never heard of is told from an update by
+the portal's subscriptions (`event.get`): only a removal drops them. Then what is older than the installation goes.
+
+What the log says about a removal, `bitrix24 event ONAPPUNINSTALL: …`:
+
+| Log | What happened |
+|---|---|
+| `uninstalled, N connection(s) erased` | the portal confirmed it, all is erased |
+| `… no key to ask the portal with: the installation waits` | no connection holds a key (all disconnected or expired): what they left is erased, the installation goes 7 days later if nobody opens the application |
+| `refused` | the application token is not the portal's, or the application is not installed there |
+| `refused: the portal has the application` | the token is right, but the portal still has the application: any employee can learn the token and post the event |
+| `not confirmed by the portal, left to the sweep` | the portal or the token server did not answer clearly, nothing is erased yet |
+| `a late removal, installation kept` | sent (`ts`) before the installation that stands now: Bitrix24 delivers the event minutes after the removal (4 to 16 measured) |
+
+Bitrix24 sends an event once and never repeats it. A removal that was lost (we were down, the address was over its limit)
+or not confirmed is found by the sweep, every `SWEEP_MINUTES` (30): a portal whose keys stopped working is asked whether
+the application is there, and only its own "not found" erases it, with the line `bitrix24 sweep: the application is gone
+from a portal, N connection(s) erased`. A failure of the network or of a server never erases anything. A portal without a
+single key, even a dead one, cannot be asked (nobody opened the application, or did not for 30 days): if its event is
+lost too, the record of the installation stays.
+
+Events have a limit of their own, `RATE_EVENTS_PER_MINUTE` (120) for an address, because the cloud sends those of all
+portals from the same addresses; events we do not use and malformed ones are dropped before the count and the database.
