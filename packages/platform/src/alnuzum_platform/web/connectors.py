@@ -294,15 +294,23 @@ class Connectors:
         """Whether our application is installed on the portal of this connection, in the portal's own words;
         None: they say neither. ``app.info`` answers every user of an installed application. When the key does
         not work and cannot be refreshed, the portal is asked with the old one: it tells a key of a removed
-        application from a dead one (see ``application_gone``). CrmUnavailable and CrmRateLimited are raised:
-        there is no point in asking with another key."""
+        application from a dead one (see ``application_gone``), and so may the token server. CrmUnavailable
+        and CrmRateLimited are raised: there is no point in asking with another key."""
+        old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
         if info.status == "active":
-            tokens: TokenSource = self._bitrix24_tokens(info, secrets, store)
-            answer = await self._bitrix24_ask(info.endpoint, tokens)
-            if answer is not None:
-                return answer
+            answer = await self._bitrix24_ask(info.endpoint, self._bitrix24_tokens(info, secrets, store))
+            return answer if answer is not None else await self._bitrix24_ask(info.endpoint, old)
+        answer = await self._bitrix24_ask(info.endpoint, old)
+        if answer is not None:
+            return answer
+        try:
+            grant = await self.bitrix24_grant(secrets["refresh_token"])
+        except (CrmUnavailable, CrmRateLimited):
+            raise
+        except CrmError as exc:
+            return False if application_gone(exc) else None
         return await self._bitrix24_ask(
-            info.endpoint, StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
+            info.endpoint, StaticToken(grant.tokens.access_token, crm=CrmKind.BITRIX24.value)
         )
 
     async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:

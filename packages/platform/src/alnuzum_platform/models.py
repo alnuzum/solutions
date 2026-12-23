@@ -108,3 +108,6 @@ class Bitrix24Install(Base):
     portal: Mapped[str] = mapped_column(String(255))
     app_token_hash: Mapped[str] = mapped_column(String(64))
     installed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # a removal came and there was no key to ask the portal with: the installation goes later (see
+    # ``web.bitrix24_app.sweep_portals``), unless the portal turns out to have the application
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

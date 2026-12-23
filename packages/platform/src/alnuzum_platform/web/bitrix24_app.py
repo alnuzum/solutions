@@ -15,9 +15,10 @@ How a request proves where it came from:
 - ``ONAPPUNINSTALL`` carries no key, only the portal's ``member_id`` and its application token, which must
   match the hash. Any employee can learn that token (it comes with every event they subscribe to), so the
   portal is asked with a key of one of its connections, and only its own word that the application is not
-  there erases the portal's data (``portal_has_it``). With no key left to ask with, the token is all the
-  proof there is. The event comes minutes after the removal, and the token does not change when the portal
-  installs the same version again: a removal sent before the installation that stands now changes nothing.
+  there erases the portal's data (``portal_has_it``). With no key left to ask with, what the connections
+  left goes, and the installation waits ``REMOVAL_WAIT`` for somebody to open the application.
+  The event comes minutes after the removal, and the token does not change when the portal installs the same
+  version again: a removal sent before the installation that stands now changes nothing.
 - Bitrix24 sends an event once. A removal that did not reach us, or that the portal did not confirm, is
   found by the sweep: the keys of that portal stop working, it is asked the same way and erased whole
   (``sweep_portals``).
@@ -37,7 +38,7 @@ import logging
 import re
 import time
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
@@ -125,6 +126,8 @@ EVENTS = {
 }
 # seconds: a time further from now is not the time of an event
 EVENT_AGE = 7 * 86400
+# how long an installation waits after a removal that no key could confirm
+REMOVAL_WAIT = timedelta(days=7)
 # with how many keys of its connections a portal is asked whether the application is there
 KEYS_ASKED = 5
 
@@ -159,6 +162,8 @@ async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_i
     dead key proves nothing (it dies with its employee too), so the next one is tried."""
     keys = await store.portal_keys(member_id, KEYS_ASKED)
     for info, secrets in keys:
+        if secrets is None:
+            continue  # a key we cannot open is still a key: not a proof of anything
         try:
             there = await connectors.bitrix24_installed(info, secrets, store)
         except (ConnectionDisabled, ConnectionNotFound):
@@ -183,8 +188,14 @@ async def sweep_portals(
             asked = datetime.now(UTC)
             standing = await store.installation(member)
             there = await portal_has_it(store, connectors, member)
-            # without an installation and a key: a connection put while the portal's removal erased the rest
-            if there is not Answer.NO and not (standing is None and there is Answer.NO_KEY):
+            if standing is not None and standing.removed_at is not None and there is Answer.YES:
+                await store.not_removed(member)
+            # with no key: a connection put while the portal's removal erased the rest, or a removal nobody
+            # could confirm, whose portal has not opened the application since
+            lapsed = standing is None or (
+                standing.removed_at is not None and asked - standing.removed_at > REMOVAL_WAIT
+            )
+            if there is not Answer.NO and not (there is Answer.NO_KEY and lapsed):
                 continue
             gone = await store.forget_portal(member, refs, standing, asked)
         except Exception:  # one portal must not stop the round; no details: they may hold data
@@ -279,11 +290,14 @@ def build_bitrix24_router(
             return "refused: the portal has the application"
         if there is Answer.UNCLEAR:
             return "not confirmed by the portal, left to the sweep"
-        # NO, or no key to ask with: then the application token is all the proof there is
-        gone = await store.forget_portal(member, refs, standing, asked)
+        # with no key at all the application token is the only proof, and an employee may know it. The
+        # connections hold no key and nobody can open them again, so they go; the installation waits
+        proven = there is Answer.NO
+        gone = await store.forget_portal(member, refs, standing, asked, proven=proven)
         if gone is None:
             return "installed again meanwhile, kept"
-        return f"uninstalled, {gone} connection(s) erased"
+        kept = "" if proven else ", no key to ask the portal with: the installation waits"
+        return f"uninstalled, {gone} connection(s) erased{kept}"
 
     async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
         """The portal also opens this address in its frame once, as the installation step of the Market

@@ -83,7 +83,8 @@ What the log says about a removal, `bitrix24 event ONAPPUNINSTALL: …`:
 
 | Log | What happened |
 |---|---|
-| `uninstalled, N connection(s) erased` | the portal confirmed it (or there was no key left to ask with), all is erased |
+| `uninstalled, N connection(s) erased` | the portal confirmed it, all is erased |
+| `… no key to ask the portal with: the installation waits` | no connection holds a key (all disconnected or expired): what they left is erased, the installation goes 7 days later if nobody opens the application |
 | `refused` | the application token is not the portal's, or the application is not installed there |
 | `refused: the portal has the application` | the token is right, but the portal still has the application: any employee can learn the token and post the event |
 | `not confirmed by the portal, left to the sweep` | the portal or the token server did not answer clearly, nothing is erased yet |
@@ -93,7 +94,8 @@ Bitrix24 sends an event once and never repeats it. A removal that was lost (we w
 or not confirmed is found by the sweep, every `SWEEP_MINUTES` (30): a portal whose keys stopped working is asked whether
 the application is there, and only its own "not found" erases it, with the line `bitrix24 sweep: the application is gone
 from a portal, N connection(s) erased`. A failure of the network or of a server never erases anything. A portal without a
-single working or dead key cannot be asked: one where nobody opened the application, or did not for 30 days.
+single key, even a dead one, cannot be asked (nobody opened the application, or did not for 30 days): if its event is
+lost too, the record of the installation stays.
 
 Events have a limit of their own, `RATE_EVENTS_PER_MINUTE` (120) for an address, because the cloud sends those of all
 portals from the same addresses; events we do not use and malformed ones are dropped before the count and the database.

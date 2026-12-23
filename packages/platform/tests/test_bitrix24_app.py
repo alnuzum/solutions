@@ -575,7 +575,7 @@ async def test_an_installation_that_failed_halfway_still_deletes_the_older_one(
             await install(app, net, token=NEW_TOKEN, ts=now - 60)
     net.bind_lost = False
     assert (A, "ONAPPUNINSTALL", f"{ORIGIN}/hooks/bitrix24/events") in net.handlers
-    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert await connections(engine) == set()
     await install(app, net, token=NEW_TOKEN, ts=now - 30)
     client = frame(app)
     assert (await open_app(client, net)).status_code == 200
@@ -675,7 +675,7 @@ async def test_a_late_removal_leaves_the_new_installation(
     """Removed, installed again, and only then the event of that removal comes. What the removal was about went
     with the new installation; that one stands: its page opens, its connections and what they made stay."""
     now = int(time.time())
-    installed, removed, again = now - 900, now - 600, now - 540
+    installed, gone_at, again = now - 900, now - 600, now - 540
     await install(app, net, ts=installed)
     returning, gone, newcomer = frame(app), frame(app), frame(app)
     await open_app(returning, net, user="1")
@@ -697,8 +697,8 @@ async def test_a_late_removal_leaves_the_new_installation(
     written = await kept_rows(engine)
 
     with caplog.at_level("INFO", logger="alnuzum_platform.web.bitrix24"):
-        await uninstall(app, ts=removed)
-        await uninstall(app, ts=removed)  # and once more
+        await uninstall(app, ts=gone_at)
+        await uninstall(app, ts=gone_at)  # and once more
     assert caplog.text.count("a late removal, installation kept") == 2
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == [(MEMBER[A],)]
     assert await connections(engine) == new
@@ -883,18 +883,86 @@ async def test_a_removal_the_portal_does_not_confirm_waits_for_the_sweep(
     assert await everything(engine) == (set(), ([], []), [], [])
 
 
-@pytest.mark.parametrize("keys", ["nobody opened it", "disconnected"])
-async def test_a_removal_of_a_portal_without_keys_to_ask_with_is_believed(
+@pytest.mark.usefixtures("no_rules")
+@pytest.mark.parametrize("keys", ["refused by the token server", "do not open"])
+async def test_keys_that_do_not_work_are_not_no_keys(
     app: FastAPI, net: B24Net, engine: AsyncEngine, keys: str
 ) -> None:
-    """With nothing to ask the portal with, the application token is the only proof there is."""
-    await install(app, net)
-    if keys == "disconnected":
-        await open_app(frame(app), net)
-        ((conn, owner),) = await rows(engine, "SELECT id, owner FROM crm_connections")
-        await app.state.store.disable(conn, owner)
-    await removed(app, net)
+    """A removal nobody can confirm because of our own trouble with a key erases nothing."""
+    now = int(time.time())
+    await two_people(app, net, engine, now - 900)
+    conns, kept, installs, _ = await everything(engine)
+    if keys == "do not open":
+        async with engine.begin() as c:
+            await c.execute(text("UPDATE crm_connections SET secret = 'x'::bytea"))
+    else:
+        net.expired.update(net.access)
+        net.grants = {}
+    await uninstall(app, ts=now)
+    await bitrix24_app.sweep_portals(app.state.store, app.state.connectors, app.state.connection_refs)
+    assert (await everything(engine))[:3] == (conns, kept, installs)
+
+
+async def later(engine: AsyncEngine, days: float) -> None:
+    async with engine.begin() as c:
+        await c.execute(
+            text("UPDATE bitrix24_installs SET removed_at = removed_at - make_interval(secs => :s)"),
+            {"s": days * 86400},
+        )
+
+
+@pytest.mark.usefixtures("no_rules")
+@pytest.mark.parametrize("keys", ["nobody opened it", "disconnected", "expired"])
+@pytest.mark.parametrize("real", [True, False], ids=["real", "forged"])
+async def test_a_removal_of_a_portal_without_a_key_to_ask_with(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, keys: str, real: bool
+) -> None:
+    """The application token is the only proof then. What the connections left goes at once: a disconnected
+    one never comes back. The installation waits: a portal that has the application still opens it, and one
+    that opened it is asked again."""
+    now = int(time.time())
+    store, sweeper = app.state.store, (app.state.store, app.state.connectors, app.state.connection_refs)
+    if keys == "nobody opened it":
+        await install(app, net, ts=now - 900)
+    else:
+        await two_people(app, net, engine, now - 900)
+        if keys == "disconnected":
+            for conn, owner in await rows(engine, "SELECT id, owner FROM crm_connections"):
+                await store.disable(conn, owner)
+        else:
+            await store.expire_unseen(0)
+    if real:
+        net.remove(A)
+    await uninstall(app, ts=now)
+    assert await connections(engine) == set()
+    assert await kept_rows(engine) == ([], [])
+    await later(engine, 6)
+    await sweep(*sweeper)
+    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
+    if real:
+        await later(engine, 1.1)
+        await sweep(*sweeper)
+        assert await everything(engine) == (set(), ([], []), [], [])
+        return
+    client = frame(app)
+    assert (await open_app(client, net)).status_code == 200  # as if nothing happened
+    await later(engine, 30)
+    await sweep(*sweeper)
+    assert await rows(engine, "SELECT removed_at FROM bitrix24_installs") == [(None,)]
+    assert "connections/" in (await client.get("/ru")).text
+    await removed(app, net, ts=now + 1)
     assert await everything(engine) == (set(), ([], []), [], [])
+
+
+async def test_an_installation_takes_the_mark_of_a_removal_away(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    now = int(time.time())
+    await install(app, net, ts=now - 900)
+    await uninstall(app, ts=now - 600)
+    assert await rows(engine, "SELECT removed_at IS NULL FROM bitrix24_installs") == [(False,)]
+    await install(app, net, token=NEW_TOKEN, ts=now, event="ONAPPUPDATE")
+    assert await rows(engine, "SELECT removed_at IS NULL FROM bitrix24_installs") == [(True,)]
 
 
 @pytest.mark.parametrize("reinstallation", ["its event is on the way", "its event was lost"])
@@ -918,7 +986,7 @@ async def test_a_removal_that_overtakes_the_next_installation_leaves_it(
 
 
 async def test_an_installation_during_the_check_of_a_removal_stands(
-    app: FastAPI, net: B24Net, engine: AsyncEngine
+    app: FastAPI, net: B24Net, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The portal answers "not here", and before we erase it installs the application again and opens it."""
     now = int(time.time())
@@ -928,13 +996,13 @@ async def test_an_installation_during_the_check_of_a_removal_stands(
     again = frame(app)
     real = app.state.store.forget_portal
 
-    async def slow(*args: Any) -> int | None:
+    async def slow(*args: Any, **kw: Any) -> int | None:
         await install(app, net, ts=now)
         await open_app(again, net)
-        erased: int | None = await real(*args)
+        erased: int | None = await real(*args, **kw)
         return erased
 
-    app.state.store.forget_portal = slow
+    monkeypatch.setattr(app.state.store, "forget_portal", slow)
     await uninstall(app, ts=now - 1)
     assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
     assert "connections/" in (await again.get("/ru")).text
@@ -1118,6 +1186,7 @@ async def test_a_connection_erased_during_the_sweep_does_not_stop_the_round(
 
     async def secrets(conn: uuid.UUID) -> Any:
         if conn == ids[MEMBER[B]]:
+            store.secrets = real  # once: the check of the removal opens this key too
             await removed(app, net, B)
         return await real(conn)
 

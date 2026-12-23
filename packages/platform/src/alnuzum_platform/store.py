@@ -207,6 +207,7 @@ class Installation:
     portal: str
     app_token_hash: str
     at: datetime
+    removed_at: datetime | None = None  # a removal nobody could confirm yet
 
     def signed(self, app_token: str) -> bool:
         return hmac.compare_digest(self.app_token_hash, _token_hash(app_token))
@@ -636,6 +637,7 @@ class ConnectionStore:
             ):
                 return None
             row.portal, row.app_token_hash, row.installed_at = portal, digest, at
+            row.removed_at = None
             return await self._purge_portal(session, member_id, refs, at) if new else 0
 
     async def installation(self, member_id: str) -> Installation | None:
@@ -643,7 +645,9 @@ class ConnectionStore:
             row = await session.get(Bitrix24Install, member_id)
             if row is None:
                 return None
-            return Installation(row.member_id, row.portal, row.app_token_hash, row.installed_at)
+            return Installation(
+                row.member_id, row.portal, row.app_token_hash, row.installed_at, row.removed_at
+            )
 
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
@@ -652,9 +656,9 @@ class ConnectionStore:
 
     async def portal_keys(
         self, member_id: str, limit: int
-    ) -> Sequence[tuple[ConnectionInfo, dict[str, str]]]:
+    ) -> Sequence[tuple[ConnectionInfo, dict[str, str] | None]]:
         """The connections the application made on a portal that still hold keys, to ask the portal with:
-        working ones first, then the last opened."""
+        working ones first, then the last opened. None instead of keys that do not open: they are there."""
         async with self._sessions() as session:
             found = await session.execute(
                 select(CrmConnection).where(
@@ -665,17 +669,18 @@ class ConnectionStore:
                 )
             )
             picked = sorted(found.scalars(), key=lambda r: (r.status == "active", _opened(r)), reverse=True)
-            return [
-                (
-                    ConnectionInfo.of(r),
-                    json.loads(self._keyring.decrypt(r.secret or b"", _aad(r.id, r.crm))),
-                )
-                for r in picked[:limit]
-            ]
+            keys: list[tuple[ConnectionInfo, dict[str, str] | None]] = []
+            for row in picked[:limit]:
+                try:
+                    secrets = json.loads(self._keyring.decrypt(row.secret or b"", _aad(row.id, row.crm)))
+                except SecretError:
+                    secrets = None
+                keys.append((ConnectionInfo.of(row), secrets))
+            return keys
 
     async def portals_in_doubt(self) -> Sequence[str]:
         """``member_id`` of portals the application may be gone from: a key of a connection there does not
-        work any more, or there are connections without an installation."""
+        work any more, there are connections without an installation, or a removal waits for its proof."""
         async with self._sessions() as session:
             found = await session.execute(
                 select(CrmConnection.account)
@@ -688,7 +693,7 @@ class ConnectionStore:
                         and_(CrmConnection.status == "reauth_required", CrmConnection.secret.is_not(None)),
                     ),
                 )
-                .distinct()
+                .union(select(Bitrix24Install.member_id).where(Bitrix24Install.removed_at.is_not(None)))
             )
             return list(found.scalars())
 
@@ -698,21 +703,35 @@ class ConnectionStore:
         refs: Iterable[ConnectionRef],
         standing: Installation | None,
         before: datetime,
+        *,
+        proven: bool = True,
     ) -> int | None:
         """The portal has no application any more: all that is kept for it goes (the Market's terms: all data
         once the product is no longer used) and the installation is forgotten. ``standing`` and ``before``:
         the installation the portal was asked about and when. If the portal has installed or updated the
         application since, None and nothing changes; a connection opened since stays for the installation
-        whose event is still on its way."""
+        whose event is still on its way.
+
+        Not ``proven``: nobody could ask the portal. The connections go all the same, the installation stays
+        and is marked: without it the application would not open in a portal that still has it."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if (None if row is None else (row.app_token_hash, row.installed_at)) != (
                 None if standing is None else (standing.app_token_hash, standing.at)
             ):
                 return None
-            if row is not None:
+            if row is not None and proven:
                 await session.delete(row)
+            elif row is not None:
+                row.removed_at = row.removed_at or before
             return await self._purge_portal(session, member_id, refs, before)
+
+    async def not_removed(self, member_id: str) -> None:
+        """The portal says it has the application: a removal that waited for its proof was not one."""
+        async with self._sessions.begin() as session:
+            await session.execute(
+                update(Bitrix24Install).where(Bitrix24Install.member_id == member_id).values(removed_at=None)
+            )
 
     @classmethod
     async def _purge_portal(
