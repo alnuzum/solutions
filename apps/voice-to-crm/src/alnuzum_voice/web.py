@@ -175,13 +175,14 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
         own = [c for c in await st.list(owner) if c.status == "active"]
         bound = await voice.store(request.app).bound_chats(owner) if own else {}
         demos = sorted(await voice.demo_ids(request.app))
+        # a refused form comes back with the CRM the visitor chose, not with the portal's own
+        ctx.setdefault("target", kit.portal_target(request, own))
         return kit.page(
             request,
             "voice.html",
             lang,
             status,
             own=own,
-            target=kit.portal_target(request, own),
             bound=bound,
             demos=demos,
             samples=list(SAMPLES.values()),
@@ -205,20 +206,21 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
             return await start(request, lang, status=413, error="e_too_long_text")
         sid = kit.need_csrf(request, form, lang)
         owner = kit.owner(sid)
-        info, demo = await target(request, lang, str(form.get("target") or ""))
+        chosen = str(form.get("target") or "")
+        info, demo = await target(request, lang, chosen)
         upload = form.get("audio")
         note: Note | None = None
         if isinstance(upload, UploadFile) and upload.filename:
             data = await upload.read(audio.MAX_BYTES + 1)
             if len(data) > audio.MAX_BYTES:
-                return await start(request, lang, status=413, error="e_too_big")
+                return await start(request, lang, status=413, error="e_too_big", target=chosen)
             note = Note(audio=data)
         elif (sample := str(form.get("sample") or "")) in SAMPLES:
             note = Note(audio=resources.files("alnuzum_voice").joinpath(f"samples/{sample}.ogg").read_bytes())
         elif isinstance(form.get("text"), str) and str(form.get("text")).strip():
             note = Note(text=str(form.get("text")))
         if note is None:
-            return await start(request, lang, status=400, error="e_empty")
+            return await start(request, lang, status=400, error="e_empty", target=chosen)
         vs = voice.store(request.app)
         try:
             run_id = await vs.reserve_run(
@@ -232,7 +234,7 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
                 count_ip=True,
             )
         except RunsExceeded:
-            return await start(request, lang, status=429, error="e_runs")
+            return await start(request, lang, status=429, error="e_runs", target=chosen)
         try:
             await voice.read(
                 request.app,
@@ -245,7 +247,7 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
                 ip_key=ip_key(request),
             )
         except VoiceError as exc:
-            return await start(request, lang, status=422, error=exc.code)
+            return await start(request, lang, status=422, error=exc.code, target=chosen)
         return redirect(f"/{lang}/voice/{run_id}")
 
     @router.post("/{lang}/voice/link/{conn_id}")

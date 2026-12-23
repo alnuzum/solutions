@@ -18,7 +18,7 @@
     {% if demos %}
     <h3>{{ t.v_demo }}</h3>
     <div class="picks">
-      {% for k in demos %}<label class="pick"><input type="radio" name="target" value="demo:{{ k }}" required{% if loop.first and not target %} checked{% endif %}><span><svg class="ic" aria-hidden="true"><use href="#c-{{ k }}"/></svg>{{ t['crm_' ~ k] }}</span></label>{% endfor %}
+      {% for k in demos %}<label class="pick"><input type="radio" name="target" value="demo:{{ k }}" required{% if target == 'demo:' ~ k or (loop.first and not target) %} checked{% endif %}><span><svg class="ic" aria-hidden="true"><use href="#c-{{ k }}"/></svg>{{ t['crm_' ~ k] }}</span></label>{% endfor %}
     </div>
     <p class="muted small">{{ t.v_deals }}</p>
     {% endif %}
