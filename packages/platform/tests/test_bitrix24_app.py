@@ -16,6 +16,8 @@ from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from alnuzum_crm import bitrix24
+from alnuzum_crm.http import RateLimiter
 from alnuzum_platform.api import sweep
 from alnuzum_platform.solutions import Solution
 from alnuzum_platform.web import bitrix24_app
@@ -42,6 +44,15 @@ class B24Net(Net):
         self.expired: set[str] = set()  # ones the portals call expired
         self.bind_fails = False  # event.bind refused by the portal
         self.user_of: dict[str, str] = {}  # access token -> its user; user "1" is the portal's administrator
+        # the application's subscriptions in each portal: an update of the application keeps them, only its
+        # removal deletes them (apidocs.bitrix24.ru/settings/app-update.html)
+        self.handlers: set[tuple[str, str, str]] = set()
+
+    def remove(self, portal: str = A) -> None:
+        """The portal removes the application: its subscriptions go and every token of it dies."""
+        self.handlers = {h for h in self.handlers if h[0] != portal}
+        self.grants = {t: g for t, g in self.grants.items() if g[0] != portal}
+        self.expired.update(t for t in self.access if t.endswith(portal))
 
     def issue(self, portal: str, user: str = "1") -> str:
         self.n += 1
@@ -77,7 +88,14 @@ class B24Net(Net):
             self.requests.append(request)
             if self.bind_fails:
                 return httpx.Response(400, json={"error": "ERROR_EVENT", "error_description": "cannot bind"})
-            self.bound.append(json.loads(request.content))
+            body = json.loads(request.content)
+            handler = (host, body["event"], body["handler"])
+            if handler in self.handlers:
+                # the portal's own words (modules/rest/lib/event.php, checkUniq)
+                text = "Unable to set event handler: Handler already binded"
+                return httpx.Response(400, json={"error": "ERROR_CORE", "error_description": text})
+            self.handlers.add(handler)
+            self.bound.append(body)
             return httpx.Response(200, json={"result": True})
         if host in (A, B) and request.url.path.startswith("/rest/") and path.endswith(".json"):
             auth = json.loads(request.content or b"{}").get("auth")
@@ -105,6 +123,12 @@ def short_install_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     """An opening of a portal that is not installed waits for its ONAPPINSTALL; here not for long."""
     monkeypatch.setattr(bitrix24_app, "INSTALL_WAIT", 1.0)
     monkeypatch.setattr(bitrix24_app, "INSTALL_POLL", 0.05)
+
+
+@pytest.fixture(autouse=True)
+def quick_portals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The portals here take more than two requests a second."""
+    monkeypatch.setattr(bitrix24, "shared_limiter", lambda key, rate: RateLimiter(1000))
 
 
 @pytest.fixture
@@ -140,9 +164,10 @@ async def install(
     token: str | None = None,
     user: str = "1",
     ts: int | str | None = None,
+    event: str = "ONAPPINSTALL",
 ) -> httpx.Response:
     form = {
-        "event": "ONAPPINSTALL",
+        "event": event,
         "data[VERSION]": "1",
         "ts": str(int(time.time()) if ts is None else ts),
         "auth[access_token]": "AT-install",
@@ -208,7 +233,8 @@ async def test_installation_keeps_a_hash_and_binds_the_removal(
     assert [(m, p) for m, p, _ in found] == [(MEMBER[A], A)]
     assert APP_TOKEN[A] not in found[0][2]  # a hash, not the token
     assert net.bound == [
-        {"event": "ONAPPUNINSTALL", "handler": f"{ORIGIN}/hooks/bitrix24/events", "auth": "AT-RT-2-" + A}
+        {"event": event, "handler": f"{ORIGIN}/hooks/bitrix24/events", "auth": "AT-RT-2-" + A}
+        for event in ("ONAPPUNINSTALL", "ONAPPUPDATE")
     ]
     # the administrator's tokens are not kept anywhere
     assert await rows(engine, "SELECT id FROM crm_connections") == []
@@ -382,22 +408,101 @@ async def test_the_first_opening_waits_for_the_installation_event_that_comes_aft
     assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
 
 
-async def test_a_new_installation_of_the_portal_deletes_what_the_lost_removal_left(
-    app: FastAPI, net: B24Net, engine: AsyncEngine
+# --- an update of the application, and an installation after a removal nobody told us about ---
+# An update is the same installation over the existing one (apidocs.bitrix24.ru/settings/app-update.html): the
+# wizard and ONAPPINSTALL again, with a new application token (…/events/safe-event-handlers.html). What tells it
+# from an installation after a removal are the portal's subscriptions: an update keeps them.
+
+NEW_TOKEN = "apptoken-acme-version-2-00"
+
+
+@pytest.mark.usefixtures("no_rules")
+@pytest.mark.parametrize("events", [("ONAPPINSTALL",), ("ONAPPUPDATE",), ("ONAPPUPDATE", "ONAPPINSTALL")])
+async def test_an_update_of_the_application_changes_its_token_and_keeps_the_portals_data(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, events: tuple[str, ...]
 ) -> None:
-    """A portal installs the application again under a new application token only after removing it: when that
-    removal never reached us, what the earlier installation left goes now."""
+    now = int(time.time())
+    await install(app, net, ts=now - 86400)
+    first, second = frame(app), frame(app)
+    await open_app(first, net, user="1")
+    await open_app(second, net, user="2")
+    before = await connections(engine)
+    for conn in before:
+        await opened_at(engine, conn, now - 86000)
+        await wrote_at(engine, conn, f"w-{conn[:4]}", now - 80000)
+    written = await kept_rows(engine)
+    assert len(before) == 2 and len(written[0]) == 2
+
+    url = f"/hooks/bitrix24/events?DOMAIN={A}&LANG=ru"
+    step = await frame(app).post(url, data={"REFRESH_ID": net.issue(A), "member_id": MEMBER[A]})
+    assert step.status_code == 200
+    for event in events:
+        assert (await install(app, net, token=NEW_TOKEN, ts=now, event=event)).status_code == 200
+    assert await connections(engine) == before
+    assert await kept_rows(engine) == written
+    assert "connections/" in (await first.get("/ru")).text
+
+    # from now on the portal signs its events with the new token
+    net.remove(A)
+    await uninstall(app, ts=now + 1)
+    assert await connections(engine) == before
+    await uninstall(app, token=NEW_TOKEN, ts=now + 1)
+    assert await connections(engine) == set()
+    assert await kept_rows(engine) == ([], [])
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+@pytest.mark.parametrize("who", ["not an administrator", "dead token", "other portal"])
+async def test_an_update_event_that_does_not_prove_its_portal_changes_no_token(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, who: str
+) -> None:
     await install(app, net)
-    await open_app(frame(app), net)
-    assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
-    await install(app, net, token="apptoken-acme-second-000")
-    assert await rows(engine, "SELECT id FROM crm_connections") == []
-    await uninstall(app, A, token=APP_TOKEN[A])  # the old token no longer removes anything
-    assert len(await rows(engine, "SELECT member_id FROM bitrix24_installs")) == 1
-    await install(app, net, token="apptoken-acme-second-000")  # the same token again: nothing to delete
-    await open_app(frame(app), net)
-    await install(app, net, token="apptoken-acme-second-000")
-    assert len(await rows(engine, "SELECT id FROM crm_connections")) == 1
+    kept = await rows(engine, "SELECT app_token_hash FROM bitrix24_installs")
+    refresh = {
+        "not an administrator": net.issue(A, "2"),
+        "dead token": "RT-dead",
+        "other portal": net.issue(B),
+    }[who]
+    form = {
+        "event": "ONAPPUPDATE",
+        "ts": str(int(time.time())),
+        "auth[refresh_token]": refresh,
+        "auth[member_id]": MEMBER[A],
+        "auth[application_token]": NEW_TOKEN,
+    }
+    assert (await hook(app).post("/hooks/bitrix24/events", data=form)).status_code == 200
+    assert await rows(engine, "SELECT app_token_hash FROM bitrix24_installs") == kept
+
+
+@pytest.mark.usefixtures("no_rules")
+@pytest.mark.parametrize("token", [APP_TOKEN[A], NEW_TOKEN])
+async def test_an_installation_after_a_lost_removal_deletes_what_that_removal_was_about(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, token: str
+) -> None:
+    """The removal never reached us, and the portal installed again, the same version (the same token) or the
+    next one: the portal had none of our subscriptions, so what is older than this installation goes. The page
+    may open before ONAPPINSTALL is through: that connection is of the new installation and stays."""
+    now = int(time.time())
+    await install(app, net, ts=now - 86400)
+    returning = frame(app)
+    await open_app(returning, net, user="1")
+    await open_app(frame(app), net, user="2")
+    for conn in await connections(engine):
+        await opened_at(engine, conn, now - 86000)
+        await wrote_at(engine, conn, f"w-{conn[:4]}", now - 80000)
+
+    net.remove(A)
+    await open_app(returning, net, user="1")  # the same browser goes on with its connection
+    await install(app, net, token=token, ts=now - 5)
+    assert len(await connections(engine)) == 1
+    assert await kept_rows(engine) == ([], [])
+    assert "connections/" in (await returning.get("/ru")).text
+
+    await install(app, net, token=token, ts=now - 5)  # the same event once more changes nothing
+    assert len(await connections(engine)) == 1
+    net.remove(A)
+    await uninstall(app, token=token, ts=now + 1)
+    assert await connections(engine) == set()
 
 
 # --- a removal that comes after the next installation ---
@@ -456,45 +561,47 @@ async def no_rules(engine: AsyncEngine) -> AsyncIterator[None]:
 
 
 @pytest.mark.usefixtures("no_rules")
-async def test_a_late_removal_takes_the_earlier_installation_and_leaves_the_new_one(
+async def test_a_late_removal_leaves_the_new_installation(
     app: FastAPI, net: B24Net, engine: AsyncEngine, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Removed, installed again, and only then the event of that removal comes. The new installation stands:
-    its page opens, its connections and what they made stay. What the removal was about goes: connections
-    nobody opened since, and the rows older than the removal of one that the same browser opened again."""
+    """Removed, installed again, and only then the event of that removal comes. What the removal was about went
+    with the new installation; that one stands: its page opens, its connections and what they made stay."""
     now = int(time.time())
     installed, removed, again = now - 900, now - 600, now - 540
     await install(app, net, ts=installed)
     returning, gone, newcomer = frame(app), frame(app), frame(app)
     await open_app(returning, net, user="1")
-    (back,) = await connections(engine)
     await open_app(gone, net, user="2")
-    (left,) = await connections(engine) - {back}
-    for conn in (back, left):
+    old = await connections(engine)
+    for conn in old:
         await opened_at(engine, conn, installed + 30)
         await wrote_at(engine, conn, f"old-{conn[:4]}", installed + 60)
 
+    net.remove(A)
     await install(app, net, ts=again)
-    assert (await open_app(returning, net, user="1")).status_code == 200  # the same connection goes on
+    assert await connections(engine) == set()
+    assert (await open_app(returning, net, user="1")).status_code == 200
     await open_app(newcomer, net, user="3")
-    (new,) = await connections(engine) - {back, left}
-    await wrote_at(engine, back, "new-back", now - 60)
-    await wrote_at(engine, new, "new-new", now - 60)
+    new = await connections(engine)
+    assert len(new) == 2 and not new & old
+    for conn in new:
+        await wrote_at(engine, conn, f"new-{conn[:4]}", now - 60)
+    written = await kept_rows(engine)
 
     with caplog.at_level("INFO", logger="alnuzum_platform.web.bitrix24"):
         await uninstall(app, ts=removed)
+        await uninstall(app, ts=removed)  # and once more
+    assert caplog.text.count("a late removal, installation kept") == 2
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == [(MEMBER[A],)]
-    assert await connections(engine) == {back, new}
-    assert await kept_rows(engine) == (["new-back", "new-new"], ["new-back", "new-new"])
-    assert "a late removal" in caplog.text and "1 earlier connection(s) erased" in caplog.text
+    assert await connections(engine) == new
+    assert await kept_rows(engine) == written
     # the frames of the new installation go on, and the page opens from the portal
     for client in (returning, newcomer):
         assert "connections/" in (await client.get("/ru")).text
     assert (await open_app(frame(app), net)).status_code == 200
 
-    # the event once more changes nothing; the removal of the new installation erases everything
-    await uninstall(app, ts=removed)
-    assert {back, new} < await connections(engine)
+    # the removal of the new installation erases everything
+    net.remove(A)
     await uninstall(app, ts=now + 1)
     assert await connections(engine) == set()
     assert await kept_rows(engine) == ([], [])
@@ -511,6 +618,7 @@ async def test_a_removal_not_proven_late_erases_everything(
     the removal is compared with the sending, not with the arrival."""
     now = int(time.time())
     await install(app, net, ts=now - 900)
+    net.remove(A)
     await install(app, net, ts=now - 30)
     await open_app(frame(app), net)
     times: dict[str, int | str] = {
@@ -528,9 +636,11 @@ async def test_a_removal_not_proven_late_erases_everything(
 async def test_the_last_installation_is_the_one_a_removal_is_compared_with(
     app: FastAPI, net: B24Net, engine: AsyncEngine, second: str
 ) -> None:
-    """An installation event delivered twice, the older one last, does not move the installation back; one
-    without a time counts from its arrival."""
+    """An installation event delivered twice, the second time with an older time or with none, does not move
+    the installation."""
     now = int(time.time())
+    await install(app, net, ts=now - 1200)
+    net.remove(A)
     await install(app, net, ts=now - 60)
     await install(app, net, ts=now - 900 if second == "older" else "")
     await open_app(frame(app), net)

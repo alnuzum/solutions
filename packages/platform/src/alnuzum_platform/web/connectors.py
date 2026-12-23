@@ -236,17 +236,24 @@ class Connectors:
         ) as adapter:
             return (await adapter.call("user.admin")).get("result") is True
 
-    async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
+    async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> bool:
         """Ask the portal to tell us when the application is removed there (the installer's token, once).
-        A portal over its request limit is waited for: an installation without the event does not count."""
-        await self._bitrix24_bind(grant, "ONAPPUNINSTALL")
+        A portal over its request limit is waited for: an installation without the event does not count.
+        False: the portal has the subscription already. It keeps it through updates of the application and
+        drops it only with the application, so True means an installation from scratch."""
+        return await self._bitrix24_bind(grant, "ONAPPUNINSTALL")
+
+    async def bitrix24_bind_update(self, grant: Bitrix24Grant) -> None:
+        """Ask the portal to tell us when the application is updated there: its application token changes."""
+        await self._bitrix24_bind(grant, "ONAPPUPDATE")
 
     async def bitrix24_bind_install(self, grant: Bitrix24Grant) -> None:
         """At the Market's installation step: ask the portal to post ``ONAPPINSTALL`` when the step finishes.
         A portal binds it by itself only for an application without that step."""
         await self._bitrix24_bind(grant, "ONAPPINSTALL")
 
-    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> None:
+    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> bool:
+        """True: the portal made the subscription now; False: it had it already."""
         async with Bitrix24(
             portal=grant.portal,
             tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
@@ -258,9 +265,11 @@ class Connectors:
                     "event.bind", {"event": event, "handler": f"{self.settings.origin}{BITRIX24_EVENTS}"}
                 )
             except CrmValidationError as exc:
-                # bound already (an update of the application): the portal keeps the first binding
+                # ERROR_CORE "Handler already binded": the portal keeps the first binding
                 if "already" not in str(exc).lower():
                     raise
+                return False
+        return True
 
     # --- forms ---
 

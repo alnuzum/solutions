@@ -575,33 +575,35 @@ class ConnectionStore:
         app_token: str,
         refs: Iterable[ConnectionRef] = (),
         *,
+        fresh: bool,
         sent: datetime | None = None,
     ) -> int:
-        """The portal installed the application: its application token is kept as a hash, and the time the
-        portal sent the event (``sent``, its own clock) as the time of the installation, which a removal is
-        compared with (see ``uninstall``). An installation under another token means a removal that never
-        reached us: all the earlier installation left is deleted now. Under the same token it may be a
-        removal still on its way, an update of the application or the same event again: nothing is deleted.
-        Returns how many connections went."""
+        """The portal installed the application or updated it: its application token is kept as a hash. An
+        update gives a new token, an installation after a removal may give the same one, so the token does
+        not tell them apart; ``fresh`` does: the portal had no subscription of ours, and only a removal
+        takes them away.
+
+        ``fresh``: an installation from scratch, ``sent`` (the portal's own clock) is its time, which a
+        removal is compared with (see ``uninstall``). What is older was made by an installation whose removal
+        never reached us, and goes now; a connection opened since stays. Otherwise it is an update or the same
+        event again: only the token changes. Returns how many connections went."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
         now = datetime.now(UTC)
         # never in the future: the portal's next removal would look late, and its data would stay
         at = min(sent or now, now)
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
-            if row is not None and hmac.compare_digest(row.app_token_hash, digest):
-                row.portal, row.installed_at = portal, max(row.installed_at, at)
-                return 0
-            gone = await self._purge_portal(session, member_id, refs)
             if row is None:
-                session.add(
-                    Bitrix24Install(
-                        member_id=member_id, portal=portal, app_token_hash=digest, installed_at=at
-                    )
+                row = Bitrix24Install(
+                    member_id=member_id, portal=portal, app_token_hash=digest, installed_at=at
                 )
-            else:
-                row.portal, row.app_token_hash, row.installed_at = portal, digest, at
-            return gone
+                session.add(row)
+                fresh = True  # nothing stands: whatever is there was left by an earlier installation
+            row.portal, row.app_token_hash = portal, digest
+            if not fresh:
+                return 0
+            row.installed_at = max(row.installed_at, at)
+            return await self._purge_portal(session, member_id, refs, at)
 
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
@@ -623,15 +625,15 @@ class ConnectionStore:
 
         The event comes minutes after the removal, and the token is the same after the portal installs again.
         So a removal ``sent`` before the installation that stands now (both times are the portal's own) is
-        about an earlier one: that one's data goes, the installation and what was made since stay. Anything
-        not proven late (no time, the same second) erases everything."""
+        about an earlier one, whose data went when this one was recorded: nothing changes. Anything not proven
+        late (no time, the same second) erases everything."""
         digest = hashlib.sha256(app_token.encode()).hexdigest()
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is None or not hmac.compare_digest(row.app_token_hash, digest):
                 return None
             if sent is not None and sent < row.installed_at:
-                return Removal(await self._purge_portal(session, member_id, refs, sent), late=True)
+                return Removal(0, late=True)
             await session.delete(row)
             return Removal(await self._purge_portal(session, member_id, refs))
 

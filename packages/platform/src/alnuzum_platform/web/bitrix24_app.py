@@ -6,11 +6,17 @@ How a request proves where it came from:
   names its portal, and the portal must say the token's user is its administrator (``user.admin``): every
   employee who opened the application holds a refresh token of it too, and must not replace the portal's
   application token with one of their own. Then that token is kept as a hash, and the portal is asked to send
-  ``ONAPPUNINSTALL``. The administrator's tokens are used for that and dropped.
+  ``ONAPPUNINSTALL`` and ``ONAPPUPDATE``. The administrator's tokens are used for that and dropped.
+- An update of the application is the same installation over the existing one: ``ONAPPINSTALL`` again, and
+  ``ONAPPUPDATE``, with a new application token, proven the same way. It replaces the hash and deletes
+  nothing. An installation after a removal that never reached us looks the same but for one thing: the portal
+  drops our subscriptions with the application and keeps them through updates. So a portal that had no
+  ``ONAPPUNINSTALL`` of ours installs from scratch, and what is older goes
+  (``ConnectionStore.record_install``).
 - ``ONAPPUNINSTALL`` carries no token, only the portal's ``member_id`` and its application token: it erases
-  the portal's connections only when that token matches the hash kept at installation. It comes minutes after
-  the removal, and the token does not change when the portal installs again: a removal sent before the
-  installation that stands now erases only what the earlier one left (``ConnectionStore.uninstall``).
+  the portal's connections only when that token matches the hash. It comes minutes after the removal, and the
+  token does not change when the portal installs the same version again: a removal sent before the
+  installation that stands now changes nothing (``ConnectionStore.uninstall``).
 - The application page (``/b24/app``) is opened by the portal in its frame with the tokens of the user who
   opened it: the refresh token goes to the token server the same way, and its answer (portal, user) must
   match ``DOMAIN`` and ``member_id`` of the request and a portal where the application is installed. The
@@ -145,7 +151,7 @@ def build_bitrix24_router(
         }
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
-    async def install(store: ConnectionStore, p: Mapping[str, str]) -> str:
+    async def install(store: ConnectionStore, p: Mapping[str, str], *, update: bool = False) -> str:
         member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
         if not (member and app_token and p.get("auth[refresh_token]")):
             return "ignored"
@@ -162,7 +168,7 @@ def build_bitrix24_router(
         if not admin:
             return "refused: not an administrator"
         try:
-            await connectors.bitrix24_bind_uninstall(grant)
+            fresh = await connectors.bitrix24_bind_uninstall(grant)
         except CrmError as exc:
             # without the event the portal's removal never reaches us and nothing would delete its data: the
             # installation does not count, and the application page asks to install again
@@ -170,7 +176,17 @@ def build_bitrix24_router(
                 "bitrix24 install: ONAPPUNINSTALL not bound (%s)", (exc.code or type(exc).__name__)[:40]
             )
             return "refused: removal event not bound"
-        gone = await store.record_install(grant.member_id, grant.portal, app_token, refs, sent=sent_at(p))
+        fresh = fresh and not update  # an update never deletes
+        gone = await store.record_install(
+            grant.member_id, grant.portal, app_token, refs, fresh=fresh, sent=sent_at(p)
+        )
+        try:
+            await connectors.bitrix24_bind_update(grant)
+        except CrmError as exc:
+            # an update comes as ONAPPINSTALL too: the installation counts without this one
+            log.warning("bitrix24 install: ONAPPUPDATE not bound (%s)", (exc.code or type(exc).__name__)[:40])
+        if not fresh:
+            return "updated, the portal's data kept"
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
     async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
@@ -220,8 +236,8 @@ def build_bitrix24_router(
             return step
         store = store_of(request)
         result = "ignored"
-        if event == "ONAPPINSTALL" and connectors.bitrix24_app_on():
-            result = await install(store, p)
+        if event in ("ONAPPINSTALL", "ONAPPUPDATE") and connectors.bitrix24_app_on():
+            result = await install(store, p, update=event == "ONAPPUPDATE")
         elif event == "ONAPPUNINSTALL":
             member, app_token = p.get("auth[member_id]", ""), p.get("auth[application_token]", "")
             if member and app_token:
@@ -229,7 +245,7 @@ def build_bitrix24_router(
                 if done is None:
                     result = "refused"
                 elif done.late:
-                    result = f"a late removal, {done.erased} earlier connection(s) erased, installation kept"
+                    result = "a late removal, installation kept"
                 else:
                     result = f"uninstalled, {done.erased} connection(s) erased"
         sent = sent_at(p)
