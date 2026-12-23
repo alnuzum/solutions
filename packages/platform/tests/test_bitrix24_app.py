@@ -1025,6 +1025,14 @@ async def limited(make: Callable[..., FastAPI], **limits: int) -> FastAPI:  # no
     return built
 
 
+@pytest.fixture
+async def no_installs(engine: AsyncEngine) -> AsyncIterator[None]:
+    yield
+    async with engine.begin() as c:
+        await c.execute(text("DELETE FROM bitrix24_installs"))
+
+
+@pytest.mark.usefixtures("no_installs")
 async def test_a_removal_comes_through_whatever_else_the_cloud_sends(
     make: Callable[..., FastAPI],  # noqa: F811
     net: B24Net,
@@ -1033,8 +1041,9 @@ async def test_a_removal_comes_through_whatever_else_the_cloud_sends(
     """The cloud sends the events of every portal from the same addresses, and an employee of any portal can
     make it send us theirs: neither the pages' limit nor those events may cost a removal."""
     app = await limited(make, rate_per_minute=5, rate_post_per_minute=2, rate_events_per_minute=6)
-    await install(app, net)
-    await install(app, net, B)
+    for portal in (A, B):
+        await install(app, net, portal)
+        assert (await open_app(frame(app), net, portal)).status_code == 200
     junk = {"event": "ONCRMDEALADD", "auth[member_id]": MEMBER[B], "auth[application_token]": APP_TOKEN[B]}
     client = hook(app)
     for _ in range(40):
@@ -1045,6 +1054,7 @@ async def test_a_removal_comes_through_whatever_else_the_cloud_sends(
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
 
 
+@pytest.mark.usefixtures("no_installs")
 async def test_events_have_a_limit_of_their_own_and_junk_never_reaches_the_database(
     make: Callable[..., FastAPI],  # noqa: F811
     net: B24Net,

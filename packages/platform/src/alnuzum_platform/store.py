@@ -626,7 +626,7 @@ class ConnectionStore:
             # two events of a first installation at once: the second waits for the row of the first
             await session.execute(
                 insert(Bitrix24Install)
-                .values(member_id=member_id, portal=portal, app_token_hash="", installed_at=at)
+                .values(member_id=member_id, portal=portal, app_token_hash="", installed_at=at)  # nosec B106
                 .on_conflict_do_nothing()
             )
             row = await session.get_one(Bitrix24Install, member_id, with_for_update=True)
