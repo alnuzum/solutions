@@ -1,14 +1,17 @@
 name: Uptime
 
-# Outside view of production and the stand every five minutes: /health must answer "ok" within three
-# tries; otherwise a message goes to Telegram. The server watches itself every minute as well
-# (deploy/server/apps-watchdog); this one also sees a dead machine or network.
+# Outside view of production and the stand: /health must answer "ok" within three tries; otherwise a message
+# goes to Telegram, and one more when both answer again after a red run. A coarse net, not a fast alarm: the
+# schedule asks for every five minutes, but GitHub drops most of these runs: the median gap is seven hours,
+# the longest was 26 (140 gaps, November and December 2026). The server watches itself every minute
+# (deploy/server/apps-watchdog); this one also sees a dead machine or network, only late.
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  actions: read # how the previous run ended
 
 concurrency:
   group: uptime
@@ -20,11 +23,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Check, alert when down
+      - name: Check, tell when down and when up again
         env:
           TOKEN: ${{ secrets.TELEGRAM_ALERT_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_ALERT_CHAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          send() {  # the token on stdin, not in the arguments of curl
+            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TOKEN" |
+              curl -fsS -o /dev/null --max-time 10 -K - --data-urlencode "chat_id=${CHAT}" --data-urlencode "text=$1"
+          }
           down=""
           for host in apps.alnuzum.com apps-stand.alnuzum.com; do
             ok=""
@@ -35,11 +43,25 @@ jobs:
             if [ -z "$ok" ]; then down="$down $host"; fi
           done
           if [ -n "$down" ]; then
-            text="ALERT apps: /health does not answer from outside:${down} (GitHub Actions, $(date -u +%H:%M) UTC)"
-            # the token on stdin, not in the arguments of curl
-            printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TOKEN" |
-              curl -s -o /dev/null --max-time 10 -K - --data-urlencode "chat_id=${CHAT}" --data-urlencode "text=${text}"
             echo "down:${down}"
+            send "ALERT apps: /health does not answer from outside:${down} (GitHub Actions, $(date -u +%H:%M) UTC)" ||
+              echo "::error::the alert did not reach Telegram"
             exit 1
           fi
           echo "both up"
+          # All clear once: only when the last finished run was red. This run stays red if it cannot learn that
+          # or cannot send the message, so the next one tries again.
+          last=""
+          for _ in 1 2 3; do
+            last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/uptime.yml/runs?branch=$GITHUB_REF_NAME&per_page=20" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0]
+                | "\(.conclusion) \(.created_at)"') && break
+            last=""
+            sleep 5
+          done
+          if [ -z "$last" ]; then echo "::error::no answer about the previous run"; exit 1; fi
+          echo "previous run: $last"
+          if [ "${last%% *}" = failure ]; then
+            send "OK apps: /health of both answers from outside again; the check of $(date -u -d "${last#* }" '+%d.%m %H:%M') UTC was red (GitHub Actions, $(date -u +%H:%M) UTC)"
+            echo "all clear sent"
+          fi
