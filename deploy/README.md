@@ -30,7 +30,9 @@ compare fingerprints with a login you already trust (ed25519 `SHA256:T/83GUnlHe/
 
 ## Watching
 
-- From outside: `.github/workflows/uptime.yml` every five minutes, `/health` of both environments.
+- From outside: `.github/workflows/uptime.yml`, `/health` of both environments; Telegram hears when one does not
+  answer and once when both answer again. A coarse net: GitHub starts it about once in seven hours (up to 26),
+  whatever the schedule asks for.
 - On the server: `apps-watchdog.timer` every minute. It restarts unhealthy containers and messages
   Telegram when the set of problems changes: a container died or is not running, a site does not answer
   through its public address, five 5xx within five minutes, the disk at 85 %, no good dump for 26 hours.
