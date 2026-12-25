@@ -202,7 +202,7 @@ def application_gone(exc: CrmError) -> bool:
     )
 
 
-def _error_code(resp: httpx.Response, secret: str) -> str | None:
+def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
     """The error of an answer for the journal: the code alone, never ``error_description`` (it may quote a
     value). Of a ``batch`` that failed in part, the code of its first failed method."""
     try:
@@ -221,7 +221,7 @@ def _error_code(resp: httpx.Response, secret: str) -> str | None:
     code = str(found)
     if not code:
         return "empty"
-    return code if _CODE.fullmatch(code) and secret not in code else "other"
+    return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
 
 
 def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
@@ -401,19 +401,22 @@ class Bitrix24(CRM):
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
         if _token_refused(resp):
-            resp = await self._send_with(method, params, await self._tokens.refresh(token))
+            # the portal has seen the old token too and may quote it
+            resp = await self._send_with(method, params, await self._tokens.refresh(token), token)
         return self._parse(method, resp)
 
-    async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
+    async def _send_with(
+        self, method: str, params: dict[str, Any] | None, token: str, *spent: str
+    ) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
-        return await self._post(method, {**(params or {}), "auth": token}, token)
+        return await self._post(method, {**(params or {}), "auth": token}, token, *spent)
 
-    async def _post(self, method: str, body: dict[str, Any], secret: str) -> httpx.Response:
+    async def _post(self, method: str, body: dict[str, Any], *secrets: str) -> httpx.Response:
         def journal(at: datetime, ms: int, got: httpx.Response | str) -> None:
             if self._on_request is None:
                 return
             status = None if isinstance(got, str) else got.status_code
-            error = got if isinstance(got, str) else _error_code(got, secret)
+            error = got if isinstance(got, str) else _error_code(got, secrets)
             self._on_request(RestRequest(at, self.host, method, status, error, ms, _nested(method, body)))
 
         return await self._core.send(

@@ -133,6 +133,32 @@ async def test_the_call_repeated_with_a_fresh_token_is_two_requests() -> None:
     assert "AT-" not in repr(seen) and "RT-" not in repr(seen)
 
 
+async def test_the_old_token_quoted_after_a_refresh_is_not_told() -> None:
+    seen: list[RestRequest] = []
+    stale, fresh = "0123456789abcdefstale", "0123456789abcdeffresh"
+
+    async def refresher(tokens: TokenSet) -> TokenSet:
+        return TokenSet(fresh, "RT-2", datetime.now(UTC) + timedelta(hours=1))
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        first = stale.encode() in request.content
+        return httpx.Response(
+            401 if first else 400, json={"error": "expired_token" if first else f"E_{stale}"}
+        )
+
+    crm = Bitrix24(
+        portal="acme.bitrix24.kz",
+        tokens=MemoryOAuthToken(TokenSet(stale, "RT-1", datetime.now(UTC) + timedelta(hours=1)), refresher),
+        rate=1000,
+        transport=httpx.MockTransport(answer),
+        on_request=seen.append,
+    )
+    async with crm:
+        with pytest.raises(CrmValidationError):
+            await crm.call("app.info")
+    assert outline(seen) == [("app.info", 401, "expired_token"), ("app.info", 400, "other")]
+
+
 @pytest.mark.parametrize(
     ("body", "code"),
     [
