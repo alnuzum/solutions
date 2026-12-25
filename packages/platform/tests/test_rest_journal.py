@@ -59,7 +59,7 @@ async def journal(app: FastAPI, engine: AsyncEngine) -> list[tuple[Any, ...]]:  
 def pages(app: FastAPI) -> list[str]:  # noqa: F811
     """Every address that answers GET, those of the solutions too."""
     nested = [getattr(r, "original_router", None) for r in app.routes]
-    routes = [*app.routes, *(r for router in nested if router is not None for r in router.routes)]
+    routes: list[Any] = [*app.routes, *(r for router in nested if router is not None for r in router.routes)]
     return [r.path for r in routes if "GET" in (getattr(r, "methods", None) or ())]
 
 

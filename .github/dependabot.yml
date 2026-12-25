@@ -11,6 +11,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      # codeql-action/init and /analyze refuse to run at different versions: one pull request for both
+      codeql:
+        patterns: ["github/codeql-action/*"]
   - package-ecosystem: docker
     directory: /
     schedule:
