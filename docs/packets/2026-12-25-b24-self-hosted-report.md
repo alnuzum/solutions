@@ -226,7 +226,8 @@ takes it from the `Host` of that request. Seen live, a request and then an excha
 | a public name that is not the portal's, with the token of an employee who is no administrator | that name |
 | the portal's own address again | the portal's own address |
 
-The code above believes that address. What follows, the first seen, the rest read in the code at a792ad9:
+Later it turned out that no key is needed for it: whoever reaches the portal is enough. The code above believes that
+address. What follows, the first seen, the rest read in the code at a792ad9:
 1. somebody opens the portal by its inner address, and at the next exchange every connection of the application, others'
    too, asks to sign in again;
 2. an employee names a server of their own, and the round sends it the fresh key of somebody else's connection;
@@ -240,7 +241,10 @@ the Market does not deliver yet (`SUBSCRIPTION_REQUIRED`). Refused: taking the t
 request is enough. To do before it is on: a key goes only to the address its own user opened the application at, a
 self-hosted portal is its `member_id` together with its address, and the word of one address decides about that address
 alone. A webhook has an address of its own that nothing of this changes, and in the cloud the vendor answers for every
-name. Probes, red on a792ad9: `test_the_application_is_closed_to_a_self_hosted_portal_by_default`.
+name. Probes, red on a792ad9: `test_the_application_is_closed_to_a_self_hosted_portal_by_default`. Seen live at 394c232,
+the setting off: the frame and the step answer 403 with the words about a webhook, both events of an installation are
+refused, the journal of the portal's own web server has no request of ours, and an order by a webhook is written with its
+products, note and task.
 
 ## Memory
 

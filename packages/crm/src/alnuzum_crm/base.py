@@ -6,7 +6,7 @@ import logging
 import re
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -165,6 +165,11 @@ class CRM(ABC):
     @abstractmethod
     async def find_deals(self, query: str, *, limit: int = 8) -> list[DealHit]:
         """Deals whose title, company or contact holds ``query`` (ignoring case): title hits first."""
+
+    async def find_deals_each(self, queries: Sequence[str], *, limit: int = 8) -> list[list[DealHit]]:
+        """``find_deals`` for each of several names, in their order: one after another here, all at once in a
+        CRM that takes many questions in one request."""
+        return [await self.find_deals(query, limit=limit) for query in queries]
 
     @abstractmethod
     async def stages(self) -> list[Stage]:

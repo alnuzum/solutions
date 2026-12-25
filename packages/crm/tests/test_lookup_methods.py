@@ -2,9 +2,7 @@
 on 09.11) and how its answer is read."""
 
 import json
-import re
 from typing import Any
-from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -14,6 +12,7 @@ from alnuzum_crm.base import core_name, host, lookup_keys, mail_domain, same_com
 from alnuzum_crm.bitrix24 import Bitrix24, php_query
 from alnuzum_crm.errors import CrmRateLimited, CrmValidationError
 from alnuzum_crm.odoo import Odoo
+from alnuzum_crm.testing import php_params
 from alnuzum_crm.tokens import StaticToken
 from alnuzum_crm.types import CompanyHit, DealIn, User
 from alnuzum_crm.zoho import ZohoCRM
@@ -151,26 +150,6 @@ async def test_amocrm_users_are_the_active_ones_and_a_deal_starts_where_routed()
 # --- Bitrix24 ---
 
 
-def _nested(query: str) -> dict[str, Any]:
-    """A command of ``batch`` read back as PHP reads it: ``a[b][0]=x`` → ``{"a": {"b": ["x"]}}``."""
-    out: dict[str, Any] = {}
-    for key, value in parse_qsl(query, keep_blank_values=True):
-        path = re.findall(r"[^\[\]]+", key)
-        node = out
-        for part in path[:-1]:
-            node = node.setdefault(part, {})
-        node[path[-1]] = value
-
-    def lists(node: Any) -> Any:
-        if isinstance(node, dict):
-            if node and all(k.isdigit() for k in node):
-                return [lists(node[k]) for k in sorted(node, key=int)]
-            return {k: lists(v) for k, v in node.items()}
-        return node
-
-    return dict(lists(out))
-
-
 def _b24(results: dict[str, Any], calls: list[tuple[str, Any]], posts: list[str] | None = None) -> Bitrix24:
     """``calls``: every method asked, batched or not; ``posts``: the requests that went to the portal."""
 
@@ -188,7 +167,7 @@ def _b24(results: dict[str, Any], calls: list[tuple[str, Any]], posts: list[str]
             done = {}
             for key, cmd in params["cmd"].items():
                 name, _, query = cmd.partition("?")
-                done[key] = answer(name, _nested(query))
+                done[key] = answer(name, php_params(query))
             return httpx.Response(200, json={"result": {"result": done, "result_error": []}})
         return httpx.Response(200, json={"result": answer(method, params)})
 
@@ -294,7 +273,7 @@ async def test_bitrix24_a_failed_command_of_a_batch_raises_as_alone() -> None:
 
 def test_a_batch_command_is_a_php_query() -> None:
     query = php_query({"filter": {"%TITLE": "Ромашка", "WEB": ["https://x.uz", "x.uz"]}, "select": ["ID"]})
-    assert _nested(query) == {
+    assert php_params(query) == {
         "filter": {"%TITLE": "Ромашка", "WEB": ["https://x.uz", "x.uz"]},
         "select": ["ID"],
     }

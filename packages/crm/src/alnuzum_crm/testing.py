@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+from urllib.parse import parse_qsl
 
 import httpx
 
@@ -51,6 +52,107 @@ def bare_portal() -> Bitrix24:
         rate=1000,
         transport=httpx.MockTransport(lambda request: httpx.Response(404, json=NO_METHOD)),
     )
+
+
+def php_params(query: str) -> dict[str, Any]:
+    """The parameters of a command of ``batch`` as PHP reads them: ``a[b][0]=x`` → ``{"a": {"b": ["x"]}}``."""
+    out: dict[str, Any] = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        path = re.findall(r"[^\[\]]+", key)
+        node = out
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+
+    def lists(node: Any) -> Any:
+        if isinstance(node, dict):
+            if node and all(k.isdigit() for k in node):
+                return [lists(node[k]) for k in sorted(node, key=int)]
+            return {k: lists(v) for k, v in node.items()}
+        return node
+
+    return dict(lists(out))
+
+
+#: an error a method of ``MemoryPortal`` answers with: the status it has as a request of its own, and its body
+Failure = tuple[int, dict[str, str]]
+
+
+class Clock:
+    """Time for a test of waiting: ``asyncio.sleep`` moves it and returns at once. Good for one task."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class MemoryPortal(httpx.AsyncBaseTransport):
+    """A Bitrix24 portal whose lists are ``tables`` (method -> rows): filters by equality and ``%`` (a part of
+    the text, any case), ``select``, pages of 50, and ``batch``, where PHP writes every empty part as ``[]``.
+    An answer takes ``delay`` seconds. ``asked``: the requests; ``read``: every method, in a batch or alone.
+    ``fails`` may give an error instead of an answer."""
+
+    #: the methods that give their rows under a name
+    NAMED: ClassVar[dict[str, str]] = {
+        "crm.category.list": "categories",
+        "catalog.catalog.list": "catalogs",
+        "catalog.product.list": "products",
+    }
+
+    def __init__(self, tables: dict[str, list[dict[str, Any]]], *, delay: float = 0.0) -> None:
+        self.tables = tables
+        self.delay = delay
+        self.asked: list[str] = []
+        self.read: list[tuple[str, dict[str, Any]]] = []
+        self.fails: Callable[[str, dict[str, Any]], Failure | None] = lambda _method, _params: None
+
+    def _page(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        def fits(row: dict[str, Any]) -> bool:
+            for name, want in (params.get("filter") or {}).items():
+                if name.startswith("%"):
+                    if str(want).casefold() not in str(row.get(name[1:]) or "").casefold():
+                        return False
+                elif str(row.get(name)) not in map(str, want if isinstance(want, list) else [want]):
+                    return False
+            return True
+
+        rows = [row for row in self.tables[method] if fits(row)]
+        start, names = int(params.get("start") or 0), params.get("select")
+        page = [{k: v for k, v in r.items() if not names or k in names} for r in rows[start : start + 50]]
+        after = {"next": start + 50} if start + 50 < len(rows) else {}
+        named = self.NAMED.get(method)
+        return {"result": {named: page} if named else page, "total": len(rows), **after}
+
+    def _answer(self, method: str, params: dict[str, Any]) -> Failure | dict[str, Any]:
+        self.read.append((method, params))
+        if failure := self.fails(method, params):
+            return failure
+        return self._page(method, params) if method in self.tables else (404, NO_METHOD)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[1].removesuffix(".json")
+        params = json.loads(request.content or b"{}")
+        self.asked.append(method)
+        await asyncio.sleep(self.delay)
+        if method != "batch":
+            got = self._answer(method, params)
+            status, body = got if isinstance(got, tuple) else (200, got)
+            return httpx.Response(status, json=body, request=request)
+        parts: dict[str, Any] = {"result": {}, "result_error": {}, "result_total": {}, "result_next": {}}
+        for key, cmd in params["cmd"].items():
+            name, _, query = cmd.partition("?")
+            got = self._answer(name, php_params(query))
+            if isinstance(got, tuple):
+                parts["result_error"][key] = got[1]
+                continue
+            for part, value in got.items():
+                parts["result" if part == "result" else f"result_{part}"][key] = value
+        return httpx.Response(200, json={"result": {k: v or [] for k, v in parts.items()}}, request=request)
 
 
 def describe_jsonrpc(request: httpx.Request) -> str:

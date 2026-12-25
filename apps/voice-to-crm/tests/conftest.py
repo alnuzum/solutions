@@ -135,6 +135,9 @@ class FakeCRM:
             d for d in self.deals.values() if q in d.title.casefold() or q in (d.company or "").casefold()
         ]
 
+    async def find_deals_each(self, queries: list[str], *, limit: int = 8) -> list[list[DealHit]]:
+        return [await self.find_deals(query, limit=limit) for query in queries]
+
     async def update_deal(self, deal_id: str, update: DealUpdate) -> None:
         self.writes.append(("update", (deal_id, update)))
 

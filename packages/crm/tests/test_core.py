@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,10 +10,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from alnuzum_crm import oauth
+from alnuzum_crm import bitrix24, http, oauth
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
-from alnuzum_crm.http import HttpCore, RateLimiter, RetryPolicy, shared_limiter
-from alnuzum_crm.testing import Recorder, Replayer, ReplayMismatch, Scrubber, describe_jsonrpc
+from alnuzum_crm.http import HttpCore, LeakyBucket, RateLimiter, RetryPolicy, shared_limiter
+from alnuzum_crm.testing import Clock, Recorder, Replayer, ReplayMismatch, Scrubber, describe_jsonrpc
 from alnuzum_crm.tokens import MemoryOAuthToken, StaticToken, TokenSet
 from alnuzum_crm.types import CrmKind
 
@@ -36,6 +37,78 @@ async def test_rate_limiter_spreads_calls() -> None:
 def test_shared_limiter_is_one_per_account() -> None:
     assert shared_limiter("x:1", 5) is shared_limiter("x:1", 5)
     assert shared_limiter("x:1", 6).rate == 6
+    bucket = shared_limiter("x:1", 6, burst=10)
+    assert isinstance(bucket, LeakyBucket) and shared_limiter("x:1", 6, burst=10) is bucket
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
+    return clock
+
+
+async def moments(lim: RateLimiter, clock: Clock, calls: int) -> list[float]:
+    """When each of the calls is let through, in seconds from now."""
+    start, out = clock.now, []
+    for _ in range(calls):
+        await lim.acquire()
+        out.append(round(clock.now - start, 3))
+    return out
+
+
+async def test_a_quiet_account_takes_a_burst_and_a_busy_one_its_rate(clock: Clock) -> None:
+    lim = LeakyBucket(2, burst=10)
+    assert await moments(lim, clock, 13) == [0.0] * 10 + [0.5, 1.0, 1.5]
+    clock.now += 2  # four have run out
+    assert await moments(lim, clock, 6) == [0.0] * 4 + [0.5, 1.0]
+    clock.now += 3600  # no more than the burst is saved up
+    assert await moments(lim, clock, 12) == [0.0] * 10 + [0.5, 1.0]
+    with pytest.raises(ValueError, match="burst"):
+        LeakyBucket(2, burst=0)
+
+
+async def test_an_account_that_refused_gets_no_burst(clock: Clock) -> None:
+    lim = LeakyBucket(2, burst=10)
+    await lim.acquire()
+    lim.refused()
+    assert await moments(lim, clock, 3) == [0.5, 1.0, 1.5]
+
+
+async def test_the_count_of_the_portal_stays_far_from_its_limit(clock: Clock) -> None:
+    """The portal adds one for a request, takes off two a second and refuses over 50 (limits.md)."""
+    rnd, lim = random.Random(7), LeakyBucket(2, burst=bitrix24.BURST)
+    count, last, most = 0.0, clock.now, 0.0
+    for _ in range(3000):
+        clock.now += rnd.choice([0.0, 0.0, 0.1, 0.4, 6.0])
+        await lim.acquire()
+        count, last = max(0.0, count - 2 * (clock.now - last)) + 1, clock.now
+        most = max(most, count)
+    assert 9 < most <= bitrix24.BURST + 0.001 <= 50 / 4
+
+
+async def test_a_portal_whose_count_somebody_else_filled_is_asked_slowly(clock: Clock) -> None:
+    """Another process behind our address left the count at 52: the first requests are refused and repeated,
+    and what comes after them goes at the rate of the portal, not in a burst."""
+    count, last = 52.0, clock.now
+    seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal count, last
+        count, last = max(0.0, count - 2 * (clock.now - last)) + 1, clock.now
+        seen.append(200 if count <= 50 else 503)
+        clock.now += 0.11
+        if count > 50:
+            return httpx.Response(503, json={"error": "QUERY_LIMIT_EXCEEDED"})
+        return httpx.Response(200, json={"result": []})
+
+    hook = "https://full.bitrix24.ru/rest/1/WEBHOOKTOKEN/"
+    async with bitrix24.Bitrix24(hook, transport=httpx.MockTransport(handler)) as crm:
+        for _ in range(20):
+            await crm.call("crm.deal.list")
+    assert seen.count(200) == 20
+    assert 1 <= seen.count(503) <= 4, seen  # 13 when the refusals change nothing in the pace
 
 
 def test_retry_delay() -> None:

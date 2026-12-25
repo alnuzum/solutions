@@ -136,6 +136,9 @@ class ReferenceCRM:
                     break
         return found[:limit]
 
+    async def find_deals_each(self, queries: list[str], *, limit: int = 8) -> list[list[DealHit]]:
+        return [await self.find_deals(query, limit=limit) for query in queries]
+
 
 def expected(cmd: dict[str, Any], stage_ids: dict[str, str]) -> set[tuple[Any, ...]]:
     out: set[tuple[Any, ...]] = set()

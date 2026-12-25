@@ -11,7 +11,8 @@ What differs from other CRMs, checked live:
 - a file goes to the deal timeline as a comment with the file attached;
 - a task is a CRM to-do (``crm.activity.todo.add``): a webhook with the crm scope cannot create
   tasks of the Tasks module without the extra task scope;
-- the portal allows about two requests a second and answers 503 ``QUERY_LIMIT_EXCEEDED``.
+- the portal takes two requests a second, ``BURST`` more after a pause, and answers 503
+  ``QUERY_LIMIT_EXCEEDED`` over its limit.
 
 The webhook URL is a secret (the token is in the path): it never appears in errors or logs. Through the
 application the same methods go to ``https://<portal>/rest/<method>.json`` with the access token in the
@@ -28,7 +29,7 @@ import contextlib
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -424,6 +425,10 @@ TAX_FIELDS = {"inn": "RQ_INN", "bin": "RQ_BIN", "iin": "RQ_IIN"}
 KZ_DIGITS = 12
 #: rows of one page of a list
 PAGE = 50
+#: requests a quiet portal gets at once. It counts them for each address they come from, takes two a second
+#: off the count and refuses over 50 (250 and five a second on the Enterprise plan; limits.md). A fifth of
+#: that: other processes of ours behind the same address have counts of their own here and one there
+BURST = 10
 #: pipelines whose stages are read, a request for each
 MAX_PIPELINES = 100
 #: a method inside a batch did not run now and may run later; any other error is a refusal
@@ -432,9 +437,14 @@ BUSY_CODES = frozenset(
 )
 
 
-#: how many times a search of a tax field the portal was too busy for is asked again, and a request whose
+#: how many times a search inside a batch the portal was too busy for is asked again, and a request whose
 #: token it could not check
 BUSY_REPEATS = 2
+#: lists asked for in one batch. It takes 50, but the portal reads them one after another and has a minute for
+#: a request (limits.md), of which we wait for ``timeout``: on a large portal a search takes a second
+LISTS = 25
+#: a list to read: the method, its parameters, how many rows
+Ask = tuple[str, dict[str, Any], int]
 
 
 def _busy(exc: CrmError) -> bool:
@@ -484,6 +494,13 @@ def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str
 
 def _numbers(value: Any) -> list[int]:
     return [int(i) for x in value if (i := ref(x))] if isinstance(value, list) else []
+
+
+def _rows_of(result: Any) -> list[dict[str, Any]]:
+    """The rows a list gave, by itself or under a name of its own (``{"products": [...]}``)."""
+    if isinstance(result, dict):
+        result = next((v for v in result.values() if isinstance(v, list)), [])
+    return _items(result)
 
 
 def _person(row: dict[str, Any]) -> str:
@@ -541,7 +558,7 @@ class Bitrix24(CRM):
         )
         self._core = HttpCore(
             self.kind.value,
-            limiter=shared_limiter(f"bitrix24:{self.host}", rate),
+            limiter=shared_limiter(f"bitrix24:{self.host}", rate, burst=BURST),
             retry=retry or RetryPolicy(max_retries=4, backoff=1.0),
             timeout=timeout,
             # every portal, a cloud one too: one rule for wherever a key goes
@@ -561,6 +578,8 @@ class Bitrix24(CRM):
         self.stock_denied = False
         # ... because the portal has no such methods: a module to update, not a right to add
         self.stock_lacked = False
+        # several pages of products did not come in one request: a page at a time then
+        self._products_alone = False
 
     def __repr__(self) -> str:
         return f"Bitrix24(host={self.host!r})"
@@ -666,12 +685,19 @@ class Bitrix24(CRM):
     ) -> dict[str, Any]:
         """Up to 50 methods in one call (one request of the portal's two a second): the result of each by
         its key; one that failed raises as it would alone, an ``optional`` one gives its error instead."""
+        return (await self._batch_pages(cmds, optional))[0]
+
+    async def _batch_pages(
+        self, cmds: dict[str, tuple[str, dict[str, Any]]], optional: frozenset[str]
+    ) -> tuple[dict[str, Any], dict[str, Any], int]:
+        """``_batch``, where the next page of each list starts, and at most how much memory the answer
+        takes."""
         if not cmds:
-            return {}
+            return {}, {}, 0
         for method, _ in cmds.values():
             if not re.fullmatch(r"[a-z0-9_.]+", method):
                 raise ValueError("not a REST method name")
-        data = await self.call(
+        data, weight = await self._weighed(
             "batch", {"halt": 0, "cmd": {k: f"{m}?{php_query(p)}" for k, (m, p) in cmds.items()}}
         )
         result = data.get("result")
@@ -688,8 +714,12 @@ class Bitrix24(CRM):
                     if key not in optional:
                         raise
                     failed[key] = exc
-        found = result.get("result")
-        return (found if isinstance(found, dict) else {}) | failed
+        found, after = result.get("result"), result.get("result_next")
+        return (
+            (found if isinstance(found, dict) else {}) | failed,
+            after if isinstance(after, dict) else {},
+            weight,
+        )
 
     async def _find(self, cmds: dict[str, tuple[str, dict[str, Any]]], number: str) -> dict[str, Any]:
         """A batch of searches. The answer to it is 200 even when the portal was too busy for one of them, so
@@ -726,12 +756,59 @@ class Bitrix24(CRM):
                 break
             data, weight = await self._weighed(method, {**params, "start": start})
             self._keep(kept, weight)
-            result = data.get("result")
-            if isinstance(result, dict):
-                result = next((v for v in result.values() if isinstance(v, list)), [])
-            rows += _items(result)
+            rows += _rows_of(data.get("result"))
             start = ref(data.get("next"))
         return rows[:limit]
+
+    async def _lists(self, asks: dict[str, Ask], kept: list[int]) -> dict[str, list[dict[str, Any]]]:
+        """``_list`` for many lists at once, ``LISTS`` of them a request: the rows of each by its key."""
+        rows: dict[str, list[dict[str, Any]]] = {key: [] for key in asks}
+        start: dict[str, Any] = dict.fromkeys(asks, 0)
+        for page in range(max((limit // PAGE + 2 for _, _, limit in asks.values()), default=0)):
+            due = [
+                key
+                for key, (_, _, limit) in asks.items()
+                if start[key] is not None and len(rows[key]) < limit and page < limit // PAGE + 2
+            ]
+            for i in range(0, len(due), LISTS):
+                keys = due[i : i + LISTS]
+                cmds = {key: (asks[key][0], {**asks[key][1], "start": start[key]}) for key in keys}
+                found, after = await self._pages(cmds, kept)
+                for key in keys:
+                    rows[key] += _rows_of(found.get(key))
+                    start[key] = ref(after.get(key))
+        return {key: got[: asks[key][2]] for key, got in rows.items()}
+
+    async def _pages(
+        self, cmds: dict[str, tuple[str, dict[str, Any]]], kept: list[int]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """A page of each list in one batch, in two halves when that is too large an answer. A list the portal
+        was too busy for is asked again, as ``HttpCore`` asks one that is a request of its own; one that fails
+        for good raises as it would alone."""
+        try:
+            found, after, weight = await self._batch_pages(cmds, frozenset(cmds))
+        except CrmUnavailable as exc:
+            if exc.code != ANSWER_TOO_LARGE or len(cmds) == 1:
+                raise
+            halves = list(cmds.items())
+            half = len(halves) // 2
+            found, after = await self._pages(dict(halves[:half]), kept)
+            more, further = await self._pages(dict(halves[half:]), kept)
+            return found | more, after | further
+        self._keep(kept, weight)
+        repeats = min(self._core.retry.max_retries, BUSY_REPEATS)
+        attempt = 0
+        while failed := {key: got for key in cmds if isinstance(got := found.get(key), CrmError)}:
+            for_good = [exc for exc in failed.values() if not _busy(exc)]
+            attempt += 1
+            if for_good or attempt > repeats:
+                raise (for_good or list(failed.values()))[0]
+            await asyncio.sleep(self._core.retry.delay(attempt, None))
+            again, further, weight = await self._batch_pages({k: cmds[k] for k in failed}, frozenset(failed))
+            self._keep(kept, weight)
+            found = {k: got for k, got in found.items() if k not in failed} | again
+            after = after | further
+        return found, after
 
     async def _base_currency(self) -> str | None:
         """The portal's own currency; None where it does not say: a guess could price a deal in another."""
@@ -1059,15 +1136,40 @@ class Bitrix24(CRM):
     async def _stock(self, ids: list[str]) -> dict[str, Decimal]:
         if not ids:
             return {}
-        data = await self._result(
-            "catalog.product.list",
+        method, block = "catalog.product.list", await self._catalog_id()
+        asks = [
             {
                 "select": ["id", "iblockId", "quantity"],
-                "filter": {"iblockId": await self._catalog_id(), "id": [int(i) for i in ids]},
-            },
-        )
-        rows = _items(data.get("products")) if isinstance(data, dict) else []
+                "filter": {"iblockId": block, "id": [int(i) for i in ids[at : at + PAGE]]},
+            }
+            for at in range(0, len(ids), PAGE)
+        ]
+        if len(asks) == 1:
+            answers = [await self._result(method, asks[0])]
+        else:
+            found, _ = await self._pages({f"s{n}": (method, ask) for n, ask in enumerate(asks)}, [0])
+            answers = list(found.values())
+        rows = [r for data in answers if isinstance(data, dict) for r in _items(data.get("products"))]
         return {r["id"]: left for r in rows if (left := dec(r.get("quantity"))) is not None}
+
+    async def _product_pages(
+        self, params: dict[str, Any], start: int, pages: int
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Several pages of products in one batch, and where the next one starts. Each is asked for by the
+        place it would have, and counts only when the page before it names that place as the next."""
+        cmds = {
+            f"p{at}": ("crm.product.list", {**params, "start": at})
+            for at in range(start, start + pages * PAGE, PAGE)
+        }
+        found, after = await self._pages(cmds, [0])
+        rows: list[dict[str, Any]] = []
+        following: str | None = str(start)
+        while following is not None and f"p{following}" in cmds:
+            key = f"p{following}"
+            del cmds[key]
+            rows += _items(found.get(key))
+            following = ref(after.get(key))
+        return rows, following
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -1089,12 +1191,20 @@ class Bitrix24(CRM):
         if query:
             params["filter"] = {"%NAME": query}
         start = params["start"]
-        data = await lighter(
-            lambda select: self.call("crm.product.list", {**params, "select": select}),
-            params["select"],
-            "DESCRIPTION",
-        )
-        page = _items(data.get("result"))
+        page: list[dict[str, Any]] | None = None
+        following: str | None = None
+        if limit >= 2 * PAGE and not self._products_alone:
+            try:
+                page, following = await self._product_pages(params, start, min(limit // PAGE, LISTS))
+            except (CrmUnavailable, CrmUnsupported):  # the long texts of 200 products may be too much at once
+                self._products_alone = True
+        if page is None:
+            data = await lighter(
+                lambda select: self.call("crm.product.list", {**params, "select": select}),
+                params["select"],
+                "DESCRIPTION",
+            )
+            page, following = _items(data.get("result")), ref(data.get("next"))
         rows = page[:limit]
         measures = await self._measure_names() if any(r.get("MEASURE") for r in rows) else {}
         sections = await self._section_names() if any(r.get("SECTION_ID") for r in rows) else {}
@@ -1123,7 +1233,7 @@ class Bitrix24(CRM):
         # Bitrix24 pages by 50 from any offset: a smaller limit continues right after the last row
         if len(page) > limit:
             return Page(items, str(start + limit))
-        return Page(items, ref(data.get("next")))
+        return Page(items, following)
 
     # --- deals ---
 
@@ -1272,71 +1382,81 @@ class Bitrix24(CRM):
         return {r["ID"]: name(r) for r in rows}
 
     async def find_deals(self, query: str, *, limit: int = 8) -> list[DealHit]:
-        text = search_text(query)
-        if len(text) < 2:
-            return []
-        by_title = await self._list(
-            "crm.deal.list", {"filter": {"%TITLE": text}, "select": DEAL_FIELDS}, limit
-        )
-        companies = await self._list("crm.company.list", {"filter": {"%TITLE": text}, "select": ["ID"]}, 10)
-        by_company = (
-            await self._list(
-                "crm.deal.list",
-                {"filter": {"COMPANY_ID": [int(c["ID"]) for c in companies]}, "select": DEAL_FIELDS},
-                limit,
-            )
-            if companies
-            else []
-        )
-        words = text.split()
-        filters: list[dict[str, str]] = [{"%NAME": text}, {"%LAST_NAME": text}]
-        if len(words) >= 2:
-            filters.append({"%NAME": words[0], "%LAST_NAME": words[-1]})
-        people: dict[str, None] = {}
-        for flt in filters:
-            for c in await self._list("crm.contact.list", {"filter": flt, "select": ["ID"]}, 10):
-                people[c["ID"]] = None
-        by_contact = (
-            await self._list(
-                "crm.deal.list",
-                {"filter": {"CONTACT_ID": [int(i) for i in people]}, "select": DEAL_FIELDS},
-                limit,
-            )
-            if people
-            else []
-        )
-        rows = by_title + by_company + by_contact
-        names = await self._titles(
-            "crm.company.list",
-            {r["COMPANY_ID"] for r in rows if int(r.get("COMPANY_ID") or 0)},
-            lambda r: cut(r.get("TITLE")),
-        )
-        persons = await self._titles(
-            "crm.contact.list",
-            {r["CONTACT_ID"] for r in rows if int(r.get("CONTACT_ID") or 0)},
-            _person,
-        )
+        return (await self.find_deals_each([query], limit=limit))[0]
+
+    async def find_deals_each(self, queries: Sequence[str], *, limit: int = 8) -> list[list[DealHit]]:
+        """Three steps for all the names together, each a batch or a few: the deals, companies and contacts
+        that hold a name, the deals of those companies and contacts, the names to show with every deal."""
+        texts = [search_text(query) for query in queries]
+        asked = [text for text in dict.fromkeys(texts) if len(text) >= 2]
+        kept = [0]
+        holding: dict[str, Ask] = {}
+        for n, text in enumerate(asked):
+            titled = {"filter": {"%TITLE": text}}
+            holding[f"title{n}"] = ("crm.deal.list", {**titled, "select": DEAL_FIELDS}, limit)
+            holding[f"company{n}"] = ("crm.company.list", {**titled, "select": ["ID"]}, 10)
+            words = text.split()
+            filters: list[dict[str, str]] = [{"%NAME": text}, {"%LAST_NAME": text}]
+            if len(words) >= 2:
+                filters.append({"%NAME": words[0], "%LAST_NAME": words[-1]})
+            for i, flt in enumerate(filters):
+                holding[f"contact{n}.{i}"] = ("crm.contact.list", {"filter": flt, "select": ["ID"]}, 10)
+        found = await self._lists(holding, kept)
+        theirs: dict[str, Ask] = {}
+        for n in range(len(asked)):
+            people = [row for i in range(3) for row in found.get(f"contact{n}.{i}", [])]
+            for by, key, owners in (
+                ("company", "COMPANY_ID", found[f"company{n}"]),
+                ("contact", "CONTACT_ID", people),
+            ):
+                if ids := [int(i) for i in dict.fromkeys(row["ID"] for row in owners)]:
+                    theirs[f"of {by}{n}"] = (
+                        "crm.deal.list",
+                        {"filter": {key: ids}, "select": DEAL_FIELDS},
+                        limit,
+                    )
+        found |= await self._lists(theirs, kept)
+        groups = {
+            text: {
+                "title": found[f"title{n}"],
+                "company": found.get(f"of company{n}", []),
+                "contact": found.get(f"of contact{n}", []),
+            }
+            for n, text in enumerate(asked)
+        }
+        names = await self._called([r for by in groups.values() for rows in by.values() for r in rows], kept)
 
         def hit(by: str, r: dict[str, Any]) -> DealHit:
             return DealHit(
                 r["ID"],
                 cut(r.get("TITLE")),
-                names.get(r.get("COMPANY_ID") or ""),
-                persons.get(r.get("CONTACT_ID") or ""),
+                names.get(("COMPANY_ID", r.get("COMPANY_ID"))),
+                names.get(("CONTACT_ID", r.get("CONTACT_ID"))),
                 r.get("STAGE_ID") or None,
                 dec(r.get("OPPORTUNITY")),
                 _semantic(r.get("STAGE_SEMANTIC_ID")),
                 by,
             )
 
-        return hits_in_order(
-            [
-                [hit("title", r) for r in by_title],
-                [hit("company", r) for r in by_company],
-                [hit("contact", r) for r in by_contact],
-            ],
-            limit,
-        )
+        return [
+            hits_in_order([[hit(by, r) for r in rows] for by, rows in groups.get(text, {}).items()], limit)
+            for text in texts
+        ]
+
+    async def _called(self, deals: list[dict[str, Any]], kept: list[int]) -> dict[tuple[str, Any], str]:
+        """The names of the companies and contacts of these deals, by the field of a deal and the id in it."""
+        asks: dict[str, Ask] = {}
+        for key, method in (("COMPANY_ID", "crm.company.list"), ("CONTACT_ID", "crm.contact.list")):
+            ids = sorted({r[key] for r in deals if int(r.get(key) or 0)})
+            for i in range(0, len(ids), PAGE):
+                params = {"filter": {"ID": ids[i : i + PAGE]}, "select": ["ID", "TITLE", "NAME", "LAST_NAME"]}
+                asks[f"{key} {i}"] = (method, params, PAGE)
+        return {
+            (key, r["ID"]): cut(r.get("TITLE")) if key == "COMPANY_ID" else _person(r)
+            for ask, rows in (await self._lists(asks, kept)).items()
+            for key in [ask.partition(" ")[0]]
+            for r in rows
+        }
 
     async def update_deal(self, deal_id: str, update: DealUpdate) -> None:
         positive(update, self.kind.value)

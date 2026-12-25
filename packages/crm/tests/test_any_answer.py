@@ -36,6 +36,7 @@ READS: dict[str, dict[str, Any]] = {
     "list_products": {},
     "deal_history": {"company_id": "7"},
     "find_deals": {"query": "Acme"},
+    "find_deals_each": {"queries": ["Acme", "Ann Lee"]},
     "stages": {},
     "purchases": {"company_id": "7"},
     "recent_purchases": {},
