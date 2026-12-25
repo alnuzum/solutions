@@ -24,7 +24,7 @@
       <p>{{ t[crm ~ '_text'] }}</p>
       <p class="sub">{{ t.oauth_note.format(crm=t['crm_' ~ crm]) }}</p>
       {% if configured %}
-      <a class="btn" href="/{{ lang }}/connect/{{ crm }}/start">{{ t.connect.format(crm=t['crm_' ~ crm]) }}<svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg></a>
+      <a class="btn" rel="nofollow" href="/{{ lang }}/connect/{{ crm }}/start">{{ t.connect.format(crm=t['crm_' ~ crm]) }}<svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg></a>
       {% else %}
       <p class="err">{{ t.e_not_configured.format(crm=t['crm_' ~ crm]) }}</p>
       {% endif %}

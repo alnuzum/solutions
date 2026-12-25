@@ -28,6 +28,7 @@ from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import counted, texts
 from alnuzum_platform.web.routes import PageError
 from alnuzum_platform.web.security import Sessions
+from alnuzum_platform.web.seo import seo_of
 
 log = logging.getLogger("alnuzum_platform.solutions")
 
@@ -108,6 +109,7 @@ class Kit:
             "csrf": self.sessions.csrf(sid) if sid else "",
             "quota": self.quota,
             "path": request.url.path,
+            "seo": seo_of(request, self.settings, self.templates, lang, status),
         }
         return self.templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
@@ -130,6 +132,8 @@ class Solution:
     connection_refs: tuple[ConnectionRef, ...] = ()
     #: whether it works with a CRM: one that does not is not offered inside a Bitrix24 portal
     crm: bool = True
+    #: language -> a sentence or two about its start page for search engines; empty: the page is not indexed
+    about: dict[str, str] = field(default_factory=dict)
 
 
 def discover(names: list[str] | None = None, failed: list[str] | None = None) -> list[Solution]:

@@ -3,7 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{% if seo %}
+<meta name="description" content="{{ seo.description }}">
+<link rel="canonical" href="{{ seo.canonical }}">
+{% for code, address in seo.alternates %}<link rel="alternate" hreflang="{{ code }}" href="{{ address }}">
+{% endfor %}
+{% else %}
 <meta name="robots" content="noindex">
+{% endif %}
 <title>{% block title %}{{ t.title }}{% endblock %} · Al-Nuzum</title>
 <link rel="stylesheet" href="/static/app.css">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">

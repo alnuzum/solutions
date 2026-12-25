@@ -40,6 +40,7 @@ from alnuzum_platform.store import (
 from alnuzum_platform.web.connectors import FORM_CRMS, OAUTH_CRMS, Connectors, LinkError, check_deal_title
 from alnuzum_platform.web.i18n import LANGS, pick_lang, texts
 from alnuzum_platform.web.security import Sessions
+from alnuzum_platform.web.seo import seo_of
 
 log = logging.getLogger("alnuzum_platform.web")
 
@@ -188,6 +189,7 @@ def build_router(
             "path": request.url.path,
             # inside a Bitrix24 portal's frame the portal is the CRM: other CRMs connect in a tab of their own
             "frame": getattr(request.state, "frame", None),
+            "seo": seo_of(request, s, templates, lang, status),
         }
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
@@ -214,7 +216,8 @@ def build_router(
     async def root(request: Request) -> RedirectResponse:
         return redirect(f"/{pick_lang(request.headers.get('accept-language'))}")
 
-    @router.get("/{lang}")
+    # a page a search engine may keep answers HEAD as well
+    @router.api_route("/{lang}", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await home(request, _lang(lang), CrmKind.AMOCRM)
 

@@ -192,7 +192,7 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
             **ctx,
         )
 
-    @router.get("/{lang}/voice")
+    @router.api_route("/{lang}/voice", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await start(request, _lang(lang))
 
@@ -400,6 +400,16 @@ def make_solution(voice: Voice) -> Solution:
     return Solution(
         slug="voice",
         titles={"ru": "Голос менеджера → CRM", "en": "Manager's voice → CRM"},
+        about={
+            "ru": (
+                "Менеджер наговаривает заметку на русском или узбекском, а в CRM меняются этап, сумма, "
+                "дата, товары и задачи сделки. Запись только после подтверждения. Демо без регистрации."
+            ),
+            "en": (
+                "A manager's voice note in Russian or Uzbek updates the deal in your CRM: stage, amount, "
+                "closing date, products and tasks, written only after a confirmation. Try the demo."
+            ),
+        },
         templates=HERE / "templates",
         static=HERE / "static",
         texts=texts,

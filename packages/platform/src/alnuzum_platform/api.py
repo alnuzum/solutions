@@ -46,6 +46,7 @@ from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import percent
 from alnuzum_platform.web.routes import HookRefused, PageError, build_router, render_error
 from alnuzum_platform.web.security import SESSION_DAYS, RateLimiter, Sessions, make_middleware
+from alnuzum_platform.web.seo import build_seo_router
 
 WEB = Path(__file__).parent / "web"
 # a connection its session has not opened for this long is erased: the cookie is gone by then
@@ -311,6 +312,7 @@ def create_app(
                 settings, sessions, connectors, templates, settings.quota_writes_per_day, solution.texts
             )
             app.include_router(solution.router(kit))
+        app.include_router(build_seo_router(settings, templates))
         app.include_router(build_bitrix24_router(sessions, connectors, templates, refs))
         app.include_router(build_router(settings.quota_writes_per_day, sessions, connectors, templates))
     return app
