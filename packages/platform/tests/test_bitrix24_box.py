@@ -683,7 +683,7 @@ async def test_a_portal_that_has_the_application_outweighs_the_token_server(
 
 
 @pytest.mark.parametrize("how", ["event", "round"])
-@pytest.mark.parametrize("portal", ["refuses the old key", "does not answer"])
+@pytest.mark.parametrize("portal", ["refuses the old key", "does not answer", "asked the token server"])
 @pytest.mark.parametrize("then", ["nothing", "installed again", "answers", "says no"])
 async def test_the_token_servers_word_alone_waits_a_week(
     app: FastAPI,  # noqa: F811
@@ -700,7 +700,9 @@ async def test_the_token_servers_word_alone_waits_a_week(
     def says(request: httpx.Request) -> httpx.Response:
         if portal == "does not answer":
             raise httpx.ConnectError("down")
-        return httpx.Response(401, json={"error": "expired_token"})
+        # a portal that does not know a token passes on what the token server says of it
+        asked = portal == "asked the token server"
+        return httpx.Response(401, json=cloud.NOT_INSTALLED if asked else {"error": "expired_token"})
 
     net.portal_says = says
     if how == "event":

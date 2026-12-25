@@ -80,8 +80,9 @@ ZOHO_SCOPES = "ZohoCRM.modules.ALL,ZohoCRM.settings.ALL,ZohoCRM.org.READ,ZohoCRM
 AMO_NAME = "Al-Nuzum"
 AMO_DESCRIPTION = "Открытые решения Al-Nuzum: запись сделок, контактов и задач из ваших документов"
 QUICK = RetryPolicy(max_retries=1, backoff=0.5)
-#: the token server's word for a portal without our application, whatever the address
-NOT_INSTALLED = "NOT_INSTALLED"
+#: the word of a portal itself about our application: it is not there. The others ``application_gone`` knows
+#: are the token server's, and a portal passes them on when it has to ask about a token it does not know
+OWN_WORD = "APPLICATION_NOT_FOUND"
 #: the rights our Bitrix24 application asks for: deals, contacts, companies, to-dos and the timeline (crm),
 #: products with stock (catalog), names of the users who lead deals (user_brief)
 BITRIX24_SCOPES = ("crm", "catalog", "user_brief")
@@ -387,7 +388,7 @@ class Connectors:
         except (CrmUnavailable, CrmRateLimited):
             raise
         except CrmError as exc:  # a dead key, or by now one of another portal (``PortalMoved``)
-            said = Answer.TOLD if exc.code == NOT_INSTALLED else Answer.UNCLEAR
+            said = Answer.TOLD if application_gone(exc) else Answer.UNCLEAR
         if said in (Answer.YES, Answer.NO):
             return said
         try:
@@ -405,10 +406,8 @@ class Connectors:
         except (CrmUnavailable, CrmRateLimited, PortalMoved):
             raise
         except CrmError as exc:
-            if exc.code == NOT_INSTALLED and not is_cloud(portal):
-                return Answer.TOLD
             if application_gone(exc):
-                return Answer.NO
+                return Answer.NO if is_cloud(portal) or exc.code == OWN_WORD else Answer.TOLD
             # the application is there, this employee may not use it
             return Answer.YES if exc.code == "user_access_error" else Answer.UNCLEAR
         return Answer.YES

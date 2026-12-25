@@ -55,8 +55,9 @@ Decisions, each with the price of a mistake:
    of a cloud portal. Price: after a change of `SESSION_SECRET` these events are refused, the round finds the removals.
 7. **Its own address has the last word on a pair**, and the first key that gets a yes or a no is enough, as in the
    cloud: hundreds of keys, dead ones apart and a yes that outweighs a no were for one portal at several addresses, and
-   go. The token server's `NOT_INSTALLED` is about the `member_id`, so about every address and every copy of the
-   portal: it alone erases nothing at once. The removal is marked and waits `REMOVAL_WAIT` (7 days) for a yes or a new
+   go. Its own word is `APPLICATION_NOT_FOUND`. "Not installed" is the token server's, passed on by a portal that had
+   to ask about a key (P: lib/oauth/auth.php, `check`), and is about the `member_id`, so about every address and every
+   copy of the portal: it alone erases nothing at once. The removal is marked and waits `REMOVAL_WAIT` (7 days) for a yes or a new
    installation. The same mark is put when a self-hosted portal does not confirm its own removal event: a portal
    that has moved never will, and what it left goes when its keys have expired. Price: 7 days instead of an hour
    for a portal that is gone, or whose key is too old for it to answer.
