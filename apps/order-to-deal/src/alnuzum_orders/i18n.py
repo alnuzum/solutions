@@ -247,6 +247,10 @@ _T: dict[str, tuple[str, str]] = {
         "The CRM catalog is too large: up to 5000 products with names and synonyms of ordinary length are read. "
         "Shorten the names or the «Synonyms» line in the descriptions of the products.",
     ),
+    "e_catalog_busy": (
+        "Сейчас читается слишком много больших каталогов. Повторите через минуту.",
+        "Too many large catalogs are being read right now. Try again in a minute.",
+    ),
     "e_catalog_empty": ("В каталоге CRM нет товаров.", "The CRM catalog has no products."),
     "e_demo_off": ("Демо этой CRM сейчас недоступно.", "The demo of this CRM is not available now."),
     "e_reconnect": ("Подключение требует входа заново.", "The connection needs signing in again."),

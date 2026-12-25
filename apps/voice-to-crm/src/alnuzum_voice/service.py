@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alnuzum_crm.amocrm import ACCOUNT_LIMIT
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable, CrmValidationError
-from alnuzum_orders.catalog import TOO_LARGE, Catalog, CatalogCache, read_catalog
+from alnuzum_orders.catalog import BUSY, TOO_LARGE, Catalog, CatalogCache, read_catalog
 from alnuzum_orders.demo_catalog import PREFIX
 from alnuzum_orders.model import Gate, ModelError, Usage
 from alnuzum_orders.store import DEMO_OWNER
@@ -257,7 +257,7 @@ class Voice:
             try:
                 catalog = await self.catalog(kit, st, info, demo)
             except CrmValidationError as exc:
-                if exc.code != TOO_LARGE:
+                if exc.code not in (TOO_LARGE, BUSY):
                     raise
                 log.info("voice run %s goes without a catalog: %s", run_id, exc.code)
                 catalog = exc.code

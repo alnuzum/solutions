@@ -38,8 +38,11 @@ MAX_WORDS = 200
 #: what one catalog may take in memory, in bytes. 5000 products with four synonyms take 12 MiB, with twenty
 #: synonyms 26 MiB; 5000 products with every text at its limit took 113 MiB. A heavier catalog is refused
 MAX_WEIGHT = 32 * 2**20
-#: ``code`` of that refusal, for whoever tells a person about it
-TOO_LARGE = "catalog_too_large"
+#: what the catalogs being read at one moment may take together: above it one that has passed ``FREE_WEIGHT``
+#: is refused, nobody waits. An ordinary catalog of 5000 products (13 MiB) is always read
+MAX_READING_WEIGHT, FREE_WEIGHT = 96 * 2**20, 16 * 2**20
+#: ``code`` of the two refusals, for whoever tells a person about them
+TOO_LARGE, BUSY = "catalog_too_large", "catalog_busy"
 #: what one cache may keep; the process has two (orders and voice) and 512 MB for everything
 MAX_KEPT_WEIGHT = 48 * 2**20
 MAX_KEPT = 200
@@ -191,6 +194,10 @@ class Index:
             self.weight += 10 + 5 * taken  # numbers of four bytes, and the room arrays keep to grow
 
 
+#: the catalogs being read now, for orders and voice alike
+_READING: set[Index] = set()
+
+
 def _bytes_of(item: CatalogItem) -> int:
     own = (item, item.id, item.name, item.sku, item.price, item.currency, item.category, item.stock)
     held = (item.synonyms, *item.synonyms, item.packs, *item.packs, *item.packs.values())
@@ -234,14 +241,20 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
                     )
 
     cursor: str | None = None
-    for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
-        if len(index.items) >= MAX_ITEMS:
-            break
-        page = await crm.list_products(cursor=cursor, limit=200)
-        await asyncio.to_thread(take, page.items)
-        if page.next_cursor is None:
-            break
-        cursor = page.next_cursor
+    _READING.add(index)
+    try:
+        for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
+            if len(index.items) >= MAX_ITEMS:
+                break
+            page = await crm.list_products(cursor=cursor, limit=200)
+            await asyncio.to_thread(take, page.items)
+            if index.weight > FREE_WEIGHT and sum(i.weight for i in _READING) > MAX_READING_WEIGHT:
+                raise CrmValidationError("large catalogs are being read", crm=crm.kind.value, code=BUSY)
+            if page.next_cursor is None:
+                break
+            cursor = page.next_cursor
+    finally:
+        _READING.discard(index)
     items = tuple(index.items)
     currency = next((i.currency for i in items if i.currency), None)
     warning = "w_b24_catalog" if getattr(crm, "stock_denied", False) else None

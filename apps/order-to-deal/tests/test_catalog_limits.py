@@ -1,5 +1,6 @@
 """The catalog of a CRM its owner runs: what a hostile one may leave in memory and how long its texts take."""
 
+import asyncio
 import json
 import random
 import time
@@ -173,6 +174,32 @@ async def test_an_ordinary_catalog_of_five_thousand_products_is_read_and_kept() 
     cache.put("own", found)
     assert len(found.items) == MAX_ITEMS and cache.get("own") is found
     assert found.index.weight < catalog.MAX_WEIGHT / 2
+
+
+async def test_large_catalogs_read_at_once_are_refused_above_a_weight_and_small_ones_never(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def read(products: int) -> Catalog:
+        rows = [{"ID": p.id, "NAME": p.name, "XML_ID": p.sku} for p in ordinary(products)]
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            if not request.url.path.endswith("crm.product.list.json"):
+                return httpx.Response(404, json={"error": "ERROR_METHOD_NOT_FOUND"})
+            at = json.loads(request.content)["start"]
+            more = {"next": at + 50} if at + 50 < products else {}
+            return httpx.Response(200, json={"result": rows[at : at + 50], **more})
+
+        async with Bitrix24(HOOK, transport=httpx.MockTransport(answer), rate=100_000) as crm:
+            return await read_catalog(crm)
+
+    one = (await read(1000)).index.weight
+    monkeypatch.setattr(catalog, "FREE_WEIGHT", one // 4)
+    monkeypatch.setattr(catalog, "MAX_READING_WEIGHT", one * 3 // 2)
+    found = await asyncio.gather(*(read(n) for n in (1000, 1000, 100, 100, 100)), return_exceptions=True)
+    refused = [x for x in found if isinstance(x, CrmValidationError)]
+    assert [x.code for x in refused] == [catalog.BUSY] and refused[0] in found[:2]
+    assert sorted(len(x.items) for x in found if isinstance(x, Catalog)) == [100, 100, 100, 1000]
+    assert not catalog._READING and len((await read(1000)).items) == 1000  # nothing is held after them
 
 
 def test_kept_catalogs_stay_within_their_weight_and_the_first_read_leaves_first() -> None:
