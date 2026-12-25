@@ -582,6 +582,26 @@ def _two_products_stage_task() -> dict[str, Any]:
     )
 
 
+async def test_the_catalog_is_searched_outside_the_event_loop(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alnuzum_voice import engine as voice_engine
+
+    where: list[threading.Thread] = []
+    real = voice_engine.decide
+
+    def seen(*a: Any) -> Any:
+        where.append(threading.current_thread())
+        return real(*a)
+
+    monkeypatch.setattr(voice_engine, "decide", seen)
+    h: Harness = await make(_two_products_stage_task())
+    await _pick_demo(h, 562)
+    await h.update(message(562, 1, text="По Ромашке 20 автоматов C16 и 50 метров NYM."))
+    assert AV16 in h.tg.texts()[-1] and NYM in h.tg.texts()[-1]
+    assert len(where) == 2 and threading.main_thread() not in where
+
+
 async def test_a_retry_after_a_partial_write_writes_each_step_once(make: Any, engine: Any) -> None:
     from alnuzum_crm.errors import CrmRateLimited
 

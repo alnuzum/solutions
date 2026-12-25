@@ -9,14 +9,18 @@ no field for lives in the product's description, one line each:
     Упаковка: уп = 100 шт; кор = 10 уп            (Pack: …)      what a pack, a box or a coil holds
 """
 
+import asyncio
 import re
 import time
-from dataclasses import dataclass, field
+from array import array
+from collections.abc import Iterable
+from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
+from itertools import islice
 
 from alnuzum_crm.base import CRM, cut
 from alnuzum_crm.types import Product
-from alnuzum_orders.text import norm, sku_key, tokens, unit_of
+from alnuzum_orders.text import norm, sku_key, unit_of, weight, words_of
 
 MAX_ITEMS = 5000
 #: Bitrix24 gives 50 products at a time whatever is asked for; twice that, for products left out by ``prefix``
@@ -24,6 +28,13 @@ MAX_PAGES = 2 * MAX_ITEMS // 50
 #: how much of a description is looked at, and of one line of it: more is no list of synonyms
 TEXT_LIMIT, LINE_LIMIT = 50_000, 8_000
 MAX_PACKS = 20
+#: words of all names of one product that are compared, a name of 16 and twenty synonyms of 9. A line is
+#: looked up in at most this many places per product: with 5000 products of 200 words the longest line takes
+#: 80 ms (2026-12, a laptop), an ordinary line in an ordinary catalog 4 ms. The words after them are not
+#: compared, only counted into the weight of their name: such a product scores lower, never higher
+MAX_WORDS = 200
+#: in ``Index.names``: more than one product has this name
+SEVERAL = -1
 _KEYS = {
     "категория": "category", "category": "category",
     "единица": "unit", "unit": "unit",
@@ -54,13 +65,6 @@ class CatalogItem:
     @property
     def phrases(self) -> tuple[str, ...]:
         return (self.name, *self.synonyms)
-
-    @property
-    def all_tokens(self) -> frozenset[str]:
-        out: set[str] = set()
-        for phrase in self.phrases:
-            out.update(tokens(phrase))
-        return frozenset(out)
 
 
 def parse_description(text: str | None) -> dict[str, str]:
@@ -124,6 +128,48 @@ def item_of(product: Product) -> CatalogItem:
     )
 
 
+class Index:
+    """What the matching asks of a catalog, worked out once for all lines of all orders: which names have a
+    word, how much each name weighs, whose a whole name or an article is."""
+
+    __slots__ = ("full", "items", "names", "owner", "skus", "words")
+
+    def __init__(self, items: Iterable[CatalogItem] = ()) -> None:
+        self.items: list[CatalogItem] = []
+        self.skus: dict[str, int] = {}
+        #: a whole name -> the number of its product, or SEVERAL
+        self.names: dict[str, int] = {}
+        #: a word -> the numbers of the names that have it, in order; a product's names go one after another
+        self.words: dict[str, array[int]] = {}
+        #: a name -> the number of its product; the weight of all its words
+        self.owner = array("I")
+        self.full = array("f")
+        for item in items:
+            self.add(item)
+
+    def add(self, item: CatalogItem) -> None:
+        n, room = len(self.items), MAX_WORDS
+        self.items.append(item)
+        if len(key := sku_key(item.sku)) >= 4:
+            self.skus[key] = n
+        for phrase in item.phrases:
+            text = norm(phrase)
+            if text not in self.names:
+                self.names[text] = n
+            elif self.names[text] != n:
+                self.names[text] = SEVERAL
+            if not room or not (found := dict.fromkeys(words_of(text))):
+                continue
+            name = len(self.owner)
+            self.owner.append(n)
+            self.full.append(sum(map(weight, found)))
+            for word in islice(found, room):
+                if (having := self.words.get(word)) is None:
+                    having = self.words[word] = array("I")
+                having.append(name)
+            room -= min(len(found), room)
+
+
 @dataclass(frozen=True)
 class Catalog:
     items: tuple[CatalogItem, ...]
@@ -132,36 +178,43 @@ class Catalog:
     # what the CRM would not give, for the user: "w_b24_catalog" (a Bitrix24 webhook without «catalog»),
     # "w_b24_no_catalog" (a portal without the methods of that module)
     warning: str | None = None
+    indexed: InitVar[Index | None] = None
+    index: Index = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self, indexed: Index | None) -> None:
+        object.__setattr__(self, "index", Index(self.items) if indexed is None else indexed)
 
     def by_id(self, item_id: str) -> CatalogItem | None:
         return next((i for i in self.items if i.id == item_id), None)
-
-    def by_sku(self) -> dict[str, CatalogItem]:
-        return {sku_key(i.sku): i for i in self.items if i.sku and len(sku_key(i.sku)) >= 4}
 
 
 async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
     """Every saleable product of the CRM (``prefix``: only articles starting with it, for the demo
     accounts that also hold test records)."""
-    items: list[CatalogItem] = []
-    cursor: str | None = None
-    for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
-        if len(items) >= MAX_ITEMS:
-            break
-        page = await crm.list_products(cursor=cursor, limit=200)
-        for product in page.items:
+    index = Index()
+
+    def take(products: Iterable[Product]) -> None:
+        for product in products:
             if prefix and not (product.sku or "").startswith(prefix):
                 continue
-            if product.name.strip() and len(items) < MAX_ITEMS:
-                items.append(item_of(product))
+            if product.name.strip() and len(index.items) < MAX_ITEMS:
+                index.add(item_of(product))
+
+    cursor: str | None = None
+    for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
+        if len(index.items) >= MAX_ITEMS:
+            break
+        page = await crm.list_products(cursor=cursor, limit=200)
+        await asyncio.to_thread(take, page.items)
         if page.next_cursor is None:
             break
         cursor = page.next_cursor
+    items = tuple(index.items)
     currency = next((i.currency for i in items if i.currency), None)
     warning = "w_b24_catalog" if getattr(crm, "stock_denied", False) else None
     if warning and getattr(crm, "stock_lacked", False):
         warning = "w_b24_no_catalog"
-    return Catalog(tuple(items), currency, any(i.stock is not None for i in items), warning)
+    return Catalog(items, currency, any(i.stock is not None for i in items), warning, index)
 
 
 class CatalogCache:

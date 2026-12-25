@@ -1,8 +1,10 @@
 """The catalog of a CRM its owner runs: what a hostile one may leave in memory and how long its texts take."""
 
 import json
+import random
 import time
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -10,9 +12,12 @@ import pytest
 
 from alnuzum_crm.base import host, norm_name, search_text
 from alnuzum_crm.bitrix24 import Bitrix24
+from alnuzum_crm.types import Product
 from alnuzum_orders import catalog
-from alnuzum_orders.catalog import MAX_ITEMS, parse_description, read_catalog
-from alnuzum_orders.text import norm, sku_key, tokens, unit_of
+from alnuzum_orders.catalog import MAX_ITEMS, Catalog, item_of, parse_description, read_catalog
+from alnuzum_orders.demo_catalog import DEMO_CATALOG
+from alnuzum_orders.match import decide, rank
+from alnuzum_orders.text import is_spec, norm, sku_key, tokens, unit_of
 
 HOOK = "https://b24.example.com/rest/1/abcdef123456/"
 
@@ -111,3 +116,113 @@ def test_a_text_twice_as_long_does_not_take_four_times_as_long(case: str) -> Non
 
 def test_json_of_the_page_above_is_within_the_limit_of_one_answer() -> None:
     assert len(json.dumps("x" * 57_000)) * 50 < 4 * 2**20
+
+
+# --- what matching costs and that it stayed the same ---
+
+
+def product(i: int, name: str, synonyms: list[str] | None = None, sku: str | None = None) -> Product:
+    about = "Synonyms: " + ";".join(synonyms) if synonyms else None
+    return Product(str(i), name, sku, Decimal(1), "KZT", None, None, about, None)
+
+
+def made_of(products: list[Product]) -> Catalog:
+    return Catalog(tuple(item_of(p) for p in products), "KZT", False)
+
+
+def ordinary(n: int) -> list[Product]:
+    kinds = ["Кабель ВВГнг(А)-LS", "Автоматический выключатель IEK", "Розетка двойная Schneider Glossa"]
+    colours = ["белый", "чёрная", "серый", "бежевая", "красный"]
+    return [
+        product(
+            i,
+            f"{kinds[i % 3]} {i % 9}х{i % 7},5 {colours[i % 5]} бухта {i % 11}00 м",
+            [f"{kinds[i % 3].split()[0]} {i % 9}x{i % 7}.5 {colours[(i + k) % 5]}" for k in range(4)],
+            f"EL-{i:06}",
+        )
+        for i in range(n)
+    ]
+
+
+def plainly(text: str, found: Catalog) -> list[tuple[str, float]]:
+    """The score as the header of match.py describes it, product by product, without the index."""
+
+    def weigh(words: set[str]) -> float:
+        return sum(2.5 if is_spec(w) else 1.0 for w in words)
+
+    query, out = set(tokens(text)), []
+    for item in found.items:
+        names = [set(tokens(p)) for p in item.phrases]
+        have = set().union(*names)
+        if not query & have:
+            continue
+        best = max(2 * weigh(query & n) / (weigh(query) + weigh(n)) for n in names if n)
+        score = 0.6 * best + 0.4 * (weigh(query & have) / weigh(query))
+        if missing := [w for w in query - have if is_spec(w)]:
+            score *= 0.55 ** min(len(missing), 3)
+        out.append((round(score, 4), item))
+    out.sort(key=lambda s: (-s[0], s[1].name))
+    return [(item.id, score) for score, item in out if score > 0]
+
+
+WORDS = [
+    "кабель", "Провод", "автомат", "розетка", "белая", "белый", "чёрный", "Glossa", "глосса", "ввг", "для", "шт",
+    "3x2,5", "3х2.5", "C16", "с16", "16А", "10 Вт", "10w", "5 мм", "1/2", "IP-44", "\"нг\"", "--", "ﷺ", "½",
+]  # fmt: skip
+
+
+def test_the_ranking_is_the_plain_formula_to_the_last_digit() -> None:
+    r = random.Random(7)
+
+    def some(most: int) -> str:
+        return " ".join(r.choice(WORDS) for _ in range(r.randint(1, most)))
+
+    demo = [
+        Product(f"p{n}", i.name, i.sku, i.price_rub, "RUB", i.unit, i.category, i.description(), None)
+        for n, i in enumerate(DEMO_CATALOG, 1)
+    ]
+    made = [
+        [product(i, some(7), [some(5) for _ in range(r.choice([0, 1, 4, 20]))]) for i in range(40)]
+        for _ in range(5)
+    ]
+    for products in (demo, ordinary(60), *made):
+        found = made_of(products)
+        lines = [some(8) for _ in range(12)] + [p.name[: r.randint(4, 60)] for p in products[:12]]
+        for line in lines:
+            assert [(s.item.id, s.score) for s in rank(line, found, limit=10**6)] == plainly(line, found), (
+                line
+            )
+
+
+def test_a_name_or_an_article_of_two_products_and_one_of_one() -> None:
+    found = made_of([
+        product(1, "Кабель «NYM» 3х2,5", ["провод"], "АС-100"),
+        product(2, "Кабель", ["Провод", "ПРОВОД", "шнур", "Шнур"], "EL 200"),
+        product(3, "Лампа", None, "EL-200"),
+    ])  # fmt: skip
+    assert decide("кабель nym 3x2.5", None, "", found).item is found.items[0]
+    assert decide("ШНУР", None, "", found).item is found.items[1]  # twice, but of one product
+    assert decide("провод", None, "", found).item is None  # of two products
+    assert decide("что-то", "ас 100", "", found).item is found.items[0]
+    assert decide("что-то", None, "нужна el200 5 шт", found).item is found.items[2]  # the last of two
+
+
+def test_the_longest_line_over_a_catalog_of_words_is_quick() -> None:
+    sizes = [str(n) for n in range(10, 76)]  # 66 sizes, 197 characters: what a line and a synonym can hold
+    names = [" ".join(sizes[k:] + sizes[:k]) for k in range(20)]
+    found = made_of([product(i, " ".join(sizes), names) for i in range(300)])
+    assert sum(len(having) for having in found.index.words.values()) == 300 * catalog.MAX_WORDS
+    started = time.perf_counter()
+    verdict = decide(" ".join(reversed(sizes)), None, "", found)
+    assert time.perf_counter() - started < 1  # it took minutes when every line cut every name into words
+    assert verdict.candidates[0].score == 1.0
+
+
+def test_words_above_the_limit_of_a_product_only_lower_its_score() -> None:
+    long = [f"w{k}a{j}" for k in range(20) for j in range(30)]
+    synonyms = [" ".join(long[k * 30 : k * 30 + 30]) for k in range(20)]
+    found = made_of([product(1, "Кабель", synonyms), product(2, "Провод медный")])
+    first, last = " ".join(long[:20]), " ".join(long[-20:])
+    assert rank(first, found)[0].score == dict(plainly(first, found))["1"]
+    assert rank(last, found) == []
+    assert decide(synonyms[-1], None, "", found).item is found.items[0]  # the whole name still finds it

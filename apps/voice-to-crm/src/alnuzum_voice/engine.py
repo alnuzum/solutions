@@ -5,6 +5,7 @@ catalog products (matched by solution 1), a task of a known kind with a date, an
 delete, and no text of the speech or of the model reaches the CRM except the transcript quoted in the note.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, time
@@ -280,7 +281,7 @@ async def analyze(
         changes.append(ch)
     questions: list[tuple[Change, Any, list[CatalogItem]]] = []
     for ask in intent.products:
-        verdict = decide(ask.name, None, ask.name, catalog)
+        verdict = await asyncio.to_thread(decide, ask.name, None, ask.name, catalog)
         cands = [s.item for s in verdict.candidates]
         ch = _product_change(ask, verdict.item, cands)
         changes.append(ch)

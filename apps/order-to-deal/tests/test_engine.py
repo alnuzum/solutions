@@ -1,6 +1,9 @@
 """The run: document -> lines -> catalog products -> quantities in the item's unit -> prices -> the deal.
 The model is the real ClaudeReader over a scripted client."""
 
+import asyncio
+import threading
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -8,7 +11,7 @@ import anthropic
 import httpx
 import pytest
 
-from alnuzum_orders import intake
+from alnuzum_orders import engine, intake
 from alnuzum_orders.engine import Result, apply_choices, clean_customer, plan, priced, run
 from alnuzum_orders.model import ModelError, Usage
 from alnuzum_orders.pricing import Rules, Tier
@@ -365,3 +368,79 @@ async def test_a_product_without_a_price_is_left_for_a_person_and_the_writer_ref
         with pytest.raises(CrmValidationError):
             await write(crm, Plan("t", (bad,), None, "n", None, 0), Customer(), lang="ru", tags=())
     assert crm.deals == {} and crm.companies == []
+
+
+async def test_a_large_catalog_does_not_stop_everybody_else() -> None:
+    """150 lines against 5000 products with four synonyms: the event loop answers others all the while."""
+
+    class Silent:
+        async def choose(self, *_a: Any) -> Any:
+            raise ModelError("down")
+
+    colours = ["белый", "чёрный", "серый", "бежевый", "красный"]
+    large = catalog(*(
+        item(
+            i, f"Кабель ВВГнг {i % 9}x{i % 7} {colours[i % 5]} бухта 100 м", stock="1",
+            synonyms=tuple(f"кабель ввг {i % 9}x{k} {colours[(i + k) % 5]}" for k in range(4)),
+        )
+        for i in range(5000)
+    ))  # fmt: skip
+    order = "Наименование;Кол-во\n" + "".join(
+        f"кабель {n % 9}x{n % 6} {colours[n % 5]};5\n" for n in range(150)
+    )
+    src = intake.from_text("o.csv", order)
+    gaps, over = [0.0], asyncio.Event()
+
+    async def others() -> None:
+        last = time.perf_counter()
+        while not over.is_set():
+            await asyncio.sleep(0.001)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    watching = asyncio.create_task(others())
+    started = time.perf_counter()
+    result = await run(src, large, Silent(), gate)  # type: ignore[arg-type]
+    took = time.perf_counter() - started
+    over.set()
+    await watching
+    assert len(result.lines) == 150 and all(ln.candidates for ln in result.lines)
+    # on a laptop 1 s and 0.02 s; one line alone used to hold the loop for 1.8 s
+    assert took < 30 and max(gaps) < 0.5, (took, max(gaps))
+
+
+async def test_every_look_into_the_catalog_is_outside_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    where: list[tuple[str, bool]] = []
+
+    def watched(name: str) -> Any:
+        real = getattr(engine, name)
+
+        def seen(*a: Any, **kw: Any) -> Any:
+            where.append((name, threading.current_thread() is threading.main_thread()))
+            return real(*a, **kw)
+
+        return seen
+
+    for name in ("decide", "analogues"):
+        monkeypatch.setattr(engine, name, watched(name))
+    nobody = {"answers": [{"line": 1, "choice": 0, "confidence": 0.95}]}
+    reader, _ = reader_with(nobody)
+    src = intake.from_text(
+        "o.csv",
+        "Наименование;Кол-во\n"
+        "Розетка двойная Schneider Glossa;3\n"  # nobody's: what is near it
+        "Холодильник;1\n"  # not in the catalog: what is near it
+        "Автоматический выключатель ABB S201 C16;50\n",  # more than in stock: what is instead of it
+    )
+    result = await run(src, CAT, reader, gate)
+    assert [ln.status for ln in result.lines] == ["not_found", "not_found", "ok"] and result.lines[2].short
+    assert [name for name, _ in where] == [
+        "decide",
+        "decide",
+        "analogues",
+        "decide",
+        "analogues",
+        "analogues",
+    ]
+    assert not any(in_loop for _, in_loop in where)
