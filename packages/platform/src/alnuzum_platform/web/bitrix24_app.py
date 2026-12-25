@@ -1,5 +1,10 @@
 """Our Bitrix24 Market application: installation, its page inside the portal, removal.
 
+A portal is the ``member_id`` the token server names for a token, and nothing else. The one a request names is
+sent by whoever sent the token: it proves nothing and decides nothing. It may also be another one honestly: a
+self-hosted portal registered anew sends its new ``member_id`` while the token server still gives the former
+(seen live). Such a request is about the portal of its token, and the difference goes to the log.
+
 How a request proves where it came from:
 - ``ONAPPINSTALL`` (``/hooks/bitrix24/events``) carries the installing administrator's refresh token: it is
   exchanged at the token server with our client secret, which works only for a token of our application and
@@ -12,26 +17,27 @@ How a request proves where it came from:
   nothing. An installation after a removal that never reached us looks the same but for one thing: the portal
   drops our subscriptions with the application and keeps them through updates. So a portal that had no
   ``ONAPPUNINSTALL`` installs from scratch, and what is older goes (``ConnectionStore.forget_earlier``).
-- ``ONAPPUNINSTALL`` carries no key, only the portal's ``member_id`` and its application token, which must
-  match the hash. Any employee can learn that token (it comes with every event they subscribe to), so the
-  portal is asked with a key of one of its connections, and only its own word that the application is not
-  there erases the portal's data (``portal_has_it``). With no key left to ask with, what the connections
-  left goes, and the installation waits ``REMOVAL_WAIT`` for somebody to open the application.
+- ``ONAPPUNINSTALL`` carries no key, only a ``member_id`` and the portal's application token, which must
+  match the hash of the installation of that ``member_id``, or else of the only installation it matches. Any
+  employee can learn that token (it comes with every event they subscribe to), so the portal is asked with a
+  key of one of its connections, and only its own word that the application is not there erases the portal's
+  data (``portal_has_it``). With no key left to ask with, what the connections left goes, and the
+  installation waits ``REMOVAL_WAIT`` for somebody to open the application.
   The event comes minutes after the removal, and the token does not change when the portal installs the same
   version again: a removal sent before the installation that stands now changes nothing.
 - Bitrix24 sends an event once. A removal that did not reach us, or that the portal did not confirm, is
   found by the sweep: the keys of that portal stop working, it is asked the same way and erased whole
   (``sweep_portals``).
 - The application page (``/b24/app``) is opened by the portal in its frame with the tokens of the user who
-  opened it: the refresh token goes to the token server the same way, and its answer (portal, user) must
-  match ``DOMAIN`` and ``member_id`` of the request and a portal where the application is installed. A
+  opened it: the refresh token goes to the token server the same way. The address in its answer must match
+  ``DOMAIN`` of the request, and the portal must be one where the application is installed. A
   browser's ``Origin``, when it sends one, must be that portal, and nothing is sent to an address a request
   named: only to the one the token server did.
 
 A portal may be self-hosted: then its owner writes every answer of it and decides which address the token
-server gives. So a portal is its ``member_id`` from the token server and nothing else. Its address only says
-where to send requests (a public one, see ``netguard``), its answers decide about its own data alone, and an
-address it has moved from has no say (``ConnectionStore.portal_moved``).
+server gives. Its address only says where to send requests (a public one, see ``netguard``), its answers
+decide about its own data alone, and an address it has moved from has no say
+(``ConnectionStore.portal_moved``).
 
 The page then gives the frame a session of its own (``security``) that holds this portal's connection with
 the user's tokens, so the solutions write with the user's own rights in the portal.
@@ -151,6 +157,13 @@ def portal_lang(value: str | None) -> str:
     return "ru" if (value or "ru").lower() in RU_PORTAL_LANGS else "en"
 
 
+def note_other(named: str, member_id: str) -> None:
+    """A request that names another portal than its token is of; the beginnings alone."""
+    if named and named != member_id:
+        shown = re.sub(r"[^0-9A-Za-z]", "?", named[:6])
+        log.info("bitrix24: the request names portal %s..., its token is of %s...", shown, member_id[:6])
+
+
 async def installed_soon(store: ConnectionStore, member_id: str) -> str | None:
     """The portal host of the installation, waiting up to ``INSTALL_WAIT`` seconds for its ONAPPINSTALL: the
     portal opens the application page right after the installation step, and the event may come later."""
@@ -255,13 +268,13 @@ def build_bitrix24_router(
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
     async def install(store: ConnectionStore, p: Mapping[str, str], *, update: bool = False) -> str:
-        member, app_token = p["auth[member_id]"], p["auth[application_token]"]
+        app_token = p["auth[application_token]"]
         try:
             grant = await connectors.bitrix24_grant(p["auth[refresh_token]"])
         except CrmError:
             return "refused"
-        if grant.member_id != member:
-            return "refused"
+        member = grant.member_id
+        note_other(p["auth[member_id]"], member)
         try:
             admin = await connectors.bitrix24_admin(grant)
         except CrmError:
@@ -296,10 +309,14 @@ def build_bitrix24_router(
     async def removal(store: ConnectionStore, p: Mapping[str, str]) -> str:
         """The application token alone does not prove a removal: any employee can learn it from an event of
         their own subscription. The portal is asked, and a removal it does not confirm waits for the sweep."""
-        member, app_token = p["auth[member_id]"], p["auth[application_token]"]
-        standing = await store.installation(member)
+        app_token = p["auth[application_token]"]
+        standing = await store.installation(p["auth[member_id]"])
         if standing is None or not standing.signed(app_token):
+            standing = await store.installation_signed(app_token)
+        if standing is None:
             return "refused"
+        member = standing.member_id
+        note_other(p["auth[member_id]"], member)
         sent = sent_at(p)
         if sent is not None and sent < standing.at:
             return "a late removal, installation kept"
@@ -328,8 +345,7 @@ def build_bitrix24_router(
             raise PageError(403, "e_b24_t", why, lang) from None
         except CrmError:
             raise PageError(503, "e_b24_t", "e_unreachable", lang) from None
-        if member and member != grant.member_id:
-            raise PageError(403, "e_b24_t", "e_b24_open", lang)
+        note_other(member, grant.member_id)
         if grant.portal != portal:  # the token is good, so its owner may know where the portal really is
             raise PageError(403, "e_b24_t", "e_b24_other", lang, portal=grant.portal)
         try:

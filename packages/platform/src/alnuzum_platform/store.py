@@ -685,6 +685,19 @@ class ConnectionStore:
                 row.member_id, row.portal, row.app_token_hash, row.installed_at, row.removed_at
             )
 
+    async def installation_signed(self, app_token: str) -> Installation | None:
+        """The one installation with this application token; None when there are several: the owner of a
+        self-hosted portal chooses the token it installs with."""
+        async with self._sessions() as session:
+            found = await session.execute(
+                select(Bitrix24Install.member_id)
+                .where(Bitrix24Install.app_token_hash == _token_hash(app_token))
+                .limit(2)
+            )
+            members = list(found.scalars())
+        standing = await self.installation(members[0]) if len(members) == 1 else None
+        return standing if standing is not None and standing.signed(app_token) else None
+
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
         found = await self.installation(member_id)
