@@ -1,8 +1,8 @@
 # Packet "b24-self-hosted": report
 
-Status: not finished: task d (methods a portal may lack) is not written, see
-`2026-12-25-b24-self-hosted-handoff.md`. Tasks a, b, c and e are committed.
-Branch: `b24-self-hosted`, written on 809f097, rebased on 23e80b5. Not merged, no pull request.
+Status: every task and the findings of the narrow check are committed, but for C2 and C3 of it (the catalog and the
+matching of lines), done in a branch of their own. Pull request #58, a draft, not merged.
+Branch: `b24-self-hosted`, written on 809f097, rebased on 23e80b5.
 
 What the owner waits for: the Bitrix24 Market takes the card of the application, which needs it to work on a
 self-hosted (on-premise) Bitrix24 as well as in the cloud.
@@ -44,8 +44,10 @@ Decisions, each with the price of a mistake:
    by going through the places that decide:
    - `bitrix24_installed` (C: connectors.py:312) sends a fresh token to the stored address without comparing
      whose it is, and believes whoever answers there. In the cloud the vendor answers for every name; a
-     self-hosted name can lapse and be bought. So "the application is not here" from a self-hosted address
-     counts only after the token server had its say about that key.
+     self-hosted name can lapse and be bought. So of a self-hosted portal the token server is asked first, and
+     the question goes to the address it names; every exchange keeps its new key.
+   - The `member_id` a request names proves nothing: whoever sent the token wrote it. It may honestly be another
+     one (a portal registered anew, seen live), so only the token server's counts.
    - `portal_has_it` asks at each connection's own address: it must ask at the portal's current one.
    - `client_endpoint` is read without its scheme and port (C: oauth.py:306): `http://` would silently become
      `https://`. It is refused with an error of its own.
@@ -101,19 +103,60 @@ that answer is `[]`, `result.result` too when all commands failed; a missing sco
 | b | what a catalog and a purchase history keep, linear reading of descriptions | f9d49b3 |
 | b | every value of an answer through `cut`, `dec` or `ref`, `CrmError` alone gets out | 97d4190 |
 | e | pages, hints, support, both READMEs (the messages of the errors are in f8ca5be) | 9277b5b |
-| d | not written | none |
+| d1 | a missing method is named: `lacks:<method>`, in the run and in the journal of writes | e0b9c01 |
+| d2 | the words: run pages, start pages, connection page, bot, stock of an order; connecting | adccbe7, b420f40, 905368c |
+| d3 | products without units or categories, the portal's currency from the list or left out | 493d1d9 |
+| d4 | probes of a batch with the live shapes | d569309 |
+| d5 | support promises a self-hosted portal by webhook only | 86bbd9a |
+| check C4, M1 | an exchange of tokens goes to its end and keeps the key; a moved portal keeps its data | 4038024, 173dbf9 |
+| check I1 | a round holds fewer database connections than half the pool | 4e4fcbf |
+| check I2 | names are looked up in threads of their own, 5 s at most | 251869e |
+| check C1 | stages: 100 pipelines, one count of memory for readings of several answers | 91b7d5b |
+| check M2, M3, M5, M6 | small faults said in words, ours logged | fd5b7cb |
+| live | a portal is the `member_id` of the token server alone | 3e0f5f6 |
+| live | without the Market subscription a self-hosted portal reads what is missing | a733f00 |
 
 ## Gate
 
-- ruff, ruff format --check: clean (206 files). mypy 2.5.0 --strict with the list of `ci.yml`: no issues in 160
-  files. bandit: no findings. pip-audit: no known vulnerabilities, 1 ignored (the one `ci.yml` ignores).
-- pytest: **no full run and no coverage on the final commit**: the machine was at load 45 and heavy runs were
-  asked not to be made. CI does it in the pull request. On 97d4190: `packages/crm` whole, `test_catalog_limits`,
-  `test_engine`, `test_pricing` (order-to-deal), `test_rule` (win-back), `test_bitrix24_box` (567 passed). On the
-  commit before it, with the report: `packages/crm`, the application, web, store and journal files of the
-  platform (662 passed). **Not run after bafc6e3**: the web suites of order-to-deal and win-back; **not run at
-  all in this packet**: mail-triage, voice-to-crm, contract-check, otp-guard.
-- docker compose: not run, CI does it.
+On 5e6d56d (the code of 173dbf9 and eebe2d2; after it only this report):
+- ruff: all checks passed. ruff format --check: 210 files. mypy 2.5.0 --strict with the list of `ci.yml`: no issues in
+  162 files. bandit with the list of `ci.yml`: no findings. gitleaks over the commits of the branch: no leaks.
+- pytest, every suite of `testpaths` in three runs: 218 passed (store, api and the two files of the application), 522
+  passed (order-to-deal, voice-to-crm, contract-check, mail-triage, win-back, otp-guard), 701 passed and 1 skipped
+  (adapters, files, the rest of the platform; the skipped one is for Linux). mail-triage, voice-to-crm, contract-check and the web suites of
+  order-to-deal and win-back, not run before 97d4190, are among them.
+- Not run here: coverage, the live E2E, docker compose: CI does them. pip-audit: not repeated, no dependency has
+  changed since it was clean.
+
+Red on e6ae806. Where the old code lacks a name the probe asks for (`look_up`, `RESOLVE_TIME`, `POOL_SIZE`,
+`exchanges_over`, `lacked`), it was given a stub without the new behaviour, so each fails for the fault itself.
+
+| finding | probe | what the old code does |
+|---|---|---|
+| C1 | `test_stages_of_a_portal_with_pipelines_without_end_are_bounded` | 70 000 pipelines read |
+| C4 | `test_a_round_that_finds_the_portal_moved_keeps_its_data_and_its_key` (4 cases) | an hour-old single-use key: the data is erased; the others ask the old address once more |
+| C4 | `test_a_portal_at_an_address_we_cannot_ask_is_not_erased` | the data is erased |
+| I1 | `test_a_round_leaves_the_pages_their_database_connections` | all 10 connections held |
+| I2 | `test_silent_name_servers_do_not_hold_the_look_ups_of_others` | a thread of the common pool for each repeat |
+| I2 | `test_a_name_server_out_of_time_is_a_network_error_and_is_tried_again` | no limit, no repeat |
+| M1 | `test_a_caller_out_of_time_does_not_lose_the_new_token` | a second exchange |
+| M1 | `test_the_service_stops_after_the_exchange_under_way` | the new key is lost |
+| M1 | `test_an_exchange_nobody_waits_for_may_fail` | the refusal is lost, the connection stays active |
+| M2 | `test_a_name_that_fails_between_the_check_and_the_write_is_said_on_the_page` | `Unresolved` leaves the route |
+| M3 | `test_a_broken_record_of_tls_is_a_network_error`, `test_a_retry_after_in_other_digits_is_no_number` | `SSLError`, `ValueError` |
+| M5 | `test_an_encoding_that_packs_nothing_is_read_as_it_is` (3 cases) | `BadEncoding` |
+| M6 | `test_a_fault_while_reading_an_answer_leaves_its_class_in_the_log` | nothing in the log |
+| `member_id` | `test_a_portal_that_names_another_member_id_works_as_itself_and_touches_nothing_of_the_named` | 403 |
+| subscription | `test_an_opening_without_an_installation_names_the_subscription_to_a_self_hosted_portal` | the words for the cloud |
+| d1, d2 | `test_missing_method.py` of order-to-deal, `*_without_the_method_*` of the other four, `test_a_check_that_meets_a_missing_method_says_what_to_update` | `ERROR_METHOD_NOT_FOUND`, no words |
+| d3 | `test_products_are_read_without_units_or_categories`, `test_the_currency_is_the_portals_or_left_to_it` | reading and writing stop |
+
+Green there too, kept as guards: `test_a_portal_registered_anew_at_the_same_address_is_another_portal`,
+`test_a_removal_that_matches_two_installations_removes_neither`, a caller that gave up waiting. The batch of d4 had no
+fault: its probes are red there only for the new code. `test_two_exchanges_of_one_connection_both_let_their_locks_go` is
+red on a733f00, a fault of this packet's own, fixed in 173dbf9.
+
+Earlier in the packet:
 - Red on 809f097, by a direct call of the old code: `b24.example.com` is refused; `http://acme.bitrix24.kz:8080`
   as `client_endpoint` is taken as `acme.bitrix24.kz`; a webhook key a portal answers with becomes the code of
   the error; the transport is not the guarded one. The new test files as a whole fail there on import.
@@ -157,33 +200,61 @@ event loop), kept readings of several hostile sessions at once do: there is no l
   address is believed. Price: a bought name plus keys dead for good can erase that portal's data.
 - Ruling: a name without an address and one leading inside read the same. Price: a less exact message.
 - Ruling: the bounds apply to Odoo too: the same core, the same hole.
-- Ruling: the sweep checks 16 connections at once, 45 s each, so that one slow server does not delay others.
-  Price: up to 16 parallel requests in the cloud, still two a second for one portal.
+- Ruling: the sweep checks 4 connections at once, 45 s each: a check that refreshes tokens holds a database
+  connection, and the pool is 10. The number is counted from the pool. Price: 500 connections that never answer
+  take an hour and a half, 500 that do, two minutes.
+- Ruling: an exchange of tokens once begun is not cancelled with its caller. amoCRM and Kommo spend the old key; that
+  of Bitrix24 may be single-use: live, an old one was still taken four minutes later and after the new one had been
+  used; for how long is not known. The code holds for both.
+- Ruling: probes that waited for a refusal of a foreign `member_id` (an installation, its step, an update, an
+  opening) are gone: the portal of the token goes on, and one probe over reading, installation, update and
+  removal shows that nothing of the named portal is read out, changed, erased or asked.
+- Ruling: a removal is looked for by the `member_id` it names, then by the application token when exactly one
+  installation has it. No new right: the portal's own answer decides as before.
+- Ruling: a portal has at most 100 pipelines for us, further ones are not offered. Odoo needs no such bound: each
+  reading there is one answer, the number of requests is ours.
+- Ruling: a body under an unknown `Content-Encoding` is read as not packed, as before the packet. Packed twice or a
+  bare deflate stay refused, they were read before.
 - Ruling: an article longer than 500 characters is none, not a cut one: two cut ones could match.
-
 - Ruling: a line whose quantity or price is no number is an error (`BAD_ANSWER`), not a zero: sums are counted
   from it. An amount of a deal or a price of a product that is none stays "unknown". Price: one broken line hides
   the whole history of that client.
 - Ruling: `dec` is shared with amoCRM and Zoho: a value that is no number is now "unknown" there too, where it
   used to raise.
+- Ruling: nobody asks for the methods beforehand (`method.get`). It does not look at the action of
+  `crm.item.*`, `crm.item.productrow.*`, `crm.timeline.comment.*` and `catalog.product.*`: an invented name gives
+  true, true on a live portal. Price: a person learns of a missing module at the first write, not at connecting.
+- Ruling: the words come with the code alone, in the cloud too. The page of a run does not know the portal, and a
+  cloud one gives this answer only when it is true.
+- Ruling: a product goes without its category when the portal cannot list sections, though it could make one.
+  Price: a category missing on a portal nobody has seen.
+- Ruling: a search of deals by a name (contract-check, mail-triage) and the page of routing rules still read "the
+  CRM did not answer": they need the lists of deals, companies, contacts and stages alone, the oldest of the crm
+  module. Price: on a portal without one of them the words send the person to wait, not to update.
+- Ruling: the application on a self-hosted portal is not promised until it has been seen there (d5); the code and the
+  messages of the errors stay. Reverting 86bbd9a brings the promise back. `b24_about` invites to install from the
+  Market without naming a kind of portal, as on main: not changed.
 - Ruling: `str(r["id"])` stays in `odoo.py`: the entrance has made it an integer already.
 
 ## Methods, their modules and what is missing without them
 
-The module is by the scope of the method's page; to be compared with Settings > Modules of a live portal.
+The module is by the scope of the method's page. All 46 methods are there on a live portal with rest 26.0.0.
+Whatever is not in the table fails with the name of the method and its module on the page of the run.
 
 | method | module | without it, today |
 |---|---|---|
-| `batch`, `event.*`, `app.info`, `user.admin`, `method.get` | rest | no installation; the log says which event was not bound |
-| `crm.deal.*`, `crm.company.*`, `crm.contact.*`, `crm.status.list`, `crm.duplicate.findbycomm` | crm | nothing works; at connecting, `crm.deal.list` fails |
+| `batch`, `event.*`, `app.info`, `user.admin` | rest | no installation; the log says which event was not bound |
+| `crm.deal.*`, `crm.company.*`, `crm.contact.*`, `crm.status.list`, `crm.duplicate.findbycomm` | crm | nothing works; the form says at connecting which module to update |
 | `crm.requisite.list`, `.add`, `.preset.list` | crm | a search and a write with a tax number stop |
 | `crm.requisite.preset.field.list` | crm | falls back to RQ_INN |
 | `crm.category.list` | crm | falls back to the one default pipeline |
-| `crm.timeline.comment.add` | crm | the deal is written, the file or note is not: "the CRM answered with an error" |
-| `crm.activity.todo.add` | crm | the deal is written, the task is not: the same words |
-| `crm.item.productrow.add` | crm | products are not added to a deal by voice; `method.get` cannot tell |
-| `crm.measure.list`, `crm.productsection.list`, `crm.currency.base.get` | crm | reading or writing products stops |
-| `catalog.*` | catalog | products without stock, the page says so |
+| `crm.timeline.comment.add` | crm | the deal is written, the file or note is not; the page names the method and the module |
+| `crm.activity.todo.add` | crm | the deal is written, the task is not; the same words |
+| `crm.item.productrow.add` | crm | products are not added to a deal by voice; the same words |
+| `crm.measure.list` | crm | products without units |
+| `crm.productsection.list` | crm | products without categories |
+| `crm.currency.base.get` | crm | the base currency of `crm.currency.list`; without it the portal decides |
+| `catalog.*` | catalog | products without stock, the page says which module to update |
 | `user.get` | rest (or intranet) | no list of people to give a task to |
 
 ## Privacy policy
@@ -199,16 +270,28 @@ is asked before the data is erased, nor that the address of a moved portal is re
 4. A refresh of the token after an hour.
 5. Products, units, sections, stock; `batch` of `crm.deal.productrows.get`.
 6. An inbound webhook of the same portal connects.
-7. `method.get` inside `batch` (task d leans on it), and which modules the methods above belong to.
+7. The words of task d on a portal that lacks a method: the live one has them all.
 8. An update of the application, then its removal: `ONAPPUNINSTALL` comes and the data goes.
 9. What the portal answers to a token of a removed application (`APPLICATION_NOT_FOUND` is from the
    documentation of the cloud).
 10. A self-signed certificate and an address over http: the words in the form and in the frame.
 11. A changed address with the same licence: the same `member_id`.
+12. Which `member_id` the events of a portal registered anew carry: the portal sends none, the token server adds it.
+    The code takes either.
 
 ## Doubts
 
-- Names are looked up in the default thread pool, as before: many slow name servers at once could hold up
-  other look-ups.
+- A deal is made by two calls, `crm.deal.add` and `crm.deal.productrows.set`, and the run remembers the deal only
+  after both, as before the packet: should the second fail, a retry makes another deal. Both are as old as the
+  REST of deals, so a portal with one and not the other is not expected; an outage between them is.
+- Names of customers' servers have 16 threads, one for a name. More than 16 silent names at once still make the
+  other portals and Odoo wait, 5 s, then a repeat; the database, the model and the token servers do not.
+- Descriptions of a whole page of products vanish without a word when the page has over 150 thousand marks (50
+  products with 3000 commas each): products come, their synonyms and packs do not. Known, not fixed (M4).
+- A portal registered anew at the same address may be another portal to the token server too: the old connection
+  stops at its first refresh, the new one sees nothing of it (a probe). The installation of the old one, an address
+  and a hash, stays: nobody can remove it, and an address alone must not.
+- An exchange whose answer is lost on the way, or a process killed in it, may still leave a dead key; then the old
+  address is believed, as with any dead key.
 - A portal with its own authorisation provider (an isolated network) does not work: its tokens are not from
   the token server.
