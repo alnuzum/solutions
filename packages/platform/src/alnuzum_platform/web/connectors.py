@@ -35,6 +35,7 @@ from alnuzum_crm.bitrix24 import (
     application_gone,
     check_portal,
     is_cloud,
+    lacked,
     parse_webhook,
 )
 from alnuzum_crm.errors import (
@@ -95,6 +96,9 @@ class LinkError(Exception):
 def portal_trouble(portal: str, exc: CrmError) -> str:
     """The message (``i18n`` key) about a portal that could not be asked. A self-hosted one has an owner who
     can do something about it. A name without an address and one that leads inside a network read the same."""
+    miss = lacked(exc.code)
+    if miss is not None:  # it answered: a module to update, not a server to open
+        return f"lacks_{miss.module}"
     busy = isinstance(exc, CrmRateLimited) or (exc.status or 0) >= 500 or exc.code == ANSWER_TOO_LARGE
     if is_cloud(portal) or busy:
         return "e_unreachable"

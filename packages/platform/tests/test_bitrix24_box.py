@@ -407,3 +407,14 @@ async def test_a_check_that_meets_a_missing_method_says_what_to_update(
     assert "CRM отказала в записи (ERROR_CORE)" in other and "data-lacks" not in other
     odd = (await b.http.get(f"{page}?n=rejected&code=lacks:<b>x")).text
     assert "data-lacks" not in odd and "lacks:&lt;b&gt;x" in odd
+
+
+async def test_a_portal_without_its_crm_module_is_not_called_unreachable(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+) -> None:
+    net.portal_says = lambda request: httpx.Response(404, json=NO_METHOD)
+    b = Browser(app)
+    form = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    assert form.status_code == 400 and "нет нужной функции модуля CRM" in form.text
+    assert "не отвечает из интернета" not in form.text
