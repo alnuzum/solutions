@@ -488,7 +488,7 @@ class Connectors:
 
     def _bitrix24_refresher(self, member: str, portal: str) -> Refresher:
         """An exchange at the token server for a portal thought to be at this address. Tokens of another
-        portal (one registered anew) are kept as well and sent nowhere: the key is not dead."""
+        portal (one registered anew) are kept as well: the key is not dead."""
 
         async def refresher(current: TokenSet) -> TokenSet:
             try:

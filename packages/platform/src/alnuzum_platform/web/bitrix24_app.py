@@ -198,10 +198,12 @@ async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_i
     others wait behind it.
 
     The address of a self-hosted portal is believed only when every key it has is dead. One that lives, or
-    that nobody could say anything of, may be the key of a portal that is somewhere else by now."""
+    that nobody could say anything of, may be the key of a portal that is somewhere else by now. Nor is one
+    "removed" the last word there: an old copy of the portal has the same ``member_id``, and the application
+    may be gone from the copy alone. One key by which it is installed outweighs that."""
     keys = await store.portal_keys(member_id, KEYS_TRIED)
     dead: list[tuple[ConnectionInfo, Mapping[str, str]]] = []
-    unclear = 0
+    unclear, gone = 0, False
     try:
         async with asyncio.timeout(ASK_TIME):
             for info, secrets in keys:
@@ -215,11 +217,18 @@ async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_i
                     except DeadKey:
                         dead.append((info, secrets))
                         continue
-                if there is not None:
-                    return Answer.YES if there else Answer.NO
+                if there:
+                    return Answer.YES
+                if there is False:
+                    if is_cloud(portal):
+                        return Answer.NO
+                    gone = True
+                    continue
                 unclear += 1
                 if unclear == KEYS_ASKED:
                     break
+            if gone:
+                return Answer.NO
             if unclear or len(keys) == KEYS_TRIED:
                 return Answer.UNCLEAR
             for info, key in dead[:KEYS_ASKED]:

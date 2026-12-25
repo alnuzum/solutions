@@ -438,6 +438,33 @@ async def test_a_living_key_of_a_portal_we_cannot_ask_outweighs_the_dead_ones(
         assert len(await connections(engine)) == 2
 
 
+@pytest.mark.parametrize("known", [True, False], ids=["the token server knows", "only the copy knows"])
+@pytest.mark.parametrize("how", ["removal", "round"])
+async def test_a_removal_from_an_old_copy_leaves_the_portal_that_goes_on(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    how: str,
+    known: bool,
+) -> None:
+    """The company goes on at NEW; at BOX an old copy of the portal still runs, with the same ``member_id``.
+    The application was opened in the copy last and then removed from it. The key of the copy is asked first."""
+    await install(app, net, NEW)
+    await open_app(frame(app), net, NEW, user="1")
+    await open_app(frame(app), net, BOX, user="2")
+    if known:
+        net.away.add(BOX)
+        net.server_away = httpx.Response(401, json={"error": "NOT_INSTALLED"})
+    net.portal_says = gone_from_the_old_address
+    if how == "removal":
+        await uninstall(app, BOX)
+    for _ in range(2):
+        await sweep(app.state.store, app.state.connectors)
+        assert (NEW, MEMBER[NEW]) in {(at, account) for at, account, _ in await connections(engine)}
+    page = await open_app(frame(app), net, NEW, user="1")
+    assert page.status_code == 200
+
+
 async def test_more_dead_keys_than_are_tried_prove_nothing(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
@@ -451,11 +478,23 @@ async def test_more_dead_keys_than_are_tried_prove_nothing(
     assert len(await connections(engine)) == 4
 
 
-async def test_a_removal_is_found_when_every_key_of_a_self_hosted_portal_is_dead(
+@pytest.mark.parametrize(
+    "server_says",
+    [
+        httpx.Response(400, json={"error": "invalid_grant"}),
+        httpx.Response(
+            401, json={"error": "NOT_INSTALLED", "error_description": "Application not installed"}
+        ),
+    ],
+    ids=["dead keys", "not installed"],
+)
+async def test_a_removal_is_found_when_no_key_of_a_self_hosted_portal_works(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
     engine: AsyncEngine,
+    server_says: httpx.Response,
 ) -> None:
+    net.server_away = server_says
     await staff(app, net, engine, 8, alive="1")
     await removed(app, net, BOX)
     assert await connections(engine) == []
