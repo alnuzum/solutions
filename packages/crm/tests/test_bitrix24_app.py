@@ -238,6 +238,7 @@ async def named(endpoint: str) -> Bitrix24Grant:
         "https://u:p@b24.example.com/rest/",
         "https://b24.example.com:x/rest/",
         "//b24.example.com/rest/",
+        "https://acme.bitrix24.kz/rest/",
     ],
 )
 async def test_the_address_the_token_server_names_for_a_self_hosted_portal_is_not_taken(
@@ -246,25 +247,27 @@ async def test_the_address_the_token_server_names_for_a_self_hosted_portal_is_no
     """Whoever sent the last request to such a portal decides what it is. The tokens have no address until the
     one their user opened the application at is given, and then no other."""
     grant = await named(endpoint)
-    assert grant.portal is None and grant.tokens.refresh_token == "RT-new"
-    with pytest.raises(ValueError, match="without its address"):
-        _ = grant.account
+    assert grant.portal is None or endpoint == "https://acme.bitrix24.kz/rest/"
+    if grant.portal is None:
+        with pytest.raises(ValueError, match="without its address"):
+            _ = grant.account
+        with pytest.raises(CrmAuthError):
+            grant.at("acme.bitrix24.kz")  # not a cloud portal, whatever its frame says
     opened = grant.at("portal.example.com")
     assert opened.portal == "portal.example.com" and opened.tokens is grant.tokens
     assert opened.at("portal.example.com") is opened
     for other in ("evil.example.com", "acme.bitrix24.kz"):
         with pytest.raises(CrmAuthError):
             opened.at(other)
-    with pytest.raises(CrmAuthError):
-        grant.at("acme.bitrix24.kz")  # not a cloud portal, whatever its frame says
 
 
-async def test_tokens_of_a_cloud_portal_go_to_its_own_address_alone() -> None:
+async def test_in_the_cloud_the_token_server_names_the_address() -> None:
     grant = await named("https://acme.bitrix24.kz/rest/")
     assert grant.portal == "acme.bitrix24.kz" and grant.at("acme.bitrix24.kz") is grant
-    for other in ("other.bitrix24.kz", "evil.example.com"):
-        with pytest.raises(CrmAuthError):
-            grant.at(other)
+    with pytest.raises(CrmAuthError):
+        grant.at("other.bitrix24.kz")
+    # its holder may show them at an address of their own: another portal, with nothing of this one
+    assert grant.at("evil.example.com").account != grant.account
 
 
 async def test_a_self_hosted_portal_is_kept_under_its_member_id_and_its_address() -> None:

@@ -31,6 +31,7 @@ import httpx
 from alnuzum_crm.amocrm import AmoCRM, Kommo
 from alnuzum_crm.base import CRM
 from alnuzum_crm.bitrix24 import (
+    BOX,
     Bitrix24,
     RestRequest,
     application_gone,
@@ -69,7 +70,7 @@ from alnuzum_crm.tokens import StaticToken, TokenSet, TokenSource
 from alnuzum_crm.types import AccountInfo, CrmKind
 from alnuzum_crm.zoho import ZohoCRM
 from alnuzum_platform.config import Settings
-from alnuzum_platform.store import Refresher
+from alnuzum_platform.store import ConnectionDisabled, Refresher
 
 if TYPE_CHECKING:
     from alnuzum_platform.store import ConnectionInfo, ConnectionStore
@@ -143,6 +144,9 @@ class Connectors:
         self._transport = transport
         #: the journal of requests to the REST of Bitrix24 portals, set when the service starts
         self.on_bitrix24: Callable[[RestRequest], None] | None = None
+        #: the portals the last round had to ask about the application (``sweep_portals``): whether each was
+        #: slow to answer, and when it was asked or came into doubt
+        self.asked: dict[str, tuple[bool, float]] = {}
 
     # --- OAuth ---
 
@@ -265,8 +269,13 @@ class Connectors:
         return bool(s.bitrix24_client_id and s.bitrix24_client_secret.get_secret_value())
 
     def bitrix24_takes(self, portal: str) -> bool:
-        """Whether the application works on this portal; a self-hosted one always connects by a webhook."""
+        """Whether the application works on this portal; a self-hosted one always connects by a webhook. With
+        the setting off nothing goes to a self-hosted portal the application was opened at before, either."""
         return is_cloud(portal) or self.settings.bitrix24_app_self_hosted
+
+    def bitrix24_asks(self, account: str) -> bool:
+        """The same by what the portal is kept under."""
+        return not account.startswith(BOX) or self.settings.bitrix24_app_self_hosted
 
     async def bitrix24_grant(self, refresh_token: str) -> Bitrix24Grant:
         """New tokens for a refresh token a portal sent, and whose they are (CrmAuthError when it is not a
@@ -317,6 +326,8 @@ class Connectors:
 
     def _bitrix24(self, webhook_url: str | None = None, **kw: Any) -> Bitrix24:
         """The one place an adapter of Bitrix24 is made: every request it sends goes to the journal."""
+        if webhook_url is None and not self.bitrix24_takes(str(kw["portal"])):
+            raise ConnectionDisabled("the application is closed to self-hosted portals")
         return Bitrix24(webhook_url, transport=self._transport, on_request=self.on_bitrix24, **kw)
 
     def _bitrix24_of(self, grant: Bitrix24Grant, retry: RetryPolicy | None = None) -> Bitrix24:

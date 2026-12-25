@@ -10,11 +10,12 @@ import socket
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -25,7 +26,8 @@ from alnuzum_crm.testing import NO_METHOD
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform import api
 from alnuzum_platform import store as store_module
-from alnuzum_platform.api import sweep
+from alnuzum_platform.api import sweep, sweep_forever
+from alnuzum_platform.solutions import Solution
 from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
 
@@ -220,10 +222,6 @@ async def test_closed_to_self_hosted_portals_the_application_opens_in_the_cloud_
 # --- the life of the application ---
 
 
-def removal_address(portal: str) -> str:
-    return f"{ORIGIN}{EVENTS}?at={SIGNER.sign_at('b24-removal', MEMBER[portal], portal)}"
-
-
 async def test_installation_opening_update_and_removal_on_a_self_hosted_portal(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
@@ -245,10 +243,11 @@ async def test_installation_opening_update_and_removal_on_a_self_hosted_portal(
     assert await connections(engine) == [(BOX, kept_as(BOX), "active")]
     assert await sweep(app.state.store, app.state.connectors) == (1, 0)
     assert subscribed(net, BOX, "ONAPPUPDATE") == []
-    assert len(subscribed(net, BOX, "ONAPPUNINSTALL")) == 1
-    await removed(app, net, BOX)  # with the application token of before the update
+    assert subscribed(net, BOX, "ONAPPUNINSTALL") == [
+        f"{ORIGIN}{EVENTS}?at={SIGNER.sign_at('b24-removal', MEMBER[BOX], BOX)}"
+    ]
+    await uninstall(app, net, BOX)  # the portal has it
     assert len(await connections(engine)) == 1
-    net.handlers.add((BOX, "ONAPPUNINSTALL", removal_address(BOX)))
     await removed(app, net, BOX, token="apptoken-updated-0123456789")
     assert await connections(engine) == [] and await installed(engine) == []
 
@@ -333,6 +332,8 @@ NAMED = [
     "https://192.168.1.10/rest/",
     "http://crm.office.local/rest/",
     "",
+    f"https://{A}/rest/",
+    "https://nobody-knows.bitrix24.ru/rest/",
 ]
 GONE = {"error": "APPLICATION_NOT_FOUND", "error_description": "Application not found"}
 
@@ -341,17 +342,18 @@ def hosts(net: B24Net, since: int = 0) -> set[str]:  # noqa: F811
     return {r.url.host for r in net.requests[since:]} - {"oauth.bitrix24.tech"}
 
 
-async def an_hour_later(app: FastAPI) -> None:  # noqa: F811
+async def an_hour_later(app: FastAPI, portal: str = "%") -> None:  # noqa: F811
     """The access tokens of the connections are out of date: what a round usually finds."""
     store = app.state.store
+    of = text("SELECT id FROM crm_connections WHERE endpoint LIKE :at")
     async with store._sessions.begin() as session:
-        for (conn_id,) in (await session.execute(text("SELECT id FROM crm_connections"))).all():
+        for (conn_id,) in (await session.execute(of, {"at": portal})).all():
             row = await store._row(session, conn_id, None, lock=True)
             past = {"expires_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()}
             store._seal(row, store._open(row, waiting=True) | past)
 
 
-@pytest.mark.parametrize("named", [*NAMED, f"https://{A}/rest/"])
+@pytest.mark.parametrize("named", NAMED)
 async def test_a_key_stays_at_the_address_its_owner_opened_whatever_the_token_server_names(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
@@ -393,40 +395,40 @@ async def test_an_installation_and_an_opening_do_not_look_at_the_address_the_tok
     assert hosts(net) == {BOX}
 
 
-async def test_a_self_hosted_portal_called_a_cloud_one_opens_nothing_and_is_not_sent_there(
+async def test_keys_of_a_cloud_portal_at_an_address_of_ones_own_are_of_another_portal(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
     engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In the cloud the vendor names the address, so a name of the cloud binds; whoever sent it to a self-hosted
-    portal must not choose where its people are told to go."""
-    await install(app, net, BOX)
+    """An employee of A shows their own key at EVIL, then the other way about: the key of EVIL at the address
+    of A, where the token server has the last word."""
+    victim = await in_use(app, net, engine, A)
+    monkeypatch.setitem(MEMBER, EVIL, MEMBER[A])
+    monkeypatch.setitem(APP_TOKEN, EVIL, APP_TOKEN[A])
+    net.endpoint[EVIL] = f"https://{A}/rest/"
     sent = len(net.requests)
-    net.endpoint[BOX] = f"https://{A}/rest/"
-    for shown in (await step(app, net, BOX), await open_app(frame(app), net, BOX)):
-        assert shown.status_code == 403 and "не подтвердил" in shown.text and A not in shown.text
-    # the same frame at the cloud portal's address: a portal nobody has installed
-    page = await open_app(frame(app), net, BOX, domain=A, headers={"origin": f"https://{A}"})
-    assert page.status_code == 409
-    assert hosts(net, sent) == set() and await connections(engine) == []
-
-
-async def test_a_token_of_a_cloud_portal_opens_nothing_at_an_address_of_ones_own(
-    app: FastAPI,  # noqa: F811
-    net: B24Net,  # noqa: F811
-    engine: AsyncEngine,
-) -> None:
-    await install(app, net, A)
+    assert (await open_app(frame(app), net, EVIL)).status_code == 409
     await install(app, net, EVIL)
-    sent = len(net.requests)
-    for path in ("/b24/app", EVENTS):
-        page = await frame(app).post(
-            f"{path}?DOMAIN={EVIL}", data={"REFRESH_ID": net.issue(A)}, headers={"origin": f"https://{EVIL}"}
-        )
-        assert page.status_code == 403
+    assert (await open_app(frame(app), net, EVIL)).status_code == 200
+    await an_hour_later(app, EVIL)
+    await sweep_portal_of(app, engine, EVIL)
+    await removed(app, net, EVIL)
+    assert await kept_for(engine, EVIL) == [[], [], []] and await kept_for(engine, A) == victim
+    assert hosts(net, sent) == {EVIL}
+    del net.endpoint[EVIL]
     page = await open_app(frame(app), net, EVIL, domain=A, headers={"origin": f"https://{A}"})
     assert page.status_code == 403 and EVIL not in page.text
-    assert hosts(net, sent) == set() and await connections(engine) == []
+
+
+async def sweep_portal_of(app: FastAPI, engine: AsyncEngine, portal: str) -> None:  # noqa: F811
+    """A round that asks this portal alone."""
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE crm_connections SET status = 'reauth_required' WHERE account = :a"),
+            {"a": kept_as(portal)},
+        )
+    await bitrix24_app.sweep_portals(app.state.store, app.state.connectors)
 
 
 # --- the installation event: whose key it brings and where that key may go ---
@@ -625,9 +627,7 @@ async def test_a_removal_at_one_address_erases_that_address_alone(
 
 
 @pytest.mark.usefixtures("same_portal")
-@pytest.mark.parametrize(
-    "case", ["no signature", "of another address", "of the step", "of another token", "of nobody"]
-)
+@pytest.mark.parametrize("case", ["no signature", "of another address", "of the step", "of nobody"])
 async def test_a_removal_event_counts_only_at_the_address_signed_for_that_portal(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
@@ -642,16 +642,27 @@ async def test_a_removal_event_counts_only_at_the_address_signed_for_that_portal
         "no signature": "",
         "of another address": SIGNER.sign_at("b24-removal", MEMBER[EVIL], EVIL),
         "of the step": signed(BOX),
-        "of another token": SIGNER.sign_at("b24-removal", MEMBER[BOX], BOX),
         "of nobody": "x" * 43 + f".{MEMBER[BOX]}.{BOX}",
     }[case]
-    token = "apptoken-guessed-000000" if case == "of another token" else None
-    await post(app, f"{ORIGIN}{EVENTS}" + (f"?at={at}" if at else ""), event("ONAPPUNINSTALL", BOX, token))
+    await post(app, f"{ORIGIN}{EVENTS}" + (f"?at={at}" if at else ""), event("ONAPPUNINSTALL", BOX))
     assert await kept_for(engine, BOX) == victim
     assert len(net.requests) == sent
 
 
 # --- the token server's word is about the member_id, not about an address ---
+
+
+async def days(engine: AsyncEngine, n: float) -> None:
+    """So many days pass for a removal that waits."""
+    await later(engine, n)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE crm_connections SET meta = jsonb_set(meta, '{told}',"
+                " to_jsonb(CAST(meta->>'told' AS int) - CAST(:s AS int))) WHERE meta->>'told' IS NOT NULL"
+            ),
+            {"s": int(n * 86400)},
+        )
 
 
 async def marked(engine: AsyncEngine) -> list[bool]:
@@ -712,7 +723,7 @@ async def test_the_token_servers_word_alone_waits_a_week(
         await sweep(app.state.store, app.state.connectors)
     assert [len(x) for x in await kept_for(engine, BOX)] == [1, 2, 2]
     assert await marked(engine) == [True]
-    await later(engine, 6)
+    await days(engine, 6)
     await sweep(app.state.store, app.state.connectors)
     assert [len(x) for x in await kept_for(engine, BOX)] == [1, 2, 2]
     if then == "installed again":
@@ -726,7 +737,7 @@ async def test_the_token_servers_word_alone_waits_a_week(
         await sweep(app.state.store, app.state.connectors)
         assert await kept_for(engine, BOX) == [[], [], []]
         return
-    await later(engine, 2)
+    await days(engine, 2)
     await sweep(app.state.store, app.state.connectors)
     assert [len(x) for x in await kept_for(engine, BOX)] == ([0, 0, 0] if then == "nothing" else [1, 2, 2])
 
@@ -783,10 +794,42 @@ async def test_a_refusal_of_the_token_server_is_not_a_removal(
     net.server_says = lambda request: answer
     net.portal_says = lambda request: httpx.Response(401, json={"error": "expired_token"})
     await uninstall(app, net, BOX)
-    await later(engine, 30)
+    await days(engine, 30)
     for _ in range(2):
         await sweep(app.state.store, app.state.connectors)
     assert len(await connections(engine)) == 1 and await installed(engine) == [BOX]
+
+
+async def test_the_week_of_the_token_servers_word_is_not_counted_from_an_event_anybody_may_have_caused(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """A removal nobody confirmed, eight days without an answer, and then the server's first "not installed"."""
+    await in_use(app, net, engine, BOX)
+    net.portal_says = lambda request: httpx.Response(502, text="<html>")
+    await uninstall(app, net, BOX)
+    await days(engine, 8)
+    server_forgets(net)
+    await an_hour_later(app)
+    net.portal_says = lambda request: httpx.Response(401, json={"error": "expired_token"})
+    for _ in range(2):
+        await sweep(app.state.store, app.state.connectors)
+        assert [len(x) for x in await kept_for(engine, BOX)] == [1, 2, 2]
+        await days(engine, 3)
+    # somebody opens it: the server knows the portal again, and its next word begins anew
+    net.server_says = None
+    assert (await open_app(frame(app), net, BOX, user="3")).status_code == 200
+    await days(engine, 3)
+    server_forgets(net)
+    await an_hour_later(app)
+    await sweep(app.state.store, app.state.connectors)
+    await days(engine, 6)
+    await sweep(app.state.store, app.state.connectors)
+    assert [len(x) for x in await kept_for(engine, BOX)] == [1, 3, 2]
+    await days(engine, 2)
+    await sweep(app.state.store, app.state.connectors)
+    assert await kept_for(engine, BOX) == [[], [], []]
 
 
 # --- a portal at a new address ---
@@ -830,11 +873,37 @@ async def test_a_portal_that_moved_is_told_to_install_again_and_its_old_data_goe
             {"at": BOX},
         )
     await app.state.store.expire_unseen(30)
-    await later(engine, 8)
+    await days(engine, 8)
     await sweep(app.state.store, app.state.connectors)
     assert await kept_for(engine, BOX) == [[], [], []]
     assert await installed(engine) == [NEW]
     assert [(e, s) for e, _, s in await connections(engine)] == [(NEW, "active")]
+
+
+async def test_what_an_updated_portal_left_at_its_old_address_goes_too(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """The portal moved from BOX to NEW and was updated there: a new application token, which BOX never got. Its
+    removal is posted to both addresses it was subscribed at."""
+    await in_use(app, net, engine, BOX)
+    await install(app, net, NEW, token="apptoken-after-the-update-1")
+    at_both = [*subscribed(net, BOX, "ONAPPUNINSTALL"), *subscribed(net, NEW, "ONAPPUNINSTALL")]
+    net.remove(NEW)
+    net.grants = {}
+
+    def moved(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no such server")
+
+    net.portal_says = moved
+    for address in at_both:
+        await post(app, address, event("ONAPPUNINSTALL", NEW, "apptoken-after-the-update-1"))
+    assert [len(x) for x in await kept_for(engine, BOX)] == [1, 2, 2]
+    await app.state.store.expire_unseen(0)
+    await days(engine, 8)
+    await sweep(app.state.store, app.state.connectors)
+    assert await kept_for(engine, BOX) == [[], [], []] and await installed(engine) == []
 
 
 async def test_a_mark_of_a_removal_nobody_confirmed_goes_when_the_portal_answers(
@@ -848,7 +917,7 @@ async def test_a_mark_of_a_removal_nobody_confirmed_goes_when_the_portal_answers
     net.portal_says = lambda request: httpx.Response(502, text="<html>bad gateway</html>")
     await uninstall(app, net, BOX)
     assert await marked(engine) == [True]
-    await later(engine, 8)
+    await days(engine, 8)
     await sweep(app.state.store, app.state.connectors)
     assert [len(x) for x in await kept_for(engine, BOX)] == [1, 2, 2]
     net.portal_says = None
@@ -906,6 +975,150 @@ async def test_a_portal_registered_anew_at_the_same_address_is_another_portal(
     await sweep(app.state.store, app.state.connectors)
     left = {account: status for _, account, status in await connections(engine)}
     assert left.get(first) != "active" and left[second] == "active"
+
+
+# --- a round and the portals that keep it waiting ---
+
+
+class Slow:
+    """Addresses of one owner, installed and in doubt, that never answer about the application."""
+
+    def __init__(self, net: B24Net, names: list[str]) -> None:  # noqa: F811
+        self.net, self.names = net, names
+        self.asked: list[str] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if request.url.path == "/rest/app.info.json" and host != "oauth.bitrix24.tech":
+            self.asked.append(host)
+            if host in self.names:
+                await asyncio.sleep(60)
+        return self.net.handler(request)
+
+
+async def slow_names(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    n: int,
+) -> Slow:
+    names = [f"h{i}.example.com" for i in range(n)]
+    for host in names:
+        monkeypatch.setitem(MEMBER, host, MEMBER[EVIL])
+        monkeypatch.setitem(APP_TOKEN, host, APP_TOKEN[EVIL])
+        net.portals.add(host)
+        await install(app, net, host)
+        await open_app(frame(app), net, host)
+    slow = Slow(net, names)
+    monkeypatch.setattr(app.state.connectors, "_transport", httpx.MockTransport(slow))
+    monkeypatch.setattr(bitrix24_app, "ROUND_ASK_TIME", 0.4)
+    monkeypatch.setattr(bitrix24_app, "SLOW", 0.3)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE crm_connections SET status = 'reauth_required'"))
+    return slow
+
+
+async def test_one_owner_of_many_slow_names_does_not_hold_the_round_of_the_others(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost removal of a cloud portal is found at once, one of a self-hosted portal that came into doubt later in
+    the next round, before the names that were slow in the last."""
+    slow = await slow_names(app, net, engine, monkeypatch, 18)
+    monkeypatch.setattr(bitrix24_app, "ROUND_TIME", 1.0)
+    round_ = (app.state.store, app.state.connectors)
+    for portal in (A, BOX):
+        await install(app, net, portal)
+        await open_app(frame(app), net, portal)
+    net.remove(A)
+    started = time.monotonic()
+    await sweep(*round_)
+    assert time.monotonic() - started < 3  # not 18 times ROUND_ASK_TIME
+    assert await kept_for(engine, A) == [[], [], []]
+    first = set(slow.asked) & set(slow.names)
+    assert 4 <= len(first) < 18
+    net.remove(BOX)
+    for _ in range(4):
+        slow.asked.clear()
+        await sweep(*round_)
+        if BOX not in await installed(engine):
+            break
+    assert await kept_for(engine, BOX) == [[], [], []]
+    # those the time was not enough for came before the ones asked already
+    assert not first & set(slow.asked[:4])
+
+
+async def test_what_is_erased_by_its_age_does_not_wait_for_a_portal(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slow = await slow_names(app, net, engine, monkeypatch, 2)
+    monkeypatch.setattr(bitrix24_app, "ROUND_ASK_TIME", 60)
+    b = Browser(app)
+    await b.connect_bitrix24(f"https://{A}/rest/1/{KEY}/")
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE crm_connections SET seen_at = now() - interval '31 days' WHERE account = :a"),
+            {"a": A},
+        )
+    swept = asyncio.Event()
+
+    async def solution_sweep(app: FastAPI) -> None:
+        if slow.asked:  # while the portals are asked
+            swept.set()
+
+    here = Path(__file__).parent
+    solution = Solution("s", {}, here, here, lambda _: {}, lambda _: APIRouter(), sweep=solution_sweep)
+    task = asyncio.create_task(sweep_forever(app, 0, [solution]))
+    try:
+        async with asyncio.timeout(20):
+            await swept.wait()
+    finally:
+        task.cancel()
+    assert ("disabled",) in await rows(engine, f"SELECT status FROM crm_connections WHERE account = '{A}'")  # noqa: S608
+    assert len(slow.asked) <= 2  # one round, not one more for each turn
+
+
+async def test_with_the_setting_off_again_nothing_opened_before_works_or_is_asked(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    kept = await in_use(app, net, engine, BOX)
+    await install(app, net, A)
+    client, in_cloud = frame(app), frame(app)
+    await open_app(client, net, BOX, user="3")
+    await open_app(in_cloud, net, A)
+    b = Browser(app)
+    await b.connect_bitrix24(f"https://{BOX}/rest/1/{KEY}/")
+    ((conn_id,),) = await rows(engine, "SELECT id FROM crm_connections WHERE meta->>'user' = '3'")
+    assert (await client.get(f"/ru/connections/{conn_id}")).status_code == 200
+    store, connectors = app.state.store, app.state.connectors
+    connectors.settings.bitrix24_app_self_hosted = False
+    sent = len(net.requests)
+    assert (await client.get(f"/ru/connections/{conn_id}")).status_code == 401
+    (info, secrets) = next(k for k in await store.portal_keys(kept_as(BOX), 9) if k[0].id == conn_id)
+    with pytest.raises(store_module.ConnectionDisabled):
+        connectors.adapter(info, secrets, store)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE crm_connections SET status = 'reauth_required' WHERE id = :id"),
+            {"id": kept[1][0][0]},
+        )
+    assert await sweep(store, connectors) == (2, 0)  # the cloud and the webhook
+    await uninstall(app, net, BOX)
+    app_requests = [r for r in net.requests[sent:] if not r.url.path.startswith("/rest/1/")]
+    assert {r.url.host for r in app_requests} == {A}
+    assert await installed(engine) == [A, BOX] and len((await kept_for(engine, BOX))[1]) == len(kept[1]) + 1
+    # on again: as it was
+    connectors.settings.bitrix24_app_self_hosted = True
+    assert (await client.get(f"/ru/connections/{conn_id}")).status_code == 200
+    assert (await sweep(store, connectors))[1] == 0
 
 
 # --- what the frame says about an address ---

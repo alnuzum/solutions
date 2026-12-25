@@ -263,9 +263,12 @@ class Bitrix24Grant:
 
     def at(self, opened: str) -> "Bitrix24Grant":
         """The same for the address the user of these tokens opened the application at, the only one they may
-        be sent to. In the cloud it must be the one the token server names: CrmAuthError for any other, for a
-        cloud portal shown under somebody's own address too."""
-        if self.portal is None and not is_cloud(opened):
+        be sent to. In the cloud it must be the one the token server names, CrmAuthError for any other.
+        Outside the cloud what the server names is not looked at, a cloud name neither: anybody could shut the
+        portal out by it. Whoever shows tokens of a cloud portal there holds them, and has a portal of their
+        own."""
+        given = self.portal is not None and not is_cloud(self.portal)
+        if not given and not is_cloud(opened):
             return replace(self, portal=opened)
         if self.portal != opened:
             raise CrmAuthError("the application is open at another address than its portal's", crm="bitrix24")

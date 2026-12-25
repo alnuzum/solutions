@@ -234,6 +234,10 @@ def portal_host(raw: str) -> str:
     return host
 
 
+#: how what a self-hosted portal is kept under begins
+BOX = "box:"
+
+
 def portal_account(member_id: str, portal: str) -> str:
     """What a portal of the application is kept under. In the cloud it is the ``member_id``. A self-hosted one
     is its ``member_id`` together with the address the application was opened at: anybody may show us any
@@ -241,7 +245,7 @@ def portal_account(member_id: str, portal: str) -> str:
     in no ``member_id``, and the host of a webhook has a dot."""
     if is_cloud(portal):
         return member_id
-    return "box:" + hashlib.sha256(f"{member_id}@{portal}".encode()).hexdigest()[:60]
+    return BOX + hashlib.sha256(f"{member_id}@{portal}".encode()).hexdigest()[:60]
 
 
 async def check_portal(host: str) -> None:

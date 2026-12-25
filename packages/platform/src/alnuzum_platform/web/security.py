@@ -205,7 +205,9 @@ UNLIMITED = frozenset({"/health", "/hooks/voice/telegram", "/hooks/bitrix24/even
 
 
 def make_middleware(
-    sessions_of: Callable[[Request], Sessions | None], limiter: RateLimiter
+    sessions_of: Callable[[Request], Sessions | None],
+    limiter: RateLimiter,
+    open_to: Callable[[str], bool] = lambda portal: True,
 ) -> Callable[[Request, Handler], Awaitable[Response]]:
     async def middleware(request: Request, call_next: Handler) -> Response:
         path = request.url.path
@@ -232,7 +234,7 @@ def make_middleware(
             request.state.sid = sessions.verify(request.cookies.get(sessions.cookie))
             if request.state.sid is None and request.headers.get("sec-fetch-dest", "iframe") == "iframe":
                 found = sessions.verify_frame(request.cookies.get(sessions.frame_cookie))
-                if found is not None:
+                if found is not None and open_to(found[1]):
                     request.state.sid, request.state.frame = found
                     framed = True
         response = await call_next(request)
