@@ -578,6 +578,8 @@ class Bitrix24(CRM):
         self.stock_denied = False
         # ... because the portal has no such methods: a module to update, not a right to add
         self.stock_lacked = False
+        # several pages of products did not come in one request: a page at a time then
+        self._products_alone = False
 
     def __repr__(self) -> str:
         return f"Bitrix24(host={self.host!r})"
@@ -1134,15 +1136,40 @@ class Bitrix24(CRM):
     async def _stock(self, ids: list[str]) -> dict[str, Decimal]:
         if not ids:
             return {}
-        data = await self._result(
-            "catalog.product.list",
+        method, block = "catalog.product.list", await self._catalog_id()
+        asks = [
             {
                 "select": ["id", "iblockId", "quantity"],
-                "filter": {"iblockId": await self._catalog_id(), "id": [int(i) for i in ids]},
-            },
-        )
-        rows = _items(data.get("products")) if isinstance(data, dict) else []
+                "filter": {"iblockId": block, "id": [int(i) for i in ids[at : at + PAGE]]},
+            }
+            for at in range(0, len(ids), PAGE)
+        ]
+        if len(asks) == 1:
+            answers = [await self._result(method, asks[0])]
+        else:
+            found, _ = await self._pages({f"s{n}": (method, ask) for n, ask in enumerate(asks)}, [0])
+            answers = list(found.values())
+        rows = [r for data in answers if isinstance(data, dict) for r in _items(data.get("products"))]
         return {r["id"]: left for r in rows if (left := dec(r.get("quantity"))) is not None}
+
+    async def _product_pages(
+        self, params: dict[str, Any], start: int, pages: int
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Several pages of products in one batch, and where the next one starts. Each is asked for by the
+        place it would have, and counts only when the page before it names that place as the next."""
+        cmds = {
+            f"p{at}": ("crm.product.list", {**params, "start": at})
+            for at in range(start, start + pages * PAGE, PAGE)
+        }
+        found, after = await self._pages(cmds, [0])
+        rows: list[dict[str, Any]] = []
+        following: str | None = str(start)
+        while following is not None and f"p{following}" in cmds:
+            key = f"p{following}"
+            del cmds[key]
+            rows += _items(found.get(key))
+            following = ref(after.get(key))
+        return rows, following
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -1164,12 +1191,20 @@ class Bitrix24(CRM):
         if query:
             params["filter"] = {"%NAME": query}
         start = params["start"]
-        data = await lighter(
-            lambda select: self.call("crm.product.list", {**params, "select": select}),
-            params["select"],
-            "DESCRIPTION",
-        )
-        page = _items(data.get("result"))
+        page: list[dict[str, Any]] | None = None
+        following: str | None = None
+        if limit >= 2 * PAGE and not self._products_alone:
+            try:
+                page, following = await self._product_pages(params, start, min(limit // PAGE, LISTS))
+            except (CrmUnavailable, CrmUnsupported):  # the long texts of 200 products may be too much at once
+                self._products_alone = True
+        if page is None:
+            data = await lighter(
+                lambda select: self.call("crm.product.list", {**params, "select": select}),
+                params["select"],
+                "DESCRIPTION",
+            )
+            page, following = _items(data.get("result")), ref(data.get("next"))
         rows = page[:limit]
         measures = await self._measure_names() if any(r.get("MEASURE") for r in rows) else {}
         sections = await self._section_names() if any(r.get("SECTION_ID") for r in rows) else {}
@@ -1198,7 +1233,7 @@ class Bitrix24(CRM):
         # Bitrix24 pages by 50 from any offset: a smaller limit continues right after the last row
         if len(page) > limit:
             return Page(items, str(start + limit))
-        return Page(items, ref(data.get("next")))
+        return Page(items, following)
 
     # --- deals ---
 

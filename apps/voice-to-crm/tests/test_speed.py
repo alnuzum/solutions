@@ -109,7 +109,7 @@ async def test_a_note_takes_a_few_requests_from_the_portal() -> None:
     async with Bitrix24(HOOK, rate=1000, transport=portal) as crm:
         catalog = await read_catalog(crm)
         assert len(catalog.items) == 200 and catalog.has_stock
-        assert len(portal.asked) <= 11
+        assert len(portal.asked) <= 5  # products, units, sections, which catalog, stock
         portal.asked.clear()
         result = await note(crm, catalog, NAMES)
         assert result.deal_id == "12" and result.deal and result.deal["contact"] == "Дилшод Расулов"
@@ -142,4 +142,4 @@ async def test_a_note_is_planned_in_seconds_at_the_rate_of_the_portal(
             catalog = catalog or await read_catalog(crm)
             assert (await note(crm, catalog, NAMES, thinks)).deal_id == "12"
             took.append(round(clock.now - start, 1))
-    assert took[0] <= 6.5 and max(took[1:]) <= 5, took  # one note right after another
+    assert took[0] <= 6 and max(took[1:]) <= 5, took  # one note right after another
