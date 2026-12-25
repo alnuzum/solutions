@@ -193,7 +193,8 @@ forge it: an antidetect browser changes it on every request, and the device limi
 - Every request to the REST of a Bitrix24 portal leaves its outline for 7 days (`bitrix24_requests`: time, portal,
   method, status, error code, duration), as the Bitrix24 Market asks; never a token, a parameter or a value.
 - A refresh token is spent once even with many workers: a process lock plus a row lock in Postgres.
-- Addresses typed in by users: a Bitrix24 webhook must be https on a cloud Bitrix24 portal; an Odoo
+- Addresses typed in by users: a Bitrix24 portal, cloud or self-hosted, must be https on
+  port 443 at a public name with a valid certificate; an Odoo
   address must be https on port 443 and resolve only to public addresses, checked again on every
   connection (DNS rebinding); amoCRM, Kommo and Zoho hosts come from their own domain lists.
 - `/connections` needs `Authorization: Bearer $ADMIN_TOKEN`; without `ADMIN_TOKEN` it refuses everyone.

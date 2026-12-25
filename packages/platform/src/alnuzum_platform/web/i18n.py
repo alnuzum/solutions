@@ -82,8 +82,10 @@ _T: dict[str, tuple[str, str]] = {
         "product stock. The address holds a key: we keep it encrypted and never show it again.",
     ),
     "bitrix24_hint": (
-        "Вебхуки работают на платных тарифах Битрикс24 с подпиской «Маркетплейс».",
-        "Webhooks work on paid Bitrix24 plans with the Market subscription.",
+        "Облачному Битрикс24 нужен платный тариф с подпиской «Маркетплейс». Коробочный подойдёт, если он "
+        "доступен из интернета по https:// (порт 443) с действительным сертификатом.",
+        "A cloud Bitrix24 needs a paid plan with the Market subscription. A self-hosted one will do if it is "
+        "reachable from the internet over https:// (port 443) with a valid certificate.",
     ),
     "webhook": ("Адрес вебхука", "Webhook address"),
     "odoo_text": (

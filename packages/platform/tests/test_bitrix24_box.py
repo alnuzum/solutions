@@ -369,3 +369,16 @@ async def test_the_webhook_form_says_what_the_owner_can_fix(
     assert form.status_code == 400 and words in form.text and KEY not in form.text
     cloud = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{A}/rest/1/{KEY}/"})
     assert "Не удалось связаться с CRM" in cloud.text
+
+
+@pytest.mark.parametrize(
+    ("path", "words"),
+    [
+        ("/ru/support", "с коробочным, если он доступен из интернета"),
+        ("/en/support", "a self-hosted one that is reachable from the internet"),
+        ("/ru/connect/bitrix24", "Коробочный подойдёт, если он доступен из интернета"),
+        ("/en/connect/bitrix24", "A self-hosted one will do if it is reachable"),
+    ],
+)
+async def test_the_pages_say_which_portals_work(app: FastAPI, path: str, words: str) -> None:  # noqa: F811
+    assert words in (await hook(app).get(path)).text
