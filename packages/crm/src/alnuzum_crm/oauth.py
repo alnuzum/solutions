@@ -307,7 +307,8 @@ async def bitrix24_refresh(
         data = resp.json()
     except ValueError:
         data = None
-    # a foreign client or a dead token: 200 {"error": "wrong_client"}, 400 {"error": "invalid_grant"}
+    # seen live (2026-12), 400 each time: "invalid_grant" for a refresh token that works no more,
+    # "wrong_client" and "invalid_client" for our own id and secret, whatever the token
     if not isinstance(data, dict) or not data.get("access_token") or not data.get("refresh_token"):
         code = str(data.get("error", ""))[:40] if isinstance(data, dict) else ""
         raise CrmAuthError(

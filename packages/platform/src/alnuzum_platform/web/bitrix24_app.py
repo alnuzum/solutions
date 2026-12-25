@@ -63,8 +63,14 @@ from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavai
 from alnuzum_crm.netguard import BlockedAddress
 from alnuzum_crm.oauth import BAD_PORTAL_ADDRESS, Bitrix24Grant
 from alnuzum_crm.types import CrmKind
-from alnuzum_platform.store import ConnectionDisabled, ConnectionNotFound, ConnectionRef, ConnectionStore
-from alnuzum_platform.web.connectors import Connectors, portal_trouble
+from alnuzum_platform.store import (
+    ConnectionDisabled,
+    ConnectionInfo,
+    ConnectionNotFound,
+    ConnectionRef,
+    ConnectionStore,
+)
+from alnuzum_platform.web.connectors import Connectors, DeadKey, portal_trouble
 from alnuzum_platform.web.i18n import texts
 from alnuzum_platform.web.routes import HOOK_BODY_LIMIT, HookRefused, PageError, portal_solutions, redirect
 from alnuzum_platform.web.security import RateLimiter, Sessions
@@ -142,8 +148,9 @@ ASK_TIME = 120.0
 INSTALL_TIME = 300.0
 # an address a page can be framed by, whatever is wrong with it: http, a port, a name inside a network
 ANCESTOR = re.compile(r"https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?")
-# with how many keys of its connections a portal is asked whether the application is there
-KEYS_ASKED = 5
+# with how many keys of its connections a portal is asked whether the application is there, and how many are
+# tried at the token server to find them among dead ones
+KEYS_ASKED, KEYS_TRIED = 5, 100
 
 
 def _host_or_none(domain: str) -> str | None:
@@ -158,10 +165,9 @@ def portal_lang(value: str | None) -> str:
 
 
 def note_other(named: str, member_id: str) -> None:
-    """A request that names another portal than its token is of; the beginnings alone."""
+    """A request that names another portal than its token is of. Not which one: that is the sender's text."""
     if named and named != member_id:
-        shown = re.sub(r"[^0-9A-Za-z]", "?", named[:6])
-        log.info("bitrix24: the request names portal %s..., its token is of %s...", shown, member_id[:6])
+        log.info("bitrix24: the request names another portal than %s..., whose its token is", member_id[:6])
 
 
 async def installed_soon(store: ConnectionStore, member_id: str) -> str | None:
@@ -188,18 +194,36 @@ class Answer(Enum):
 async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_id: str) -> Answer:
     """Ask the portal whether our application is installed there, with the keys of the connections it made. A
     dead key proves nothing (it dies with its employee too), so the next one is tried. A portal that takes
-    longer than ``ASK_TIME`` has not answered: others wait behind it."""
-    keys = await store.portal_keys(member_id, KEYS_ASKED)
+    longer than ``ASK_TIME`` has not answered: others wait behind it.
+
+    The address of a self-hosted portal is believed only when every key it has is dead. One that lives, or
+    that nobody could say anything of, may be the key of a portal that is somewhere else by now."""
+    keys = await store.portal_keys(member_id, KEYS_TRIED)
+    dead: list[tuple[ConnectionInfo, Mapping[str, str]]] = []
+    unclear = 0
     try:
         async with asyncio.timeout(ASK_TIME):
             for info, secrets in keys:
-                if secrets is None:
-                    continue  # a key we cannot open is still a key: not a proof of anything
+                there = None  # a key we cannot open is still a key: not a proof of anything
+                if secrets is not None:
+                    portal = await store.installed(member_id) or info.endpoint
+                    try:
+                        there = await connectors.bitrix24_installed(info, secrets, store, portal)
+                    except (ConnectionDisabled, ConnectionNotFound):
+                        continue  # disconnected or erased a moment ago
+                    except DeadKey:
+                        dead.append((info, secrets))
+                        continue
+                if there is not None:
+                    return Answer.YES if there else Answer.NO
+                unclear += 1
+                if unclear == KEYS_ASKED:
+                    break
+            if unclear or len(keys) == KEYS_TRIED:
+                return Answer.UNCLEAR
+            for info, key in dead[:KEYS_ASKED]:
                 portal = await store.installed(member_id) or info.endpoint
-                try:
-                    there = await connectors.bitrix24_installed(info, secrets, store, portal)
-                except (ConnectionDisabled, ConnectionNotFound):
-                    continue  # disconnected or erased a moment ago
+                there = await connectors.bitrix24_answers(portal, key)
                 if there is not None:
                     return Answer.YES if there else Answer.NO
     except (CrmUnavailable, CrmRateLimited, TimeoutError):

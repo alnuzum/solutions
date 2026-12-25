@@ -88,9 +88,11 @@ class B24Net(Net):
             q = request.url.params
             if any(q.get("refresh_token", "").endswith(portal) for portal in self.away):
                 return self.server_away
+            if q.get("client_id") != CLIENT_ID or q.get("client_secret") != CLIENT_SECRET:
+                return httpx.Response(400, json={"error": "wrong_client"})
             found = self.grants.pop(q.get("refresh_token", ""), None)
-            if q.get("client_id") != CLIENT_ID or q.get("client_secret") != CLIENT_SECRET or found is None:
-                return httpx.Response(200, json={"error": "wrong_client"})
+            if found is None:
+                return httpx.Response(400, json={"error": "invalid_grant"})
             portal, user = found
             nxt = self.issue(portal, user)
             self.access.append(f"AT-{nxt}")
@@ -1766,8 +1768,8 @@ async def test_a_portal_that_names_another_member_id_works_as_itself_and_touches
     assert (await of_portal(engine, MEMBER[B]))[:2] == ([], [])
     assert await of_portal(engine, MEMBER[A]) == victim
     assert not [r for r in net.requests[asked:] if r.url.host == A]  # nor was it asked anything
-    said = [r.getMessage() for r in caplog.records if "names portal" in r.getMessage()]
-    assert len(said) == 6 and not any(MEMBER[A] in x or MEMBER[B] in x for x in said)
+    said = [r.getMessage() for r in caplog.records if "names another portal" in r.getMessage()]
+    assert len(said) == 6 and not any(MEMBER[A][:6] in x or MEMBER[B] in x for x in said)
 
 
 @pytest.mark.usefixtures("no_rules")

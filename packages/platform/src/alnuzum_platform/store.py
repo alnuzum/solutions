@@ -758,15 +758,15 @@ class ConnectionStore:
         """The portal has no application any more: all that is kept for it goes (the Market's terms: all data
         once the product is no longer used) and the installation is forgotten. ``standing`` and ``before``:
         the installation the portal was asked about and when. If the portal has installed or updated the
-        application since, None and nothing changes; a connection opened since stays for the installation
-        whose event is still on its way.
+        application since, or is at another address by now, None and nothing changes; a connection opened
+        since stays for the installation whose event is still on its way.
 
         Not ``proven``: nobody could ask the portal. The connections go all the same, the installation stays
         and is marked: without it the application would not open in a portal that still has it."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
-            if (None if row is None else (row.app_token_hash, row.installed_at)) != (
-                None if standing is None else (standing.app_token_hash, standing.at)
+            if (None if row is None else (row.app_token_hash, row.installed_at, row.portal)) != (
+                None if standing is None else (standing.app_token_hash, standing.at, standing.portal)
             ):
                 return None
             if row is not None and proven:

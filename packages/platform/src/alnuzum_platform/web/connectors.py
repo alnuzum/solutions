@@ -78,12 +78,17 @@ ZOHO_SCOPES = "ZohoCRM.modules.ALL,ZohoCRM.settings.ALL,ZohoCRM.org.READ,ZohoCRM
 AMO_NAME = "Al-Nuzum"
 AMO_DESCRIPTION = "Открытые решения Al-Nuzum: запись сделок, контактов и задач из ваших документов"
 QUICK = RetryPolicy(max_retries=1, backoff=0.5)
-#: the token server gave tokens of a portal with another ``member_id``
-OTHER_PORTAL = "OTHER_PORTAL"
+#: the token server's word for a refresh token that works no more
+DEAD_KEY = "invalid_grant"
 #: the rights our Bitrix24 application asks for: deals, contacts, companies, to-dos and the timeline (crm),
 #: products with stock (catalog), names of the users who lead deals (user_brief)
 BITRIX24_SCOPES = ("crm", "catalog", "user_brief")
 BITRIX24_EVENTS = "/hooks/bitrix24/events"
+
+
+class DeadKey(Exception):
+    """The token server takes this key of a self-hosted portal no more. A key dies with its employee too, so
+    this says nothing of the portal: another key may still live."""
 
 
 class LinkError(Exception):
@@ -326,8 +331,9 @@ class Connectors:
         In the cloud the vendor answers for every name. The name of a self-hosted portal may lapse and be
         bought by anybody, so there the token server is asked first: it names the present address, and the
         question goes there. A refresh token may be single-use, so every exchange keeps the new one in the
-        store: a key we have used up ourselves must not look like a dead one, whose old address would be
-        believed."""
+        store: a key we have used up ourselves must not look like a dead one. Of a dead one, and of no other
+        refusal, DeadKey is raised: whether to believe the address is for whoever has asked with every key
+        (``bitrix24_answers``)."""
         old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
         member = secrets["member_id"]
         answer = None
@@ -348,14 +354,20 @@ class Connectors:
             except CrmError as exc:
                 if application_gone(exc):
                     return False
-                if exc.code == OTHER_PORTAL or is_cloud(portal):
-                    return None
-                return await self._bitrix24_ask(portal, old)  # a dead key: only the address is left to ask
+                if exc.code != DEAD_KEY or is_cloud(portal):
+                    return None  # too many requests, a page of maintenance, our own keys refused
+                raise DeadKey from None
         except PortalMoved as moved:
             if moved.portal is None:
                 return None  # the key lives, the portal is where we cannot ask
             portal, fresh = moved.portal, moved.tokens
         return await self._bitrix24_ask(portal, StaticToken(fresh.access_token, crm=CrmKind.BITRIX24.value))
+
+    async def bitrix24_answers(self, portal: str, secrets: Mapping[str, str]) -> bool | None:
+        """The same in the words of whoever answers at this address, asked with the key as it is."""
+        return await self._bitrix24_ask(
+            portal, StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
+        )
 
     async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
         try:
@@ -475,18 +487,16 @@ class Connectors:
         return store.token_source(info.id, self._bitrix24_refresher(secrets["member_id"], info.endpoint))
 
     def _bitrix24_refresher(self, member: str, portal: str) -> Refresher:
-        """An exchange at the token server for a portal thought to be at this address."""
-        other = CrmAuthError(
-            "the token server named another portal", crm="bitrix24", status=401, code=OTHER_PORTAL
-        )
+        """An exchange at the token server for a portal thought to be at this address. Tokens of another
+        portal (one registered anew) are kept as well and sent nowhere: the key is not dead."""
 
         async def refresher(current: TokenSet) -> TokenSet:
             try:
                 grant = await self.bitrix24_grant(current.refresh_token)
             except PortalMoved as moved:
-                raise (moved if moved.member_id == member else other) from None
+                raise PortalMoved(moved.tokens, member, None) from None
             if grant.member_id != member:
-                raise other
+                raise PortalMoved(grant.tokens, member, None)
             if grant.portal != portal:
                 raise PortalMoved(grant.tokens, member, grant.portal)
             return grant.tokens

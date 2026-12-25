@@ -366,6 +366,179 @@ async def test_a_portal_at_an_address_we_cannot_ask_is_not_erased(
         assert await connections(engine) == [(BOX, MEMBER[BOX], "reauth_required")]
 
 
+# --- several people of one portal: whose key is asked first must not matter ---
+
+
+def gone_from_the_old_address(request: httpx.Request) -> httpx.Response:
+    if request.url.host == BOX:
+        return httpx.Response(401, json={"error": "APPLICATION_NOT_FOUND"})
+    return httpx.Response(200, json={"result": {"INSTALLED": True}})
+
+
+async def staff(app: FastAPI, net: B24Net, engine: AsyncEngine, n: int, *, alive: str) -> None:  # noqa: F811
+    """``n`` employees with the application open at BOX. All keys but one are dead, and the one that lives is
+    the last to be asked."""
+    await install(app, net, BOX)
+    for user in range(1, n + 1):
+        await open_app(frame(app), net, BOX, user=str(user))
+    await opened_last(engine, alive)
+    net.grants = {t: g for t, g in net.grants.items() if g[1] == alive}
+
+
+async def opened_last(engine: AsyncEngine, user: str) -> None:
+    """This employee opened the application a day before the others."""
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE crm_connections SET meta = jsonb_set(meta, '{opened}', to_jsonb(cast(:at AS int)))"
+                " WHERE meta->>'user' = :user"
+            ),
+            {"at": int(datetime.now(UTC).timestamp()) - 86400, "user": user},
+        )
+
+
+def move(net: B24Net) -> None:  # noqa: F811
+    net.grants = {t: (NEW, user) for t, (_, user) in net.grants.items()}
+    net.portal_says = gone_from_the_old_address
+
+
+@pytest.mark.parametrize("people", [2, 8])
+@pytest.mark.parametrize("how", ["removal", "round", "round, keys an hour old"])
+async def test_a_dead_key_does_not_speak_for_a_portal_another_key_of_which_lives(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    how: str,
+    people: int,
+) -> None:
+    """The portal has moved, its old name says that the application is not there. The keys of dismissed people
+    are dead; the one that lives knows the new address, however many come before it."""
+    await staff(app, net, engine, people, alive="1")
+    move(net)
+    if how == "removal":
+        await uninstall(app, BOX)
+    if "hour" in how:
+        await an_hour_later(app)
+    await sweep(app.state.store, app.state.connectors)
+    assert len(await connections(engine)) == people
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(NEW,)]
+
+
+async def test_a_living_key_of_a_portal_we_cannot_ask_outweighs_the_dead_ones(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await staff(app, net, engine, 2, alive="1")
+    net.endpoint[BOX] = f"http://{BOX}/rest/"
+    net.portal_says = gone_from_the_old_address
+    await an_hour_later(app)
+    for _ in range(3):
+        await sweep(app.state.store, app.state.connectors)
+        assert len(await connections(engine)) == 2
+
+
+async def test_more_dead_keys_than_are_tried_prove_nothing(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bitrix24_app, "KEYS_TRIED", 3)
+    await staff(app, net, engine, 4, alive="1")
+    move(net)
+    await uninstall(app, BOX)
+    assert len(await connections(engine)) == 4
+
+
+async def test_a_removal_is_found_when_every_key_of_a_self_hosted_portal_is_dead(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await staff(app, net, engine, 8, alive="1")
+    await removed(app, net, BOX)
+    assert await connections(engine) == []
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(429, json={"error": "QUERY_LIMIT_EXCEEDED"}),
+        httpx.Response(403, text="<html>Forbidden</html>"),
+        httpx.Response(200, text="<html>maintenance</html>"),
+        httpx.Response(400, json={"error": "wrong_client"}),
+        httpx.Response(400, json={"error": "invalid_client"}),
+        httpx.Response(503),
+    ],
+    ids=["too many requests", "forbidden", "maintenance", "our id refused", "our secret refused", "down"],
+)
+async def test_a_refusal_that_is_not_of_the_key_does_not_make_it_a_dead_one(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    answer: httpx.Response,
+) -> None:
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    move(net)
+    net.server_says = lambda request: answer
+    await uninstall(app, BOX)
+    assert len(await connections(engine)) == 1
+    net.server_says = None
+    await sweep(app.state.store, app.state.connectors)
+    assert len(await connections(engine)) == 1
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(NEW,)]
+
+
+async def test_a_key_of_a_portal_registered_anew_is_kept_and_not_called_dead(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """The token server names another ``member_id`` for it. Thrown away, the key would look dead in the next
+    round, and the old address would be believed."""
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    net.grants = {t: (EVIL, user) for t, (_, user) in net.grants.items()}
+    net.portal_says = gone_from_the_old_address
+    await an_hour_later(app)
+    for _ in range(3):
+        await sweep(app.state.store, app.state.connectors)
+        assert await connections(engine) == [(BOX, MEMBER[BOX], "reauth_required")]
+    assert not sent_to(net, EVIL)
+
+
+async def test_the_word_of_an_address_the_portal_left_meanwhile_does_not_count(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """Every key is dead, and the old address is slow to answer. Somebody opens the application at the new one
+    before it says that there is none."""
+    await staff(app, net, engine, 1, alive="nobody")
+    asked, go = asyncio.Event(), asyncio.Event()
+
+    async def slowly(request: httpx.Request) -> httpx.Response:
+        asked.set()
+        await go.wait()
+        return gone_from_the_old_address(request)
+
+    def says(request: httpx.Request) -> Any:
+        return slowly(request) if request.url.host == BOX else gone_from_the_old_address(request)
+
+    net.portal_says = says
+    event = asyncio.create_task(uninstall(app, BOX))
+    async with asyncio.timeout(10):
+        await asked.wait()
+        assert (await open_app(frame(app), net, NEW, user="2")).status_code == 200
+        go.set()
+        await event
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(NEW,)]
+    assert (await open_app(frame(app), net, NEW, user="2")).status_code == 200
+
+
 @pytest.mark.parametrize("known", [False, True], ids=["old keys refused", "old keys name the new portal"])
 async def test_a_portal_registered_anew_at_the_same_address_is_another_portal(
     app: FastAPI,  # noqa: F811
