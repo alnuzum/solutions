@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm.errors import CrmAuthError, CrmUnavailable
 from alnuzum_crm.types import CrmKind
-from alnuzum_orders import intake
+from alnuzum_orders import catalog, intake
 from alnuzum_orders.demo_catalog import DEMO_CATALOG
 from alnuzum_orders.pricing import money
 from alnuzum_orders.web import MAX_BODY, link_css
@@ -247,6 +247,19 @@ async def test_catalog_errors_and_a_failed_write(make: Any, engine: AsyncEngine)
     assert (await b.order("demo:amocrm", sample="order-ru.xlsx")).status_code == 409
     # both attempts are counted
     assert len(await rows(engine, "SELECT 1 FROM orders_runs WHERE status = 'rejected'")) == 2
+
+
+async def test_a_catalog_too_large_is_refused_in_words_that_say_what_to_do(
+    make: Any, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(catalog, "MAX_WEIGHT", 10_000)  # the demo catalog takes more
+    h = await make()
+    for lang, words in (("ru", "Каталог CRM слишком большой"), ("en", "The CRM catalog is too large")):
+        page = await Browser(h.app).order(sample="order-ru.xlsx", lang=lang)
+        assert page.status_code == 409 and words in page.text
+    assert [tuple(r) for r in await rows(engine, "SELECT status, error FROM orders_runs")] == [
+        ("rejected", "e_catalog_too_large")
+    ] * 2
 
 
 async def test_own_crm_refusing_the_keys_turns_the_connection_to_reconnect(

@@ -602,6 +602,27 @@ async def test_the_catalog_is_searched_outside_the_event_loop(
     assert len(where) == 2 and threading.main_thread() not in where
 
 
+async def test_a_note_goes_without_a_catalog_that_is_too_large(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the products are left out, and the person reads why; a note that names none reads as always."""
+    from alnuzum_orders import catalog
+
+    monkeypatch.setattr(catalog, "MAX_WEIGHT", 10_000)  # the demo catalog takes more
+    h: Harness = await make(_two_products_stage_task(), intent(stage={"id": "1:20", "phrases": [1]}))
+    await _pick_demo(h, 563)
+    await h.update(
+        message(563, 1, text="По Ромашке на переговоры, 20 автоматов C16, 50 метров NYM, позвонить.")
+    )
+    plan = h.tg.texts()[-1]
+    assert "Переговоры" in plan and plan.count("каталог CRM слишком большой") == 1
+    await h.update(callback(563, 2, next(d for _, d in h.tg.buttons() if d.startswith("w:"))))
+    assert [k for k, _ in h.crm.writes] == ["update", "task", "note"]
+    await h.update(message(563, 3, text="По сделке Ромашка переведи на переговоры."))
+    plan = h.tg.texts()[-1]
+    assert "Переговоры" in plan and "каталог" not in plan
+
+
 async def test_a_retry_after_a_partial_write_writes_each_step_once(make: Any, engine: Any) -> None:
     from alnuzum_crm.errors import CrmRateLimited
 

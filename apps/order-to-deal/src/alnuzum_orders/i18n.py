@@ -241,6 +241,12 @@ _T: dict[str, tuple[str, str]] = {
     "e_too_long": ("Документ слишком длинный для одной заявки.", "The document is too long for one order."),
     "e_no_lines": ("В документе не нашлось ни одной позиции.", "No order lines were found in the document."),
     "e_catalog": ("Не удалось прочитать каталог CRM.", "The CRM catalog could not be read."),
+    "e_catalog_too_large": (
+        "Каталог CRM слишком большой: читаем до 5000 товаров с названиями и синонимами обычной длины. Сократите "
+        "названия или строку «Синонимы» в описаниях товаров.",
+        "The CRM catalog is too large: up to 5000 products with names and synonyms of ordinary length are read. "
+        "Shorten the names or the «Synonyms» line in the descriptions of the products.",
+    ),
     "e_catalog_empty": ("В каталоге CRM нет товаров.", "The CRM catalog has no products."),
     "e_demo_off": ("Демо этой CRM сейчас недоступно.", "The demo of this CRM is not available now."),
     "e_reconnect": ("Подключение требует входа заново.", "The connection needs signing in again."),

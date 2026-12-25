@@ -13,8 +13,8 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alnuzum_crm.amocrm import ACCOUNT_LIMIT
-from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
-from alnuzum_orders.catalog import Catalog, CatalogCache, read_catalog
+from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable, CrmValidationError
+from alnuzum_orders.catalog import TOO_LARGE, Catalog, CatalogCache, read_catalog
 from alnuzum_orders.demo_catalog import PREFIX
 from alnuzum_orders.model import Gate, ModelError, Usage
 from alnuzum_orders.store import DEMO_OWNER
@@ -253,7 +253,14 @@ class Voice:
             if not parts:
                 raise VoiceError("e_no_speech" if source == "voice" else "e_empty")
             st = self.connections(app)
-            catalog = await self.catalog(kit, st, info, demo)
+            catalog: Catalog | str
+            try:
+                catalog = await self.catalog(kit, st, info, demo)
+            except CrmValidationError as exc:
+                if exc.code != TOO_LARGE:
+                    raise
+                log.info("voice run %s goes without a catalog: %s", run_id, exc.code)
+                catalog = exc.code
             async with kit.connectors.adapter(info, await st.secrets(info.id), st) as crm:
                 result = await analyze(
                     phrases=parts,

@@ -69,6 +69,8 @@ RU = {
     "r_price": "сумма или цена ноль и ниже не ставится",
     "r_stage": "такой стадии в этой CRM нет",
     "r_other": "такого изменения нет в списке разрешённых",
+    "r_catalog_too_large": "товары не добавлены: каталог CRM слишком большой. Читаем до 5000 товаров с названиями и "
+    "синонимами обычной длины, сократите названия или строку «Синонимы» в описаниях товаров",
     "t_call": "Позвонить клиенту",
     "t_meeting": "Встреча с клиентом",
     "t_offer": "Отправить коммерческое предложение",
@@ -199,6 +201,8 @@ EN = {
     "r_price": "a sum or a price of zero or less is not set",
     "r_stage": "this CRM has no such stage",
     "r_other": "this change is not among the allowed ones",
+    "r_catalog_too_large": "products are not added: the CRM catalog is too large. Up to 5000 products with names and "
+    "synonyms of ordinary length are read; shorten the names or the «Synonyms» line in their descriptions",
     "t_call": "Call the client",
     "t_meeting": "Meeting with the client",
     "t_offer": "Send the commercial offer",

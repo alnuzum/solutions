@@ -253,13 +253,15 @@ async def analyze(
     language: str | None,
     source: str,
     crm: CRM,
-    catalog: Catalog,
+    catalog: Catalog | str,
     reader: VoiceReader,
     gate: Gate,
     demo: bool,
     today: date | None = None,
     usage: dict[str, Any] | None = None,
 ) -> Result:
+    """``catalog``: the CRM's own, or the code of why it was not read. Without it everything but the products
+    is planned, and the person reads why they are not."""
     today = today or datetime.now(TZ).date()
     stages = await crm.stages()
     intent: Intent = await reader.intent(phrases, [(s.id, s.name) for s in stages], today, gate)
@@ -281,6 +283,10 @@ async def analyze(
         changes.append(ch)
     questions: list[tuple[Change, Any, list[CatalogItem]]] = []
     for ask in intent.products:
+        if isinstance(catalog, str):  # said once for all of them
+            named = sorted({n for p in intent.products for n in p.phrases})
+            changes.append(Change("refused", named, state="off", what=catalog))
+            break
         verdict = await asyncio.to_thread(decide, ask.name, None, ask.name, catalog)
         cands = [s.item for s in verdict.candidates]
         ch = _product_change(ask, verdict.item, cands)
