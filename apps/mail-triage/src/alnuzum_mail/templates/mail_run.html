@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "lacks.html" import lacks %}
 {% block title %}{{ t.m_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/orders/orders.css"><link rel="stylesheet" href="/static/contracts/contracts.css"><link rel="stylesheet" href="/static/mail/mail.css">{% endblock %}
 {% macro runs(items) %}{% for text, key in items %}{% if key %}<mark data-f="{{ key }}">{{ text }}</mark>{% else %}{{ text }}{% endif %}{% endfor %}{% endmacro %}
@@ -15,6 +16,7 @@
   </div>
 </div>
 {% if notice and t.get('n_' ~ notice) %}<p class="err{% if notice in ('written', 'found', 'looked', 'closed') %} good{% endif %}" role="status"><svg class="ic" aria-hidden="true"><use href="#{{ 'i-check' if notice in ('written', 'found', 'looked', 'closed') else 'i-warn' }}"/></svg>{{ t['n_' ~ notice] }}</p>{% endif %}
+{% if run.status == 'failed' %}{{ lacks(t, run.error) }}{% endif %}
 
 {% if run.status == 'written' %}
 <section class="card done">

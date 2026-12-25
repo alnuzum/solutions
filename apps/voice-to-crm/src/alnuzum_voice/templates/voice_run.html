@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "lacks.html" import lacks %}
 {% block title %}{{ t.v_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/orders/orders.css"><link rel="stylesheet" href="/static/voice/voice.css"><link rel="stylesheet" href="/voice/link.css">{% endblock %}
 {% macro num(v) %}{% set d = v|float %}{{ ("{:,.2f}".format(d)).replace(",", " ").removesuffix(".00") }}{% endmacro %}
@@ -11,6 +12,7 @@
   <p>{{ crm_name }}{% if run.demo %} ({{ t.v_demo|lower }}){% endif %} · {{ t.v_cost.format(usd=(r.usage.usd|float)|round(4)) }}</p></div>
 </div>
 {% if notice and t.get('n_' ~ notice) %}<p class="err{% if notice in ('written', 'saved') %} good{% endif %}" role="status"><svg class="ic" aria-hidden="true"><use href="#{{ 'i-check' if notice in ('written', 'saved') else 'i-warn' }}"/></svg>{{ t['n_' ~ notice].format(crm=crm_name, done=run.steps|length, total=steps_total) }}</p>{% endif %}
+{% if run.status == 'failed' %}{{ lacks(t, run.error) }}{% endif %}
 {% if run.status == 'cancelled' %}<p class="err" role="status">{{ t.v_cancelled }}</p>{% endif %}
 
 {% if run.status == 'written' and run.readback %}

@@ -47,7 +47,12 @@ def box(
                 failed[key] = NO_METHOD
             else:
                 done[key] = one(name, {k: v[0] for k, v in parse_qs(query).items()})
-        parts = {"result": done or [], "result_error": failed or [], "result_total": [], "result_next": []}
+        parts: dict[str, Any] = {
+            "result": done or [],
+            "result_error": failed or [],
+            "result_total": [],
+            "result_next": [],
+        }
         return httpx.Response(200, json={"result": parts | {"result_time": []}, "time": {}})
 
     retry = RetryPolicy(max_retries=0)

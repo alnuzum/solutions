@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm.http import BAD_CERTIFICATE
+from alnuzum_crm.testing import NO_METHOD
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform import api
 from alnuzum_platform.api import sweep
@@ -382,3 +383,27 @@ async def test_the_webhook_form_says_what_the_owner_can_fix(
 )
 async def test_the_pages_say_which_portals_work(app: FastAPI, path: str, words: str) -> None:  # noqa: F811
     assert words in (await hook(app).get(path)).text
+
+
+async def test_a_check_that_meets_a_missing_method_says_what_to_update(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+) -> None:
+    b = Browser(app)
+    page = f"/ru/connections/{await b.connect_bitrix24(f'https://{BOX}/rest/1/{KEY}/')}"
+
+    def old(request: httpx.Request) -> httpx.Response:
+        if "crm.currency" in request.url.path:
+            return httpx.Response(200, json={"result": "RUB"})
+        return httpx.Response(404, json=NO_METHOD)
+
+    net.portal_says = old
+    done = await b.post(f"{page}/check")
+    said = (await b.http.get(done.headers["location"])).text
+    assert 'data-lacks="crm.deal.add"' in said and "Обновите на портале платформу и модуль CRM" in said
+    assert "не записано: на портале нет метода crm.deal.add" in said and "lacks:" not in said
+    # the code comes in the address: another one shows as before, and nothing but a method passes for one
+    other = (await b.http.get(f"{page}?n=rejected&code=ERROR_CORE")).text
+    assert "CRM отказала в записи (ERROR_CORE)" in other and "data-lacks" not in other
+    odd = (await b.http.get(f"{page}?n=rejected&code=lacks:<b>x")).text
+    assert "data-lacks" not in odd and "lacks:&lt;b&gt;x" in odd

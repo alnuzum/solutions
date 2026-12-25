@@ -452,8 +452,13 @@ async def test_without_the_method_of_tasks_the_client_task_names_it(make: Any, e
         ("failed", "lacks:crm.activity.todo.add")
     ]
     assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    page = (await b.http.get(f"/ru/winback/{scan}/{n}?n=failed")).text
+    assert 'data-lacks="crm.activity.todo.add"' in page
+    assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
+    assert "lacks:" not in page and "CrmUnsupported" not in page
     h.demo.add_client_task = add_client_task
     assert notice(await b.task(scan, n)) == "task_set"
+    assert "data-lacks" not in (await b.http.get(f"/ru/winback/{scan}/{n}")).text
 
 
 async def test_a_scan_of_a_portal_without_a_method_names_it(make: Any, engine: AsyncEngine) -> None:
@@ -464,7 +469,8 @@ async def test_a_scan_of_a_portal_without_a_method_names_it(make: Any, engine: A
 
     h.demo.recent_purchases = old_portal
     resp = await Browser(h.app).scan()
-    assert resp.status_code == 422
+    assert resp.status_code == 422 and 'data-lacks="crm.deal.list"' in resp.text
+    assert "Обновите на портале платформу и модуль CRM" in resp.text
     assert [(r.status, r.error) for r in await rows(engine, "SELECT status, error FROM winback_scans")] == [
         ("rejected", "lacks:crm.deal.list")
     ]

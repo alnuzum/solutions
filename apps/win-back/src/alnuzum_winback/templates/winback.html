@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "lacks.html" import lacks %}
 {% block title %}{{ t.w_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/orders/orders.css"><link rel="stylesheet" href="/static/winback/winback.css">{% endblock %}
 {% block body %}
@@ -9,6 +10,7 @@
   </div>
 </div>
 {% if error %}<p class="err" role="alert"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>{{ t[error] if error in t else t.e_crm_failed }}</p>{% endif %}
+{% if error %}{{ lacks(t, error.removeprefix('e_crm_')) }}{% endif %}
 <form class="ord wb-start" method="post" action="/{{ lang }}/winback">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <section class="card">

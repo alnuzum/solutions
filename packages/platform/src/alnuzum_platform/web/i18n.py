@@ -124,6 +124,30 @@ _T: dict[str, tuple[str, str]] = {
     "w_ok": ("тестовая сделка № {id}", "test deal #{id}"),
     "w_fail": ("не записано: {why}", "not written: {why}"),
     "w_pending": ("пишется…", "writing…"),
+    "w_lacks": ("на портале нет метода {method}", "the portal has no method {method}"),
+    # a Bitrix24 portal without a method: the module it comes with (alnuzum_crm.bitrix24.lacked)
+    "lacks_crm": (
+        "В этом Битрикс24 нет нужной функции модуля CRM. Обновите на портале платформу и модуль CRM "
+        "(администрирование, «Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the CRM module. Update the platform and the CRM module on the "
+        "portal (the platform update in its administrative section), then try again.",
+    ),
+    "lacks_catalog": (
+        "В этом Битрикс24 нет нужной функции модуля «Торговый каталог». Обновите на портале платформу и "
+        "этот модуль (администрирование, «Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the Trade catalog module. Update the platform and this module on "
+        "the portal (the platform update in its administrative section), then try again.",
+    ),
+    "lacks_rest": (
+        "В этом Битрикс24 нет нужной функции REST API. Обновите на портале платформу (администрирование, "
+        "«Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the REST API. Update the platform of the portal (the platform "
+        "update in its administrative section), then try again.",
+    ),
+    "lacks_method": (
+        "Администратору портала: нет метода {method}",
+        "For the administrator of the portal: no method {method}",
+    ),
     "disconnect": ("Отключить", "Disconnect"),
     "disconnect_text": (
         "Ключи будут стёрты у нас. Саму интеграцию в CRM можно удалить там: {where}.",

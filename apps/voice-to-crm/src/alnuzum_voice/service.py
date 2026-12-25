@@ -80,9 +80,11 @@ class VoiceSettings(BaseSettings):
 
 
 class VoiceError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, why: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        #: what the CRM answered (``crm_error``)
+        self.why = why
 
 
 @dataclass
@@ -276,8 +278,9 @@ class Voice:
             await vs.reject_run(run_id, exc.code)
             raise VoiceError(exc.code) from None
         except CrmError as exc:
-            await vs.reject_run(run_id, "crm:" + crm_error(exc))
-            raise VoiceError("e_crm") from None
+            why = crm_error(exc)
+            await vs.reject_run(run_id, "crm:" + why)
+            raise VoiceError("e_crm", why) from None
         except Exception:  # anything else must not leave the run "reading"; the person gets an answer
             log.exception("voice run %s not read", run_id)
             await vs.reject_run(run_id, "error")

@@ -548,6 +548,8 @@ class Bitrix24(CRM):
         # the webhook has no «catalog» scope (or the portal no product catalog): products are read
         # without stock, and the caller can tell the user which right to add
         self.stock_denied = False
+        # ... because the portal has no such methods: a module to update, not a right to add
+        self.stock_lacked = False
 
     def __repr__(self) -> str:
         return f"Bitrix24(host={self.host!r})"
@@ -1054,8 +1056,9 @@ class Bitrix24(CRM):
         if not self.stock_denied:
             try:
                 stock = await self._stock([r["ID"] for r in rows])
-            except (CrmPermissionError, CrmUnsupported):
+            except (CrmPermissionError, CrmUnsupported) as exc:
                 self.stock_denied = True
+                self.stock_lacked = lacked(exc.code) is not None
         items = tuple(
             Product(
                 id=r["ID"],

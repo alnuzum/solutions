@@ -875,6 +875,11 @@ async def test_without_the_method_of_tasks_one_deal_is_made_and_the_method_is_na
         ("failed", "lacks:crm.activity.todo.add")
     ]
     assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    page = (await b.http.get(f"/ru/mail/{run}?n=failed")).text
+    assert 'data-lacks="crm.activity.todo.add"' in page
+    assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
+    assert "lacks:" not in page and "CrmUnsupported" not in page
     h.crm.add_task = add_task  # type: ignore[method-assign]
     assert await b.write(run) == "written"
     assert kinds(h) == ["link", "deal", "note", "task"]
+    assert "data-lacks" not in (await b.http.get(f"/ru/mail/{run}")).text

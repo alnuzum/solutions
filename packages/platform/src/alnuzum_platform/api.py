@@ -26,7 +26,7 @@ from jinja2 import ChoiceLoader, FileSystemLoader
 from pydantic import BaseModel, Field
 from starlette.requests import Request as StarletteRequest
 
-from alnuzum_crm.bitrix24 import application_gone
+from alnuzum_crm.bitrix24 import application_gone, lacked
 from alnuzum_crm.errors import CrmAuthError, CrmError
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.config import Settings, get_settings
@@ -217,6 +217,7 @@ def create_app(
     )
     templates.env.globals["solutions"] = found
     templates.env.filters["pct"] = percent  # a share as a percent in the page's language
+    templates.env.filters["lacked"] = lacked  # the method a portal does not have, from a run's error
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

@@ -1,0 +1,2 @@
+{# Beside the text of a failure: the Bitrix24 portal has no such method, which module to update. Nothing for any other code. #}
+{% macro lacks(t, code) %}{% set miss = code|lacked %}{% if miss %}<p class="err" role="status" data-lacks="{{ miss.method }}"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg><span>{{ t['lacks_' ~ miss.module] }}<br><small>{{ t.lacks_method.format(method=miss.method) }}</small></span></p>{% endif %}{% endmacro %}

@@ -1112,8 +1112,37 @@ async def test_without_the_method_of_product_rows_the_lines_are_named_as_missing
     assert await rows(engine, "SELECT ok, error FROM crm_writes") == [
         (False, "lacks:crm.item.productrow.add")
     ]
+    said = h.tg.texts()[-1]
+    assert "Записано шагов: 1 из 5" in said and "нет метода crm.item.productrow.add" in said
+    assert "Обновите на портале платформу и модуль CRM" in said
     h.crm.add_lines = lines  # type: ignore[method-assign]
     await h.update(callback(611, 3, button))  # the portal is updated
     assert "Записано" in h.tg.texts()[-1]
     written = [v[1][0].name for k, v in h.crm.writes if k == "lines"]
     assert written == [AV16, NYM]
+
+
+async def test_the_voice_pages_say_which_module_of_the_portal_to_update(make: Any, engine: Any) -> None:
+    h: Harness = await make(*[intent(stage={"id": "1:20", "phrases": [1]})] * 2)
+    find = h.crm.find_deals
+
+    async def old_portal(*_a: Any, **_k: Any) -> Any:
+        return await bare_portal().stages()
+
+    async with h.client() as c:
+        token = csrf_of((await c.get("/en/voice")).text)
+        form = {"csrf": token, "target": "demo:bitrix24", "text": "По сделке Ромашка переведи на переговоры."}
+        h.crm.find_deals = old_portal  # type: ignore[method-assign]
+        unread = await c.post("/en/voice", data=form)
+        assert unread.status_code == 422 and 'data-lacks="crm.status.list"' in unread.text
+        assert "Update the platform and the CRM module on the portal" in unread.text
+        h.crm.find_deals = find  # type: ignore[method-assign]
+        run = (await c.post("/en/voice", data=form)).headers["location"]
+        h.crm.update_deal = old_portal  # type: ignore[method-assign]
+        failed = await c.post(run, data={"csrf": token, "action": "write"})
+        page = (await c.get(failed.headers["location"])).text
+        assert "no method crm.status.list" in page and "lacks:" not in page
+    assert await rows(engine, "SELECT status, error FROM voice_runs ORDER BY created_at") == [
+        ("rejected", "crm:lacks:crm.status.list"),
+        ("failed", "lacks:crm.status.list"),
+    ]

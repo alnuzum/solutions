@@ -129,7 +129,8 @@ class Catalog:
     items: tuple[CatalogItem, ...]
     currency: str | None
     has_stock: bool
-    # what the CRM would not give, for the user: "w_b24_catalog" (a Bitrix24 webhook without «catalog»)
+    # what the CRM would not give, for the user: "w_b24_catalog" (a Bitrix24 webhook without «catalog»),
+    # "w_b24_no_catalog" (a portal without the methods of that module)
     warning: str | None = None
 
     def by_id(self, item_id: str) -> CatalogItem | None:
@@ -158,6 +159,8 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
         cursor = page.next_cursor
     currency = next((i.currency for i in items if i.currency), None)
     warning = "w_b24_catalog" if getattr(crm, "stock_denied", False) else None
+    if warning and getattr(crm, "stock_lacked", False):
+        warning = "w_b24_no_catalog"
     return Catalog(tuple(items), currency, any(i.stock is not None for i in items), warning)
 
 

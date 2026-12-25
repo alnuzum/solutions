@@ -77,6 +77,10 @@ async def test_without_the_method_of_tasks_the_deal_is_written_once(make: Any, e
         ((status, error, steps),) = await rows(engine, "SELECT status, error, steps FROM orders_runs")
         assert (status, error) == ("failed", "lacks:crm.activity.todo.add")
         assert steps == ["deal", "note"]
+        page = (await b.http.get(resp.headers["location"])).text
+        assert 'data-lacks="crm.activity.todo.add"' in page and "lacks:" not in page
+        assert "Обновите на портале платформу и модуль CRM" in page
+        assert "нет метода crm.activity.todo.add" in page and "CRM не приняла запись" in page
     assert set(await rows(engine, "SELECT ok, error FROM crm_writes")) == {
         (False, "lacks:crm.activity.todo.add")
     }
@@ -85,6 +89,35 @@ async def test_without_the_method_of_tasks_the_deal_is_written_once(make: Any, e
     for method in ("crm.deal.add", "crm.timeline.comment.add", "crm.activity.todo.add"):
         assert portal.calls(method) == 1, method
     assert await rows(engine, "SELECT status, error FROM orders_runs") == [("written", None)]
+    assert "data-lacks" not in (await b.http.get(f"/ru/orders/{rid}")).text
+
+
+async def test_the_page_says_that_the_catalog_needs_an_update(make: Any) -> None:
+    """The catalog cannot be read at all; and products are there but the module with their stock is not."""
+    h = await make(choose_first(), choose_first())
+    products = h.crm.list_products
+    b = Browser(h.app)
+
+    async def no_products(**_: Any) -> Any:
+        return await bare_portal().list_products()
+
+    h.crm.list_products = no_products
+    page = await b.order(sample="order-ru.xlsx", lang="en")
+    assert page.status_code == 502 and "The CRM catalog could not be read." in page.text
+    assert 'data-lacks="crm.product.list"' in page.text and "the CRM module on the portal" in page.text
+
+    def goods(request: httpx.Request) -> httpx.Response:
+        if "/crm.product.list" not in request.url.path:
+            return httpx.Response(404, json=NO_METHOD)
+        return httpx.Response(200, json={"result": [{"ID": "1", "NAME": "a", "PRICE": "1.00"}]})
+
+    async with Bitrix24(HOOK, rate=1000, transport=httpx.MockTransport(goods)) as crm:
+        await crm.list_products()
+        assert (crm.stock_denied, crm.stock_lacked) == (True, True)
+    h.crm.stock_denied = h.crm.stock_lacked = True
+    h.crm.list_products = products
+    page = await b.http.get(f"/ru/orders/{run_id(await b.order(sample='order-ru.xlsx'))}")
+    assert "нет нужной функции модуля «Торговый каталог»" in page.text and "у вебхука" not in page.text
 
 
 async def test_a_bare_portal_fails_as_a_live_one() -> None:

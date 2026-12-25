@@ -533,9 +533,9 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
         except RunsExceeded:
             return await start(request, lang, status=429, error="e_quota_runs", target=target)
 
-        async def refuse(status: int, error: str) -> HTMLResponse:
+        async def refuse(status: int, error: str, why: str | None = None) -> HTMLResponse:
             await ost.reject_run(run_id, error)
-            return await start(request, lang, status=status, error=error, target=target)
+            return await start(request, lang, status=status, error=error, why=why, target=target)
 
         # anything else (a bug, a lost database) must not leave the run "reading"
         try:
@@ -553,8 +553,9 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
             try:
                 catalog = await orders.catalog(kit, request, info, demo)
             except CrmError as exc:
-                log.info("catalog of %s not read: %s", info.id, _crm_error(exc))
-                return await refuse(502, "e_catalog")
+                why = _crm_error(exc)
+                log.info("catalog of %s not read: %s", info.id, why)
+                return await refuse(502, "e_catalog", why)
             if not catalog.items:
                 return await refuse(409, "e_catalog_empty")
             try:

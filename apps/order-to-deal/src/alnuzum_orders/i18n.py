@@ -156,6 +156,12 @@ _T: dict[str, tuple[str, str]] = {
         "Stock is not shown: the Bitrix24 webhook has no «Trade catalog (catalog)» scope. Add it in the "
         "inbound webhook's settings, and stock shows in the next order.",
     ),
+    "w_b24_no_catalog": (
+        "Остатков не видно: в этом Битрикс24 нет нужной функции модуля «Торговый каталог». Обновите на "
+        "портале платформу и этот модуль, и остатки появятся в следующей заявке.",
+        "Stock is not shown: this Bitrix24 lacks a function of the Trade catalog module. Update the platform "
+        "and this module on the portal, and stock shows in the next order.",
+    ),
     "n_failed": (
         "CRM не приняла запись. Попробуйте ещё раз или проверьте подключение.",
         "The CRM refused the write. Try again or check the connection.",
