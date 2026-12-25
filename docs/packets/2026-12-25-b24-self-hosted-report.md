@@ -152,7 +152,7 @@ Red on e6ae806. Where the old code lacks a name the probe asks for (`look_up`, `
 | `member_id` | `test_a_portal_that_names_another_member_id_works_as_itself_and_touches_nothing_of_the_named` | 403 |
 | C2 | `test_a_catalog_too_heavy_for_the_memory_is_refused_by_name_and_not_read_to_the_end`, `test_kept_catalogs_stay_within_their_weight_and_the_first_read_leaves_first`, `test_catalogs_together_meet_a_ceiling_the_large_first_and_the_small_too`, `test_a_slow_crm_does_not_hold_its_catalog_longer_than_its_time` | no limit; the last two are red on the first cut of the fix, which had none for all catalogs together |
 | C2 | `test_a_catalog_too_large_is_refused_in_words_that_say_what_to_do`, `test_a_note_goes_without_a_catalog_that_is_too_large` | red before db7673b: "could not be read" |
-| C3 | `test_the_longest_line_over_a_catalog_of_words_is_quick`, `test_every_look_into_the_catalog_is_outside_the_event_loop`, `test_the_catalog_is_searched_outside_the_event_loop` | a line cuts every name into words, on the event loop |
+| C3 | `test_a_large_catalog_does_not_stop_everybody_else`, `test_the_longest_line_over_a_catalog_of_words_is_quick`, `test_every_look_into_the_catalog_is_outside_the_event_loop`, `test_the_catalog_is_searched_outside_the_event_loop` | a line cuts every name into words, on the event loop, which stood for 3 s over three lines |
 | subscription | `test_an_opening_without_an_installation_names_the_subscription_to_a_self_hosted_portal` | the words for the cloud |
 | d1, d2 | `test_missing_method.py` of order-to-deal, `*_without_the_method_*` of the other four, `test_a_check_that_meets_a_missing_method_says_what_to_update` | `ERROR_METHOD_NOT_FOUND`, no words |
 | d3 | `test_products_are_read_without_units_or_categories`, `test_the_currency_is_the_portals_or_left_to_it` | reading and writing stop |
@@ -228,6 +228,9 @@ read is refused past 16 MiB. A laptop under load, Python 3.12:
 | four catalogs of texts at their limits | 458 MiB | refused; two full caches held 67 MiB |
 | 5000 products, 4 synonyms: one line of an order | 1.6 s | 0.01 s |
 | 4900 products of 200 words: the longest line there is | 57 s | 0.08 to 0.10 s |
+
+The event loop stood for 82 ms at most in three runs of whole orders of 150 lines over an ordinary catalog and two made
+to be slow (the slowest took 23 s, in a thread). One earlier run, on a laptop twice overloaded, had one stop of 327 ms.
 
 The matching gives what it gave: 120 made-up catalogs, the demo one and one like a customer's, 3450 lines, no
 difference to the last digit of a score. Different on purpose: words of a product after its 200th are not compared.
