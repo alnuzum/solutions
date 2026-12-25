@@ -293,8 +293,8 @@ class ConnectionStore:
         self._keyring = keyring
         # one refresh at a time per connection inside this process; least recently used locks are dropped
         self._locks: OrderedDict[uuid.UUID, asyncio.Lock] = OrderedDict()
-        # exchanges of tokens under way, one a connection: each is done to its end, see ``refresh_tokens``
-        self._exchanges: dict[uuid.UUID, asyncio.Task[TokenSet]] = {}
+        # exchanges of tokens under way and their connections: each is done to its end (``refresh_tokens``)
+        self._exchanges: dict[asyncio.Task[TokenSet], uuid.UUID] = {}
 
     def _seal(self, row: CrmConnection, secrets: dict[str, str]) -> None:
         row.secret = self._keyring.encrypt(json.dumps(secrets).encode(), _aad(row.id, row.crm))
@@ -921,13 +921,13 @@ class ConnectionStore:
         await lock.acquire()  # a caller cancelled up to here has begun nothing
 
         def over(task: asyncio.Task[TokenSet]) -> None:
-            del self._exchanges[conn_id]
             lock.release()
+            self._exchanges.pop(task, None)
             if not task.cancelled():
                 task.exception()  # taken here: there may be nobody left to raise it to
 
         task = asyncio.create_task(self._exchange(conn_id, stale_access, refresher))
-        self._exchanges[conn_id] = task
+        self._exchanges[task] = conn_id
         task.add_done_callback(over)
         return await asyncio.shield(task)
 
@@ -970,7 +970,7 @@ class ConnectionStore:
     async def exchanges_over(self, seconds: float, conn_id: uuid.UUID | None = None) -> bool:
         """Wait for the exchange of a connection's tokens (of all connections) that is under way, if any, so
         long at most; whether none is left. Its caller may be gone, its database connection is not."""
-        tasks = [task for key, task in self._exchanges.items() if conn_id in (None, key)]
+        tasks = [task for task, key in self._exchanges.items() if conn_id in (None, key)]
         return not tasks or not (await asyncio.wait(tasks, timeout=seconds))[1]
 
     async def rotate_keys(self, sealed: Iterable[SealedColumn] = ()) -> "Rotation":

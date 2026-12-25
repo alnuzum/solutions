@@ -460,3 +460,20 @@ async def test_an_exchange_nobody_waits_for_may_fail(
     assert (await store.get(info.id, "acme")).status == "reauth_required"
     gc.collect()
     assert not caplog.records  # nor "Task exception was never retrieved"
+
+
+async def test_two_exchanges_of_one_connection_both_let_their_locks_go(store: ConnectionStore) -> None:
+    """A lock dropped as the least recently used while somebody waits for it: two exchanges at once, which the
+    lock of the row puts in order."""
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.2)
+    first = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    store._locks.clear()
+    second = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    assert not await store.exchanges_over(0.01, info.id)
+    assert (await first).access_token == (await second).access_token == "access-2"
+    assert refresher.calls == 1 and await store.exchanges_over(0)
+    async with asyncio.timeout(5):
+        assert (await store.refresh_tokens(info.id, "access-2", refresher)).access_token == "access-3"
