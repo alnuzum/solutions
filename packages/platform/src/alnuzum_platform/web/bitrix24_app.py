@@ -291,7 +291,7 @@ async def _sweep_portal(
         await store.not_removed(member)
     since = None if standing is None else standing.removed_at
     if standing is not None and there is Answer.TOLD:
-        since = await store.told_gone(member, asked)
+        since = await store.told_gone(standing, asked)
     # with no key: a connection put while the portal's removal erased the rest, or a removal nobody could
     # confirm, whose portal has not opened the application since
     lapsed = standing is None or (since is not None and asked - since > REMOVAL_WAIT)
@@ -415,7 +415,7 @@ def build_bitrix24_router(
             return "refused: the portal has the application"
         if there in (Answer.UNCLEAR, Answer.TOLD):
             if there is Answer.TOLD:
-                await store.told_gone(member, asked)
+                await store.told_gone(standing, asked)
             elif at:  # one that has moved never confirms it: what it left goes with its last key
                 await store.removal_waits(standing, asked)
             return "not confirmed by the portal, left to the sweep"

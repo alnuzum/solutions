@@ -1051,6 +1051,9 @@ async def test_one_owner_of_many_slow_names_does_not_hold_the_round_of_the_other
     assert not first & set(slow.asked[:4])
 
 
+STATUS_OF_A = f"SELECT status FROM crm_connections WHERE account = '{A}'"  # noqa: S608
+
+
 async def test_what_is_erased_by_its_age_does_not_wait_for_a_portal(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
@@ -1059,6 +1062,7 @@ async def test_what_is_erased_by_its_age_does_not_wait_for_a_portal(
 ) -> None:
     slow = await slow_names(app, net, engine, monkeypatch, 2)
     monkeypatch.setattr(bitrix24_app, "ROUND_ASK_TIME", 60)
+    monkeypatch.setattr(api, "ASKED_FIRST", 0.2)
     b = Browser(app)
     await b.connect_bitrix24(f"https://{A}/rest/1/{KEY}/")
     async with engine.begin() as conn:
@@ -1078,10 +1082,29 @@ async def test_what_is_erased_by_its_age_does_not_wait_for_a_portal(
     try:
         async with asyncio.timeout(20):
             await swept.wait()
+            while ("disabled",) not in await rows(engine, STATUS_OF_A):  # noqa: ASYNC110 (another task's work)
+                await asyncio.sleep(0.05)
     finally:
         task.cancel()
-    assert ("disabled",) in await rows(engine, f"SELECT status FROM crm_connections WHERE account = '{A}'")  # noqa: S608
     assert len(slow.asked) <= 2  # one round, not one more for each turn
+
+
+async def test_an_installation_made_while_the_server_was_asked_is_not_marked(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await in_use(app, net, engine, BOX)
+    store = app.state.store
+    asked_about = await store.installation(kept_as(BOX))
+    await asyncio.sleep(1.1)  # an event has its time in whole seconds
+    await install(app, net, BOX, token="apptoken-anew-0123456789")
+    asked = datetime.now(UTC)
+    assert await store.told_gone(asked_about, asked) == asked
+    assert (await store.installation(kept_as(BOX))).removed_at is None
+    stands = await store.installation(kept_as(BOX))
+    await store.told_gone(stands, asked)
+    assert (await store.installation(kept_as(BOX))).removed_at == asked
 
 
 async def test_with_the_setting_off_again_nothing_opened_before_works_or_is_asked(

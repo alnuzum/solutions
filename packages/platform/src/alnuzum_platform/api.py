@@ -63,6 +63,9 @@ AT_ONCE = POOL_SHARE
 # and each for so many seconds: 500 connections that answer in a second take two minutes, 500 that never
 # answer take an hour and a half
 CHECK_TIME = 45.0
+# how long the keys that are due wait for the round that asks with them: one may be the last key of a portal
+# whose removal never reached us, and without it nobody finds that removal
+ASKED_FIRST = 600.0
 # at the end of the service: for the exchanges of tokens under way, whose new token would be lost. Docker
 # kills the process ten seconds after it was told to stop
 EXCHANGE_WAIT = 8.0
@@ -205,8 +208,8 @@ async def _ask_round(app: FastAPI, store: ConnectionStore) -> None:
 
 
 async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | None = None) -> None:
-    """Every ``minutes``: the CRMs are asked in a task of its own, one round at a time, and everything that is
-    erased by its age goes at once, however long somebody's server takes to answer."""
+    """Every ``minutes``: the CRMs are asked in a task of its own, one round at a time, and what is erased by
+    its age goes at once, however long somebody's server takes to answer; keys wait ``ASKED_FIRST``."""
     asking: asyncio.Task[None] | None = None
     try:
         while True:
@@ -217,10 +220,6 @@ async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | 
                     asking = asyncio.create_task(_ask_round(app, store))
                 else:
                     log.warning("sweep: the last round is still asking")
-                try:
-                    await erase_old(store, app.state.connectors)
-                except Exception:
-                    log.exception("sweep of old connections failed")
             # apart from the round: a failure there must not keep the journal beyond the days the policy names
             try:
                 await app.state.rest_journal.purge()
@@ -232,6 +231,12 @@ async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | 
                         await solution.sweep(app)
                     except Exception:
                         log.exception("sweep of %s failed", solution.slug)
+            if store is not None and asking is not None:
+                await asyncio.wait({asking}, timeout=ASKED_FIRST)
+                try:
+                    await erase_old(store, app.state.connectors)
+                except Exception:
+                    log.exception("sweep of old connections failed")
     finally:
         if asking is not None:
             asking.cancel()

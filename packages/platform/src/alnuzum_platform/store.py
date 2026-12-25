@@ -799,16 +799,19 @@ class ConnectionStore:
                 .values(removed_at=before)
             )
 
-    async def told_gone(self, member_id: str, at: datetime) -> datetime:
-        """The token server says, at ``at``, that the application is not installed, and the portal itself says
-        nothing. Marks the installation like ``removal_waits`` and returns since when the server says so. That
-        time is its own (``meta["told"]`` of every connection that holds a key), whoever posted a removal
-        before; a connection made or opened since has none, and the time starts anew."""
+    async def told_gone(self, standing: Installation, at: datetime) -> datetime:
+        """The token server says, asked at ``at``, that the application is not installed, and the portal says
+        nothing. Marks this installation like ``removal_waits`` (one made while it was asked is another) and
+        returns since when the server says so. That time is its own (``meta["told"]`` of every connection that
+        holds a key), whoever posted a removal before; a connection made or opened since has none, and the
+        time starts anew."""
         async with self._sessions.begin() as session:
-            install = await session.get(Bitrix24Install, member_id, with_for_update=True)
-            if install is not None:
-                install.removed_at = install.removed_at or at
-            keys = await self._with_keys(session, member_id)
+            install = await session.get(Bitrix24Install, standing.member_id, with_for_update=True)
+            asked_about = (standing.at, standing.app_token_hash)
+            if install is None or (install.installed_at, install.app_token_hash) != asked_about:
+                return at
+            install.removed_at = install.removed_at or at
+            keys = await self._with_keys(session, standing.member_id)
             told = [(row.meta or {}).get(TOLD) for row in keys]
             since = min((t for t in told if isinstance(t, int)), default=None)
             if since is None or not all(isinstance(t, int) for t in told):

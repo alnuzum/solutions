@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm import bitrix24
 from alnuzum_crm.http import RateLimiter
-from alnuzum_platform.api import sweep
+from alnuzum_platform.api import sweep, sweep_forever
 from alnuzum_platform.solutions import Solution, discover
 from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
@@ -920,6 +920,31 @@ async def later(engine: AsyncEngine, days: float) -> None:
 
 
 @pytest.mark.usefixtures("no_rules")
+async def test_a_lost_removal_is_found_with_a_key_that_is_due_in_the_same_round(
+    app: FastAPI,
+    net: B24Net,
+    engine: AsyncEngine,
+) -> None:
+    """The last key goes after the portal was asked with it: without a key nobody would find the removal."""
+    await install(app, net)
+    await open_app(frame(app), net)
+    net.remove()
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE crm_connections SET seen_at = now() - interval '31 days'"))
+    task = asyncio.create_task(sweep_forever(app, 0))
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if not await rows(engine, "SELECT id FROM crm_connections WHERE secret IS NOT NULL"):
+                break
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == []
+    assert await rows(engine, "SELECT id FROM crm_connections") == []
+
+
 @pytest.mark.parametrize("keys", ["nobody opened it", "disconnected", "expired"])
 @pytest.mark.parametrize("real", [True, False], ids=["real", "forged"])
 async def test_a_removal_of_a_portal_without_a_key_to_ask_with(

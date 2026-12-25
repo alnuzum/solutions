@@ -141,8 +141,9 @@ named by the token server are written anew under other names.
   asks the server.
 - Ruling: a round has 15 minutes for all portals and 45 seconds for a self-hosted one, four at once; the order of the last
   round is in the memory of the process. Price: after a restart the slow ones are met once more.
-- Ruling: expired keys are erased while the CRMs are being asked, not after. Price: a portal in doubt whose last key turns
-  30 days old in this very round may go unasked; it was asked in every round before.
+- Ruling: expired keys wait for the round that asks with them, ten minutes at most (`ASKED_FIRST`), everything else that is
+  due goes at once. Price: a portal in doubt that is not reached in ten minutes and whose last key turns 30 days old in
+  this very round goes unasked, and what it left stays.
 - Ruling: no fall back to the application token alone for a self-hosted portal's removal. Price: after a change of
   `SESSION_SECRET` removals are found by the round only.
 
@@ -160,6 +161,16 @@ old code lacks were given as stubs):
 | M-4: the setting off does not close what is open | `test_with_the_setting_off_again_nothing_opened_before_works_or_is_asked` | no frame session, no adapter, no exchange, no question of a round or of an event |
 
 M-3 and M-5 are left, see "Doubts".
+
+The same reader looked at these repairs: 345 random lives of two cloud portals (13 662 steps) against 5ec5dac, through
+`sweep_forever` too. Nothing is erased twice, a stop in the middle of a round leaves the database whole. Found and closed:
+
+| finding | probe | what is done |
+|---|---|---|
+| F-1, the cloud: the last key of a portal whose removal was lost is erased before the portal is asked with it, and the data stays for ever | `test_a_lost_removal_is_found_with_a_key_that_is_due_in_the_same_round` | keys that are due wait for the round, `ASKED_FIRST` at most |
+| F-2: the token server's word marks an installation made while it was asked | `test_an_installation_made_while_the_server_was_asked_is_not_marked` | `told_gone` takes the installation it was asked about |
+
+F-3 is left, see "Doubts".
 
 ## Privacy policy
 
@@ -200,6 +211,8 @@ the narrow check).
   of their own by opening the page with it. Before, it opened our page alone. The tokens come to us in the frame's
   form, together with an access token, and nobody else is sent them.
 - Employees who open a portal at two public names need the application installed at each: 409 tells them so.
+- F-3: the signed address of a removal works whatever application token comes with it and never changes. Who learned it
+  once can have an installation marked; it goes only if nobody has opened the application for 30 days and for a week more.
 - M-3: a cloud portal the token server names an address outside the cloud for stays where it is, and is not asked at
   that address (before, it was moved there). Not known to happen; no key leaves the cloud by it.
 - M-5: two administrators who pass the step on one day: if the vendor's queue sends one single-use key to both addresses, and
