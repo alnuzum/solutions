@@ -152,20 +152,17 @@ async def find_candidates(crm: CRM, queries: list[str], *, demo: bool) -> list[d
     seen: dict[str, dict[str, Any]] = {}
 
     async def search(texts: list[str]) -> None:
-        for text in texts:
-            for hit in await crm.find_deals(text, limit=MAX_CANDIDATES * 2):
+        for hits in await crm.find_deals_each(list(dict.fromkeys(texts)), limit=MAX_CANDIDATES * 2):
+            for hit in hits:
                 if demo and not hit.title.startswith(DEMO_PREFIX):
                     continue
                 seen.setdefault(hit.id, _hit(hit))
 
-    for query in queries:
-        await search(variants(query))
+    await search([text for query in queries for text in variants(query)])
     if not seen:
         # a name heard with one wrong letter («Дилшот Расулов»): each longer word on its own
-        for query in queries:
-            for word in query.split():
-                if len(word) >= MIN_WORD:
-                    await search(variants(word))
+        words = [word for query in queries for word in query.split() if len(word) >= MIN_WORD]
+        await search([text for word in words for text in variants(word)])
     folded = [fold(q) for q in queries]
     # A note is about work in progress: a closed deal (a purchase history, the won deals of past years) is
     # left out when the same company has an open deal among those found. A closed deal of another company

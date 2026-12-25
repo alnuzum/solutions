@@ -53,7 +53,12 @@ class SinceRecorded(httpx.AsyncBaseTransport):
     """The Bitrix24 recording (09.11.2026) is older than the BIN and the IIN: the search of a company was one
     request, now it is a batch of three, and the fields of the preset were not read. The recording stays as it
     was made; what it does not hold is answered as the documentation says (the pages of
-    ``test_bitrix24_tax_numbers``), and the rest of the batch goes to the recording as the request it was."""
+    ``test_bitrix24_tax_numbers``), and the rest of the batch goes to the recording as the request it was.
+
+    A search of deals was a request for each list, now it is three batches: each of their commands takes the
+    next recorded request of its method among those of the searches."""
+
+    SEARCHED = ("crm.deal.list", "crm.company.list", "crm.contact.list")
 
     def __init__(self, replay: Replayer) -> None:
         self.replay = replay
@@ -66,6 +71,8 @@ class SinceRecorded(httpx.AsyncBaseTransport):
             self.answered.append("fields")
             field = {"ID": 1, "FIELD_NAME": "RQ_INN", "FIELD_TITLE": "", "IN_SHORT_LIST": "Y", "SORT": 510}
             return httpx.Response(200, json={"result": [field]}, request=request)
+        if cmds and {cmd.partition("?")[0] for cmd in cmds.values()} <= set(self.SEARCHED):
+            return await self._search(base, cmds, request)
         if set(cmds) != {"inn", "bin", "iin"}:
             return await self.replay.handle_async_request(request)
         self.answered.append("bin, iin")
@@ -76,6 +83,20 @@ class SinceRecorded(httpx.AsyncBaseTransport):
         number = dict(parse_qsl(cmds["inn"].partition("?")[2]))["filter[RQ_INN]"]
         rows = [row | {"RQ_INN": number} for row in json.loads(inn.content)["result"]]
         done = {"inn": rows, "bin": [], "iin": []}
+        return httpx.Response(200, json={"result": {"result": done, "result_error": []}}, request=request)
+
+    async def _search(self, base: str, cmds: dict[str, str], request: httpx.Request) -> httpx.Response:
+        self.answered.append("search")
+        calls, done = self.replay.calls, {}
+        for key, cmd in cmds.items():
+            url = f"{base}/{cmd.partition('?')[0]}.json"
+            at = here = self.replay.position
+            while calls[at]["url"] != url:
+                at += 1
+                assert calls[at]["url"].endswith(tuple(f"/{m}.json" for m in self.SEARCHED)), url
+            calls.insert(here, calls.pop(at))
+            got = await self.replay.handle_async_request(httpx.Request("POST", url))
+            done[key] = json.loads(got.content)["result"]
         return httpx.Response(200, json={"result": {"result": done, "result_error": []}}, request=request)
 
 
@@ -99,6 +120,7 @@ async def test_replay_conformance(name: str) -> None:
     # one request more for a company made with a tax number, none for the search of one
     if name == "bitrix24":
         assert since.answered.count("fields") == 1 and "bin, iin" in since.answered
+        assert since.answered.count("search") == 3 * 3 - 1  # the title is of no company and no contact
 
 
 #: the CRMs whose live E2E runs on a pool of records kept between runs (technical accounts)

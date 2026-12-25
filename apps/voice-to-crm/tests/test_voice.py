@@ -1116,6 +1116,9 @@ async def test_a_closed_deal_of_another_company_is_not_dropped_for_an_open_one()
             q = fold(query)
             return [d for d in self.deals if any(q in fold(x or "") for x in (d.title, d.company, d.contact))]
 
+        async def find_deals_each(self, queries: list[str], *, limit: int = 8) -> list[list[DealHit]]:
+            return [await self.find_deals(query, limit=limit) for query in queries]
+
     won = DealHit("W1", "Ромашка: поставка 2025", "Ромашка", None, "s", Decimal(1), DealStatus.WON)
     other = DealHit("O1", "Лютик: окна", "Лютик", "Иван Петров", "s", Decimal(1), DealStatus.OPEN)
     city = DealHit("O2", "Ромашка-Сити: ремонт", "Ромашка-Сити", None, "s", Decimal(1), DealStatus.OPEN)
