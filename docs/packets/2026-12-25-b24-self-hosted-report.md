@@ -78,6 +78,7 @@ No migration: the address is in `bitrix24_installs.portal` already, the rest fit
 | b | memory of one answer, one parse, an end to paged readings | bafc6e3 |
 | c | a portal is its `member_id`; moved portals; keys a portal quotes; refusals in the frame; the sweep | f8ca5be |
 | b | what a catalog and a purchase history keep, linear reading of descriptions | f9d49b3 |
+| b | every value of an answer through `cut`, `dec` or `ref`, `CrmError` alone gets out | 97d4190 |
 | e | pages, hints, support, both READMEs (the messages of the errors are in f8ca5be) | 9277b5b |
 | d | not written | none |
 
@@ -86,14 +87,11 @@ No migration: the address is in `bitrix24_installs.portal` already, the rest fit
 - ruff, ruff format --check: clean (206 files). mypy 2.5.0 --strict with the list of `ci.yml`: no issues in 160
   files. bandit: no findings. pip-audit: no known vulnerabilities, 1 ignored (the one `ci.yml` ignores).
 - pytest: **no full run and no coverage on the final commit**: the machine was at load 45 and heavy runs were
-  asked not to be made. CI does it in the pull request. By file, on the commits as they stood: `packages`
-  whole on task a (772 passed, 2 failed, both asserted that only cloud names pass and were changed);
-  `packages/crm`, order-to-deal and win-back on bafc6e3 (606 passed); the application, web, store and adapter
-  files on f8ca5be (365 passed); `test_untrusted_server.py` and `test_catalog_limits.py` on f9d49b3 (68
-  passed); `test_bitrix24_box.py` on 9277b5b (29 passed). **After f9d49b3 the older suites of order-to-deal,
-  win-back, mail-triage, voice-to-crm and contract-check were not run to the end together**; `test_engine`,
-  `test_pricing` and `test_rule`, `test_contract`, `test_winback_methods`, `test_lookup_methods` and
-  `test_narrow_fixes` passed on the same source.
+  asked not to be made. CI does it in the pull request. On 97d4190: `packages/crm` whole, `test_catalog_limits`,
+  `test_engine`, `test_pricing` (order-to-deal), `test_rule` (win-back), `test_bitrix24_box` (567 passed). On the
+  commit before it, with the report: `packages/crm`, the application, web, store and journal files of the
+  platform (662 passed). **Not run after bafc6e3**: the web suites of order-to-deal and win-back; **not run at
+  all in this packet**: mail-triage, voice-to-crm, contract-check, otp-guard.
 - docker compose: not run, CI does it.
 - Red on 809f097, by a direct call of the old code: `b24.example.com` is refused; `http://acme.bitrix24.kz:8080`
   as `client_endpoint` is taken as `acme.bitrix24.kz`; a webhook key a portal answers with becomes the code of
@@ -103,6 +101,9 @@ No migration: the address is in `bitrix24_installs.portal` already, the rest fit
   `test_the_address_a_portal_has_left_cannot_have_its_data_erased`; connections of an old address left alive:
   `test_a_moved_portal_goes_on_at_its_new_address`; codes not filtered:
   `test_a_key_the_portal_quotes_stays_out_of_logs_errors_and_the_journal`.
+- `test_any_answer.py`, all reading methods of `CRM` by both adapters, every value of a row in turn a long text,
+  spaces with a digit, `1e999999`, `NaN`, infinity, a nested list, null: red with the entrance of Bitrix24 opened
+  (10 tests) and with that of Odoo (1).
 - No migration, no new table or column.
 
 ## Memory
@@ -138,6 +139,13 @@ event loop), kept readings of several hostile sessions at once do: there is no l
 - Ruling: the sweep checks 16 connections at once, 45 s each, so that one slow server does not delay others.
   Price: up to 16 parallel requests in the cloud, still two a second for one portal.
 - Ruling: an article longer than 500 characters is none, not a cut one: two cut ones could match.
+
+- Ruling: a line whose quantity or price is no number is an error (`BAD_ANSWER`), not a zero: sums are counted
+  from it. An amount of a deal or a price of a product that is none stays "unknown". Price: one broken line hides
+  the whole history of that client.
+- Ruling: `dec` is shared with amoCRM and Zoho: a value that is no number is now "unknown" there too, where it
+  used to raise.
+- Ruling: `str(r["id"])` stays in `odoo.py`: the entrance has made it an integer already.
 
 ## Methods, their modules and what is missing without them
 
