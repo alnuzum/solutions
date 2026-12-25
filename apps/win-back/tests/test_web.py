@@ -457,6 +457,7 @@ async def test_without_the_method_of_tasks_the_client_task_names_it(make: Any, e
     assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
     assert "lacks:" not in page and "CrmUnsupported" not in page
     h.demo.add_client_task = add_client_task
+    h.clock.later(1)  # the screen shows the last task: two at one moment have no last
     assert notice(await b.task(scan, n)) == "task_set"
     assert "data-lacks" not in (await b.http.get(f"/ru/winback/{scan}/{n}")).text
 
