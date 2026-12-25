@@ -21,6 +21,13 @@ _T: dict[str, tuple[str, str]] = {
         "only this browser sees it, and one button turns it off. If this page is not opened for 30 days, "
         "the connection turns itself off and its keys are erased.",
     ),
+    # the home page in search results
+    "about": (
+        "Открытые решения Al-Nuzum для amoCRM, Kommo, Битрикс24, Zoho CRM и Odoo: заявка в сделку, голос "
+        "менеджера в CRM, сверка договора, разбор почты, возврат клиентов. Демо без регистрации.",
+        "Open solutions by Al-Nuzum for amoCRM, Kommo, Bitrix24, Zoho CRM and Odoo: orders into deals, voice "
+        "notes into the CRM, contract checks, mail triage, win-back. Demos without sign-up.",
+    ),
     "pick": ("Ваша CRM", "Your CRM"),
     "solutions": ("Решения на этой CRM", "Solutions on this CRM"),
     "yours": ("Ваши подключения", "Your connections"),

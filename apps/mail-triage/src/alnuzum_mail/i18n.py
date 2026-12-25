@@ -2,9 +2,9 @@
 
 RU = {
     "m_title": "Разбор входящей почты",
-    "m_lead": "Письмо клиента: новый запрос, ответ по сделке или мусор. Реквизиты отправителя из подписи, текста и вложений; компания и контакт находятся в CRM без дубля — по ИНН, домену, названию, телефону; маршрут по вашим правилам. В CRM — лид со сделкой, или заметка и задача в найденную сделку, по кнопке.",
+    "m_lead": "Письмо клиента: новый запрос, ответ по сделке или мусор. Реквизиты отправителя из подписи, текста и вложений; компания и контакт находятся в CRM без дубля — по ИНН, домену, названию, телефону; маршрут по вашим правилам. В CRM по кнопке — новая сделка с компанией и контактом или заметка и задача в найденную сделку.",
     "m_quality": "На эталоне из {letters:письма|писем|писем} (русский, английский, узбекский): класс верен в {cls} из {letters}, реквизиты найдены верно в {fields_ok} из {fields} ({wrong:лишний|лишних|лишних}), компания в CRM выбрана верно в {bound} из {bind}, письма с инъекцией не сбили ни класс, ни реквизиты в {injection} из {injections}.",
-    "m_keep": "Разбор хранится 24 часа и стирается; стереть сразу можно на странице разбора. Письмо и вложения в базе зашифрованы, файлы вложений не хранятся. Текст письма и вложения уходят на разбор во внешнюю систему Anthropic. Зашифрованная копия базы до 14 дней лежит в ночной резервной копии.",
+    "m_keep": "Разбор хранится 24 часа и стирается; стереть сразу можно на странице разбора. Письмо и вложения в базе зашифрованы, файлы вложений не хранятся. Текст письма и вложения уходят на разбор во внешнюю систему Anthropic. Ночная копия базы хранится до 14 дней, письма зашифрованы и в ней.",
     "m_target": "CRM",
     "m_demo": "Демо: наши тестовые CRM",
     "m_demo_hint": "Образцы — письма от компаний, которые уже есть в тестовых CRM: видно, как письмо привязывается без дубля. Ответ пишется в сделки «Демо · …».",
@@ -84,7 +84,8 @@ RU = {
     "when_keyword": "слово",
     "when_domain": "домен",
     "when_language": "язык",
-    "m_write_new": "Создать лид в {crm}",
+    "m_write_new": "Создать сделку в {crm}",
+    "m_write_new_kommo": "Создать сделку в {crm}",
     "m_write_reply": "Записать в сделку {crm}",
     "m_write_junk": "Закрыть как мусор",
     "m_junk_hint": "В CRM ничего не пишется.",
@@ -163,9 +164,9 @@ RU = {
 
 EN = {
     "m_title": "Incoming mail sorted",
-    "m_lead": "A customer's letter: a new request, a reply on a deal or junk. The sender's requisites from the signature, the text and the attachments; the company and the contact found in your CRM without a duplicate — by tax ID, domain, name, phone; routed by your rules. Into the CRM by a button: a lead with its deal, or a note and a task in the deal found.",
+    "m_lead": "A customer's letter: a new request, a reply on a deal or junk. The sender's requisites from the signature, the text and the attachments; the company and the contact found in your CRM without a duplicate — by tax ID, domain, name, phone; routed by your rules. Into the CRM by a button: a new deal with its company and contact, or a note and a task in the deal found.",
     "m_quality": "On a reference set of {letters:letter|letters} (Russian, English, Uzbek): the class right in {cls} of {letters}, requisites read right in {fields_ok} of {fields} ({wrong} extra), the CRM company chosen right in {bound} of {bind}, letters with an injection changed neither the class nor the requisites in {injection} of {injections}.",
-    "m_keep": "A reading is kept for 24 hours and erased; erase it at once on its page. The letter and its attachments are encrypted in the database; attachment files are not kept. The letter's text and attachments go to Anthropic's external system to be read. An encrypted copy of the database stays in the nightly backup for up to 14 days.",
+    "m_keep": "A reading is kept for 24 hours and erased; erase it at once on its page. The letter and its attachments are encrypted in the database; attachment files are not kept. The letter's text and attachments go to Anthropic's external system to be read. The nightly copy of the database is kept for up to 14 days; the letters are encrypted in it too.",
     "m_target": "CRM",
     "m_demo": "Demo: our test CRMs",
     "m_demo_hint": "The samples come from companies the test CRMs already have: see a letter bound without a duplicate. A reply goes into «Демо · …» deals.",
@@ -245,7 +246,8 @@ EN = {
     "when_keyword": "word",
     "when_domain": "domain",
     "when_language": "language",
-    "m_write_new": "Create the lead in {crm}",
+    "m_write_new": "Create the deal in {crm}",
+    "m_write_new_kommo": "Create the lead in {crm}",  # Kommo's own word for a deal
     "m_write_reply": "Write into the {crm} deal",
     "m_write_junk": "Close as junk",
     "m_junk_hint": "Nothing is written to the CRM.",

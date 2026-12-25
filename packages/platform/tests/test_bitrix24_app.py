@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from alnuzum_crm import bitrix24
 from alnuzum_crm.http import RateLimiter
 from alnuzum_platform.api import sweep
-from alnuzum_platform.solutions import Solution
+from alnuzum_platform.solutions import Solution, discover
 from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
 
@@ -1286,6 +1286,29 @@ async def test_the_policy_says_what_the_removal_and_the_rules_really_do(app: Fas
     assert "letter routing rules you set for your CRM are kept without a time limit" not in en
 
 
+async def test_the_pages_promise_no_more_encryption_than_there_is(app: FastAPI, engine: AsyncEngine) -> None:
+    """What is sealed is what the solutions declare; orders and voice notes are plain JSON, the nightly copy is a
+    plain dump. The texts must not say otherwise."""
+    sealed = {c.table for s in discover() for c in s.sealed}
+    assert sealed == {"contract_runs", "contract_standards", "mail_runs", "winback_scans"}
+    plain = await rows(
+        engine,
+        "SELECT table_name FROM information_schema.columns WHERE column_name = 'result' AND data_type = 'jsonb'",
+    )
+    assert {"orders_runs", "voice_runs"} <= {t for (t,) in plain}
+    ru = (await hook(app).get("/ru/legal/privacy")).text
+    en = (await hook(app).get("/en/legal/privacy")).text
+    assert "тексты документов" not in ru and "texts of documents" not in en
+    assert "разборы заявок и голосовых заметок" in ru and "without encryption of their own" in en
+    for path in ("contracts", "mail"):
+        for lang, wrong, right in (
+            ("ru", "ашифрованная копия базы", "Ночная копия базы хранится до 14 дней"),
+            ("en", "ncrypted copy of the database", "nightly copy of the database is kept for up to 14 days"),
+        ):
+            page = (await hook(app).get(f"/{lang}/{path}")).text
+            assert wrong not in page and right in page, (lang, path)
+
+
 # --- the page inside the portal ---
 
 
@@ -1486,6 +1509,39 @@ async def test_the_solutions_open_inside_the_frame_and_say_so_when_cookies_are_b
     finally:
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM bitrix24_installs"))
+
+
+async def test_the_portal_offers_only_the_solutions_that_work_with_a_crm(app: FastAPI, net: B24Net) -> None:
+    """otp-guard writes into no CRM: the application page does not list it and its address leads nowhere, with a
+    frame session and without; the home page of the platform keeps all."""
+    solutions = {s.slug: s for s in discover()}
+    assert [slug for slug, s in solutions.items() if not s.crm] == ["otp"]
+    await install(app, net)
+    client = frame(app)
+    page = await open_app(client, net)
+    offered = re.findall(r'href="/b24/go/ru/([a-z]+)"', page.text)
+    assert offered == ["contracts", "mail", "orders", "voice", "winback"]
+    for slug in offered:
+        assert (await client.get(f"/b24/go/ru/{slug}")).headers["location"] == f"/ru/{slug}"
+    for anybody in (client, frame(app), hook(app)):
+        hidden = await anybody.get("/b24/go/ru/otp")
+        assert hidden.status_code == 404 and "location" not in hidden.headers
+    # the logo of every page in the frame leads home: there the list is the same, and otp does not open
+    for lang in ("ru", "en"):
+        home = await client.get(f"/{lang}")
+        inside = re.findall(rf'<li><a href="/{lang}/([a-z]+)"', home.text)
+        assert home.status_code == 200 and inside == offered
+        for path in (f"/{lang}/otp", f"/{lang}/otp/challenge"):
+            closed = await client.get(path)
+            assert closed.status_code == 404, path
+            assert f"frame-ancestors https://{A};" in closed.headers["content-security-policy"]
+        for path in ("send", "verify"):
+            assert (await client.post(f"/{lang}/otp/{path}", data={"csrf": "x"})).status_code == 404
+        assert (await client.get(f"/{lang}/orders")).status_code == 200
+    # outside a frame nothing changed
+    home = await hook(app).get("/ru")
+    assert all(f'href="/ru/{slug}"' in home.text for slug in solutions)
+    assert (await hook(app).get("/ru/otp")).status_code == 200
 
 
 def chosen(page: str) -> list[str]:

@@ -150,7 +150,7 @@ def build(kit: Kit, contracts: Contracts) -> APIRouter:
             **ctx,
         )
 
-    @router.get("/{lang}/contracts")
+    @router.api_route("/{lang}/contracts", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await start(request, _lang(lang))
 
@@ -379,6 +379,17 @@ def make_solution(contracts: Contracts) -> Solution:
     return Solution(
         slug="contracts",
         titles={"ru": "Сверка договора с типовым", "en": "A contract against your standard"},
+        about={
+            "ru": (
+                "Сверка договора контрагента с вашим типовым: каждый изменённый пункт, его риск для вашей "
+                "стороны и подмена реквизитов. DOCX, PDF, скан или текст. Демо без регистрации."
+            ),
+            "en": (
+                "A counterparty's contract compared with your standard: every changed clause, its risk "
+                "for your side, swapped bank details. DOCX, PDF, scans or text. Try the demo without "
+                "sign-up."
+            ),
+        },
         templates=HERE / "templates",
         static=HERE / "static",
         texts=texts,

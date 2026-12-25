@@ -309,6 +309,7 @@ def make_solution(
         static=HERE / "static",
         texts=texts,
         router=lambda kit: build(kit, otp, lab, config),
+        crm=False,
     )
 
 

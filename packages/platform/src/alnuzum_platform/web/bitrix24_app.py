@@ -40,7 +40,7 @@ import time
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
@@ -52,12 +52,9 @@ from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavai
 from alnuzum_crm.oauth import Bitrix24Grant
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.store import ConnectionDisabled, ConnectionNotFound, ConnectionRef, ConnectionStore
-
-if TYPE_CHECKING:
-    from alnuzum_platform.solutions import Solution
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import texts
-from alnuzum_platform.web.routes import HOOK_BODY_LIMIT, HookRefused, PageError, redirect
+from alnuzum_platform.web.routes import HOOK_BODY_LIMIT, HookRefused, PageError, portal_solutions, redirect
 from alnuzum_platform.web.security import RateLimiter, Sessions
 
 log = logging.getLogger("alnuzum_platform.web.bitrix24")
@@ -445,7 +442,8 @@ def build_bitrix24_router(
         )
         request.state.sid, request.state.frame, request.state.issue_frame = sid, portal, sid
         log.info("bitrix24 app opened: connection %s", info.id)
-        return page(request, "b24_app.html", lang, portal=portal, conn=info)
+        solutions = portal_solutions(templates)
+        return page(request, "b24_app.html", lang, portal=portal, conn=info, solutions=solutions)
 
     @router.get("/b24/go/{lang}/{slug}")
     async def go(request: Request, lang: str, slug: str) -> Response:
@@ -453,8 +451,7 @@ def build_bitrix24_router(
         on to the solution; when the browser keeps no cookie in frames, say so instead of a blank solution."""
         # the address is built from our own values only: the language and the solution matched, not taken
         lang = "en" if lang == "en" else "ru"
-        found: list[Solution] = list(templates.env.globals.get("solutions") or [])  # type: ignore[call-overload]
-        solution = next((x for x in found if x.slug == slug), None)
+        solution = next((x for x in portal_solutions(templates) if x.slug == slug), None)
         if solution is None:
             raise PageError(404, "e_404_t", "e_404", lang)
         if request.state.frame is None:

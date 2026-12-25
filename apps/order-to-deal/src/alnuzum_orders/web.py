@@ -475,7 +475,7 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
             **ctx,
         )
 
-    @router.get("/{lang}/orders")
+    @router.api_route("/{lang}/orders", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await start(request, _lang(lang))
 
@@ -792,6 +792,16 @@ def make_solution(orders: Orders) -> Solution:
     return Solution(
         slug="orders",
         titles={"ru": "Заявка клиента → сделка с товарами", "en": "Customer order → deal with products"},
+        about={
+            "ru": (
+                "Заявка клиента из письма, Excel, PDF или фото становится сделкой с товарами в CRM: "
+                "строки находятся в каталоге, цены считаются по вашим правилам. Демо без регистрации."
+            ),
+            "en": (
+                "A customer's order from an e-mail, a spreadsheet, a PDF or a photo becomes a deal with "
+                "products in your CRM: lines matched to the catalog, priced by your rules. Try the demo."
+            ),
+        },
         templates=HERE / "templates",
         static=HERE / "static",
         texts=texts,

@@ -206,6 +206,7 @@ def make_middleware(
         request.state.frame = None
         request.state.issue_frame = None
         request.state.scripts = ()
+        request.state.indexed = False  # a page search engines may keep says so itself (``seo``)
         framed = False
         if sessions is not None:
             request.state.sid = sessions.verify(request.cookies.get(sessions.cookie))
@@ -229,6 +230,8 @@ def make_middleware(
             response.headers["Content-Security-Policy"] = content_security_policy(
                 request.state.frame, request.state.scripts
             )
+        if not request.state.indexed and not path.startswith("/static/"):
+            response.headers["X-Robots-Tag"] = "noindex"
         for name, value in SECURITY_HEADERS.items():
             if name == "X-Frame-Options" and request.state.frame:
                 continue  # frame-ancestors names the portal; X-Frame-Options cannot name one

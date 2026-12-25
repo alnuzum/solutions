@@ -1,5 +1,5 @@
 """Pages of the solution: a letter in, the letter beside what was read out of it and what the CRM holds, the
-lead, the note and the task by a button; the routing rules of a CRM. The pages run no script; hovering a field
+deal, the note and the task by a button; the routing rules of a CRM. The pages run no script; hovering a field
 lights its place in the letter through CSS only."""
 
 import json
@@ -112,7 +112,7 @@ def build(kit: Kit, mail: Mail) -> APIRouter:
             **ctx,
         )
 
-    @router.get("/{lang}/mail")
+    @router.api_route("/{lang}/mail", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await start(request, _lang(lang))
 
@@ -413,6 +413,18 @@ def make_solution(mail: Mail) -> Solution:
     return Solution(
         slug="mail",
         titles={"ru": "Разбор входящей почты", "en": "Incoming mail sorted"},
+        about={
+            "ru": (
+                "Письма клиентов разбираются сами: новый запрос, ответ по сделке или мусор, реквизиты "
+                "отправителя, компания в CRM без дубля. Сделка или заметка по кнопке. Демо без "
+                "регистрации."
+            ),
+            "en": (
+                "Customer letters sorted: a new request, a reply on a deal or junk, the sender's "
+                "requisites, the company found in your CRM without a duplicate. A deal or a note by one "
+                "button. Try the demo."
+            ),
+        },
         templates=HERE / "templates",
         static=HERE / "static",
         texts=texts,

@@ -99,5 +99,16 @@ from a portal, N connection(s) erased`. A failure of the network or of a server 
 single key, even a dead one, cannot be asked (nobody opened the application, or did not for 30 days): if its event is
 lost too, the record of the installation stays.
 
+The Market asks for the log of requests to a portal's REST and its answers for at least 3 days. It is the table
+`bitrix24_requests` (a container's log goes with a deploy): a row for every request, repeated ones too, with the time,
+the portal, the method (`nested`: the methods of a `batch`), the HTTP status (none: no answer came), the error code and
+the milliseconds; never a token, a parameter or a value. No page shows it. The sweep erases rows older than 7 days, and a
+removal of the application leaves them. To look at a portal:
+
+```bash
+docker exec apps-prod-db-1 psql -U alnuzum -d alnuzum -c "SELECT at, method, status, error, ms, nested
+  FROM bitrix24_requests WHERE portal = '<portal>' ORDER BY at DESC LIMIT 100"
+```
+
 Events have a limit of their own, `RATE_EVENTS_PER_MINUTE` (120) for an address, because the cloud sends those of all
 portals from the same addresses; events we do not use and malformed ones are dropped before the count and the database.

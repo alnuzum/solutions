@@ -4,9 +4,11 @@ The recordings (``cassettes/``) are written by ``RECORD=1 pytest -m e2e``; a cha
 adapter sends (method, URL, JSON-RPC call) or in how it reads the answers fails here first.
 """
 
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -47,6 +49,36 @@ BUILD: dict[str, Callable[[httpx.AsyncBaseTransport], CRM]] = {
 }
 
 
+class SinceRecorded(httpx.AsyncBaseTransport):
+    """The Bitrix24 recording (09.11.2026) is older than the BIN and the IIN: the search of a company was one
+    request, now it is a batch of three, and the fields of the preset were not read. The recording stays as it
+    was made; what it does not hold is answered as the documentation says (the pages of
+    ``test_bitrix24_tax_numbers``), and the rest of the batch goes to the recording as the request it was."""
+
+    def __init__(self, replay: Replayer) -> None:
+        self.replay = replay
+        self.answered: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        base, _, method = str(request.url).rpartition("/")
+        cmds = json.loads(request.content or b"{}").get("cmd", {}) if method == "batch.json" else {}
+        if method == "crm.requisite.preset.field.list.json":
+            self.answered.append("fields")
+            field = {"ID": 1, "FIELD_NAME": "RQ_INN", "FIELD_TITLE": "", "IN_SHORT_LIST": "Y", "SORT": 510}
+            return httpx.Response(200, json={"result": [field]}, request=request)
+        if set(cmds) != {"inn", "bin", "iin"}:
+            return await self.replay.handle_async_request(request)
+        self.answered.append("bin, iin")
+        inn = await self.replay.handle_async_request(
+            httpx.Request("POST", f"{base}/{cmds['inn'].partition('?')[0]}.json")
+        )
+        # that request read ENTITY_ID alone; now the field of the filter is read as well
+        number = dict(parse_qsl(cmds["inn"].partition("?")[2]))["filter[RQ_INN]"]
+        rows = [row | {"RQ_INN": number} for row in json.loads(inn.content)["result"]]
+        done = {"inn": rows, "bin": [], "iin": []}
+        return httpx.Response(200, json={"result": {"result": done, "result_error": []}}, request=request)
+
+
 async def _no_sleep(_seconds: float) -> None:
     return None
 
@@ -55,7 +87,8 @@ async def _no_sleep(_seconds: float) -> None:
 async def test_replay_conformance(name: str) -> None:
     describe = describe_jsonrpc if name == "odoo" else None
     replay = Replayer(CASSETTES / f"{name}.json", describe=describe)
-    async with BUILD[name](replay) as crm:
+    since = SinceRecorded(replay)
+    async with BUILD[name](since if name == "bitrix24" else replay) as crm:
         steps = await run_conformance(
             crm, replay.meta["run_id"], sleep=_no_sleep, now=datetime(2026, 11, 9, tzinfo=UTC)
         )
@@ -63,6 +96,9 @@ async def test_replay_conformance(name: str) -> None:
     assert "deal read back with lines" in steps
     assert "deal moved, amount set, products added" in steps
     assert replay.exhausted, f"{len(replay.calls) - replay.position} recorded calls were not made"
+    # one request more for a company made with a tax number, none for the search of one
+    if name == "bitrix24":
+        assert since.answered.count("fields") == 1 and "bin, iin" in since.answered
 
 
 #: the CRMs whose live E2E runs on a pool of records kept between runs (technical accounts)

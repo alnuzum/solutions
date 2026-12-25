@@ -95,7 +95,7 @@
    {% if open_run and run.demo %}<p class="muted small">{{ t.m_demo_keeps }}</p>{% endif %}
    {% if open_run %}
    <div class="acts">
-    <button class="btn" type="submit" name="action" value="write">{% if run.steps %}{{ t.m_retry }}{% else %}<span class="for-new">{{ t.m_write_new.format(crm=crm_name) }}</span><span class="for-reply">{{ t.m_write_reply.format(crm=crm_name) }}</span><span class="for-junk">{{ t.m_write_junk }}</span>{% endif %}<svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg></button>
+    <button class="btn" type="submit" name="action" value="write">{% if run.steps %}{{ t.m_retry }}{% else %}<span class="for-new">{{ (t.m_write_new_kommo if run.crm == 'kommo' else t.m_write_new).format(crm=crm_name) }}</span><span class="for-reply">{{ t.m_write_reply.format(crm=crm_name) }}</span><span class="for-junk">{{ t.m_write_junk }}</span>{% endif %}<svg class="ic" aria-hidden="true"><use href="#i-arr"/></svg></button>
     {% if not run.steps %}<button class="btn ghost" type="submit" name="action" value="look">{{ t.m_look }}</button>{% endif %}
    </div>
    {% endif %}

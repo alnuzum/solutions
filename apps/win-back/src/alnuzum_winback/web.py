@@ -133,7 +133,7 @@ def build(kit: Kit, winback: Winback) -> APIRouter:
             **ctx,
         )
 
-    @router.get("/{lang}/winback")
+    @router.api_route("/{lang}/winback", methods=["GET", "HEAD"])
     async def index(request: Request, lang: str) -> HTMLResponse:
         return await start(request, _lang(lang))
 
@@ -319,6 +319,17 @@ def make_solution(winback: Winback) -> Solution:
     return Solution(
         slug="winback",
         titles={"ru": "Возврат ушедших клиентов", "en": "Win back lapsed clients"},
+        about={
+            "ru": (
+                "По истории покупок в CRM видно, кто из клиентов пропустил свой обычный заказ и почему, а "
+                "менеджер получает задачу вернуть его. Правило без ИИ. Демо без регистрации."
+            ),
+            "en": (
+                "The purchase history in your CRM shows which clients missed their usual order and why, "
+                "and the manager gets a task to win them back. A plain rule, no AI. Try the demo without "
+                "sign-up."
+            ),
+        },
         templates=HERE / "templates",
         static=HERE / "static",
         texts=texts,
