@@ -1,7 +1,8 @@
 """Our Bitrix24 Market application: installation, its page inside the portal, removal.
 
-A portal is the ``member_id`` the token server names for a token, and nothing else. The one a request names is
-sent by whoever sent the token: it proves nothing and decides nothing. It may also be another one honestly: a
+A cloud portal is the ``member_id`` the token server names for a token; a self-hosted one is that together
+with the address the application was opened at (see below). The ``member_id`` a request names is sent by
+whoever sent the token: it proves nothing and decides nothing. It may also be another one honestly: a
 self-hosted portal registered anew sends its new ``member_id`` while the token server still gives the former
 (seen live). Such a request is about the portal of its token, and the difference goes to the log.
 
@@ -31,16 +32,28 @@ How a request proves where it came from:
 - The application page (``/b24/app``) is opened by the portal in its frame with the tokens of the user who
   opened it: the refresh token goes to the token server the same way. The address in its answer must match
   ``DOMAIN`` of the request, and the portal must be one where the application is installed. A
-  browser's ``Origin``, when it sends one, must be that portal, and nothing is sent to an address a request
-  named: only to the one the token server did.
+  browser's ``Origin``, when it sends one, must be that portal.
 
 A portal may be self-hosted: then its owner writes every answer of it, and the address the token server gives
-is the ``Host`` of the last request to the portal with a token of our application (seen live): any employee
-may name another one, and a key sent there is theirs. So the application is closed to such portals
-(``bitrix24_app_self_hosted``) until no key goes to an address its own user did not open the application at;
-an inbound webhook has an address of its own. With it open, the address only says where to send requests (a
-public one, see ``netguard``), its answers decide about its own data alone, and an address it has moved from
-has no say (``ConnectionStore.portal_moved``).
+is the ``Host`` of the last request to the portal, whoever sent it (seen live). So that address is never used:
+- A user's tokens go to the address this user opened the application at, ``DOMAIN`` of the frame their own
+  tokens came with, and stay with it (``Bitrix24Grant.at``). Whoever names another address there sends their
+  own tokens to it.
+- Such a portal is its ``member_id`` together with that address (``portal_account``). Whatever calls itself
+  the same portal at another address, an impostor, an old copy or the portal itself after a move, is another
+  one here: it has an installation of its own, and its word decides about its own data alone.
+- An administrator's tokens come with ``ONAPPINSTALL`` from the vendor's queue, without a frame. Their address
+  is the one of the installation step, which this administrator opened a moment before: the step subscribes
+  the portal at an address of ours that carries the portal, the user, the time and our signature (``STEP``).
+  The event counts there alone, within ``STEP_AGE`` and with the tokens of the same user. An update runs the
+  step again, so ``ONAPPUPDATE``, whose subscription would outlive the address, is not taken from such a
+  portal.
+- ``ONAPPUNINSTALL`` comes to an address that carries the portal and our signature (``REMOVAL``), for that one
+  installation. The token server's word that the application is gone is about every address of the
+  ``member_id``, so alone it only marks the installation for ``REMOVAL_WAIT``.
+
+The application is closed to such portals (``bitrix24_app_self_hosted``) until it has been seen working on
+one.
 
 The page then gives the frame a session of its own (``security``) that holds this portal's connection with
 the user's tokens, so the solutions write with the user's own rights in the portal.
@@ -53,7 +66,6 @@ import re
 import time
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
-from enum import Enum
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -61,19 +73,19 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from alnuzum_crm.bitrix24 import check_portal, is_cloud, portal_host
+from alnuzum_crm.bitrix24 import BOX, check_portal, is_cloud, portal_account, portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
 from alnuzum_crm.netguard import BlockedAddress
-from alnuzum_crm.oauth import BAD_PORTAL_ADDRESS, Bitrix24Grant
+from alnuzum_crm.oauth import Bitrix24Grant
 from alnuzum_crm.types import CrmKind
+from alnuzum_platform.db import POOL_SHARE
 from alnuzum_platform.store import (
     ConnectionDisabled,
-    ConnectionInfo,
     ConnectionNotFound,
     ConnectionRef,
     ConnectionStore,
 )
-from alnuzum_platform.web.connectors import Connectors, DeadKey, portal_trouble
+from alnuzum_platform.web.connectors import Answer, Connectors, portal_trouble
 from alnuzum_platform.web.i18n import texts
 from alnuzum_platform.web.routes import HOOK_BODY_LIMIT, HookRefused, PageError, portal_solutions, redirect
 from alnuzum_platform.web.security import RateLimiter, Sessions
@@ -149,11 +161,22 @@ REMOVAL_WAIT = timedelta(days=7)
 # seconds: how long a portal may take to say whether it has the application, and to be installed
 ASK_TIME = 120.0
 INSTALL_TIME = 300.0
+# a round asks so many portals at once, a self-hosted one for so many seconds, and all of them for so many:
+# its owner may keep us waiting, and may have as many addresses as they like. One that takes longer than
+# ``SLOW`` comes last in the next round; those the time was not enough for come first
+AT_ONCE, ROUND_ASK_TIME, ROUND_TIME, SLOW = POOL_SHARE, 45.0, 900.0, 15.0
 # an address a page can be framed by, whatever is wrong with it: http, a port, a name inside a network
 ANCESTOR = re.compile(r"https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?")
-# with how many keys of its connections a portal is asked whether the application is there, and how many are
-# tried at the token server to find them among dead ones
-KEYS_ASKED, KEYS_TRIED = 5, 100
+# with how many keys of its connections a portal is asked whether the application is there
+KEYS_ASKED = 5
+# what we sign in our address for the events of a self-hosted portal: at its installation step the time, the
+# user, the member_id and the host; at its installation, for its removal, the member_id and the host
+STEP, REMOVAL = "b24-step", "b24-removal"
+# seconds from the installation step to its ONAPPINSTALL. The event waits in the vendor's queue for minutes; a
+# later update sends the same subscription a fresh key, when the address may be somebody else's
+STEP_AGE = 86400
+# a portal keeps this much of an address for its events, and compares its first 180 characters
+HANDLER_LIMIT = 255
 
 
 def _host_or_none(domain: str) -> str | None:
@@ -185,65 +208,34 @@ async def installed_soon(store: ConnectionStore, member_id: str) -> str | None:
         await asyncio.sleep(INSTALL_POLL)
 
 
-class Answer(Enum):
-    """What a portal says about our application on it."""
-
-    YES = "installed"
-    NO = "not installed"
-    UNCLEAR = "no answer that says either"
-    NO_KEY = "nothing to ask with"
-
-
-async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_id: str) -> Answer:
+async def portal_has_it(
+    store: ConnectionStore, connectors: Connectors, member_id: str, seconds: float | None = None
+) -> Answer:
     """Ask the portal whether our application is installed there, with the keys of the connections it made. A
     dead key proves nothing, nor does that of a dismissed employee (the token server renews it, the portal
-    refuses it), so the next one is tried. A portal that takes longer than ``ASK_TIME`` has not answered:
-    others wait behind it.
-
-    The address of a self-hosted portal is believed only when every key it has is dead. One that lives, or
-    that nobody could say anything of, may be the key of a portal that is somewhere else by now. Nor is one
-    "removed" the last word there: an old copy of the portal has the same ``member_id``, and the application
-    may be gone from the copy alone. One key by which it is installed outweighs that, and so
-    does one that is unclear: what is erased does not come back, a removal is found in a later round too."""
-    keys = await store.portal_keys(member_id, KEYS_TRIED)
-    dead: list[tuple[ConnectionInfo, Mapping[str, str]]] = []
-    unclear, gone = 0, False
+    refuses it), so the next one is tried. A portal that takes longer than ``seconds`` (``ASK_TIME``) has not
+    answered: others wait behind it."""
+    keys = await store.portal_keys(member_id, KEYS_ASKED)
+    if keys and not connectors.bitrix24_asks(member_id):
+        return Answer.UNCLEAR
+    told = False
     try:
-        async with asyncio.timeout(ASK_TIME):
+        async with asyncio.timeout(seconds or ASK_TIME):
             for info, secrets in keys:
-                there = None  # a key we cannot open is still a key: not a proof of anything
-                if secrets is not None:
-                    portal = await store.installed(member_id) or info.endpoint
-                    try:
-                        there = await connectors.bitrix24_installed(info, secrets, store, portal)
-                    except (ConnectionDisabled, ConnectionNotFound):
-                        continue  # disconnected or erased a moment ago
-                    except DeadKey:
-                        dead.append((info, secrets))
-                        continue
-                if there:
-                    return Answer.YES
-                if there is False:
-                    if is_cloud(portal):
-                        return Answer.NO
-                    gone = True
-                    continue
-                unclear += 1
-                if unclear == KEYS_ASKED:
-                    break
-            if unclear:
-                return Answer.UNCLEAR
-            if gone:
-                return Answer.NO
-            if len(keys) == KEYS_TRIED:
-                return Answer.UNCLEAR  # all dead so far, and there are more
-            for info, key in dead[:KEYS_ASKED]:
+                if secrets is None:
+                    continue  # a key we cannot open is still a key: not a proof of anything
                 portal = await store.installed(member_id) or info.endpoint
-                there = await connectors.bitrix24_answers(portal, key)
-                if there is not None:
-                    return Answer.YES if there else Answer.NO
+                try:
+                    there = await connectors.bitrix24_installed(info, secrets, store, portal)
+                except (ConnectionDisabled, ConnectionNotFound):
+                    continue  # disconnected or erased a moment ago
+                if there in (Answer.YES, Answer.NO):
+                    return there
+                told = told or there is Answer.TOLD
     except (CrmUnavailable, CrmRateLimited, TimeoutError):
         return Answer.UNCLEAR
+    if told:
+        return Answer.TOLD
     return Answer.UNCLEAR if keys else Answer.NO_KEY
 
 
@@ -252,31 +244,60 @@ async def sweep_portals(
 ) -> int:
     """Bitrix24 does not repeat an event that did not reach us, so a removal may be lost: portals whose keys
     stopped working are asked, and one that says the application is not there is erased whole. A failure of
-    the network or of a server is not such an answer. Returns how many portals went."""
+    the network or of a server is not such an answer. Returns how many portals went.
+
+    The vendor answers for the cloud, so those portals are asked first. The others stand in the order they
+    came into doubt or were asked last, the slow ones of the last round behind them, and wait for the next
+    round when ``ROUND_TIME`` is over."""
     refs = tuple(refs)
-    erased = 0
-    for member in await store.portals_in_doubt():
-        try:
-            asked = datetime.now(UTC)
-            standing = await store.installation(member)
-            there = await portal_has_it(store, connectors, member)
-            if standing is not None and standing.removed_at is not None and there is Answer.YES:
-                await store.not_removed(member)
-            # with no key: a connection put while the portal's removal erased the rest, or a removal nobody
-            # could confirm, whose portal has not opened the application since
-            lapsed = standing is None or (
-                standing.removed_at is not None and asked - standing.removed_at > REMOVAL_WAIT
-            )
-            if there is not Answer.NO and not (there is Answer.NO_KEY and lapsed):
-                continue
-            gone = await store.forget_portal(member, refs, standing, asked)
-        except Exception:  # one portal must not stop the round; no details: they may hold data
-            log.warning("bitrix24 sweep: a portal failed")
-            continue
-        if gone is not None:
-            erased += 1
-            log.info("bitrix24 sweep: the application is gone from a portal, %d connection(s) erased", gone)
-    return erased
+    waiting = await store.portals_in_doubt()
+    now = time.monotonic()
+    seen = connectors.asked = {m: connectors.asked.get(m, (False, now)) for m in waiting}
+    several = asyncio.Semaphore(AT_ONCE)
+    gone: list[int] = []
+
+    async def ask(member: str) -> None:
+        async with several:
+            began = time.monotonic()
+            seen[member] = (True, began)  # until it has answered
+            try:
+                erased = await _sweep_portal(store, connectors, member, refs)
+            except Exception:  # one portal must not stop the round; no details: they may hold data
+                log.warning("bitrix24 sweep: a portal failed")
+                erased = None
+            seen[member] = (time.monotonic() - began > SLOW, began)
+        if erased is not None:
+            gone.append(erased)
+            log.info("bitrix24 sweep: the application is gone from a portal, %d connection(s) erased", erased)
+
+    order = sorted(waiting, key=lambda m: (m.startswith(BOX), *seen[m]))
+    try:
+        async with asyncio.timeout(ROUND_TIME):
+            await asyncio.gather(*(ask(m) for m in order))
+    except TimeoutError:
+        log.warning("bitrix24 sweep: out of time, the portals not asked come first in the next round")
+    return len(gone)
+
+
+async def _sweep_portal(
+    store: ConnectionStore, connectors: Connectors, member: str, refs: tuple[ConnectionRef, ...]
+) -> int | None:
+    """One portal of a round: how many connections went with it, None when it stays."""
+    asked = datetime.now(UTC)
+    standing = await store.installation(member)
+    seconds = min(ASK_TIME, ROUND_ASK_TIME) if member.startswith(BOX) else ASK_TIME
+    there = await portal_has_it(store, connectors, member, seconds)
+    if standing is not None and standing.removed_at is not None and there is Answer.YES:
+        await store.not_removed(member)
+    since = None if standing is None else standing.removed_at
+    if standing is not None and there is Answer.TOLD:
+        since = await store.told_gone(standing, asked)
+    # with no key: a connection put while the portal's removal erased the rest, or a removal nobody could
+    # confirm, whose portal has not opened the application since
+    lapsed = standing is None or (since is not None and asked - since > REMOVAL_WAIT)
+    if there is Answer.NO or (there in (Answer.NO_KEY, Answer.TOLD) and lapsed):
+        return await store.forget_portal(member, refs, standing, asked)
+    return None
 
 
 def build_bitrix24_router(
@@ -307,16 +328,28 @@ def build_bitrix24_router(
         }
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
-    async def install(store: ConnectionStore, p: Mapping[str, str], *, update: bool = False) -> str:
+    async def install(store: ConnectionStore, p: Mapping[str, str], at: str, *, update: bool = False) -> str:
+        """``at``: what we signed at the installation step of a self-hosted portal."""
         app_token = p["auth[application_token]"]
+        step = sessions.read_at(STEP, at, 4) if at else None
+        if at and (step is None or not connectors.bitrix24_takes(step[3])):
+            return "refused: not an installation step of ours"
+        if step is not None and update:
+            return "refused: an update there runs the installation step"
+        if step is not None and time.time() - int(step[0]) > STEP_AGE:
+            return "refused: long after the installation step"
         try:
             grant = await connectors.bitrix24_grant(p["auth[refresh_token]"])
+            if step is not None:
+                if [grant.user_id, grant.member_id] != step[1:3]:
+                    return "refused: not the user of the installation step"
+                grant = grant.at(step[3])
         except CrmError:
             return "refused"
-        member = grant.member_id
-        note_other(p["auth[member_id]"], member)
-        if not connectors.bitrix24_takes(grant.portal):
+        note_other(p["auth[member_id]"], grant.member_id)
+        if grant.portal is None:  # nobody has shown us where this administrator opened it
             return "refused: a self-hosted portal"
+        member = grant.account
         try:
             admin = await connectors.bitrix24_admin(grant)
         except (CrmUnavailable, CrmRateLimited):
@@ -330,7 +363,9 @@ def build_bitrix24_router(
             # an update never deletes, whatever the portal says about its subscriptions
             if not update and not await connectors.bitrix24_subscribed(grant):
                 gone = await store.forget_earlier(member, refs, sent)
-            await connectors.bitrix24_bind_uninstall(grant)
+            await connectors.bitrix24_bind_uninstall(
+                grant, "" if step is None else sessions.sign_at(REMOVAL, grant.member_id, grant.portal)
+            )
         except CrmError as exc:
             # without the event only the sweep would learn of the portal's removal, and only while a key of a
             # connection is there to ask with: the installation does not count, and the application page asks
@@ -343,24 +378,34 @@ def build_bitrix24_router(
         if recorded is None:
             return "ignored: older than the installation that stands"
         try:
-            await connectors.bitrix24_bind_update(grant)
+            if step is None:
+                await connectors.bitrix24_bind_update(grant)
         except CrmError as exc:
             # an update comes as ONAPPINSTALL too: the installation counts without this one
             log.warning("bitrix24 install: ONAPPUPDATE not bound (%s)", (exc.code or type(exc).__name__)[:40])
         gone += recorded
         return f"installed, {gone} connection(s) of a lost removal deleted" if gone else "installed"
 
-    async def removal(store: ConnectionStore, p: Mapping[str, str]) -> str:
+    async def removal(store: ConnectionStore, p: Mapping[str, str], at: str) -> str:
         """The application token alone does not prove a removal: any employee can learn it from an event of
-        their own subscription. The portal is asked, and a removal it does not confirm waits for the sweep."""
+        their own subscription. The portal is asked, and a removal it does not confirm waits for the sweep.
+        ``at``: what we signed at the installation of a self-hosted portal; the event is of that one alone."""
         app_token = p["auth[application_token]"]
-        standing = await store.installation(p["auth[member_id]"])
-        if standing is None or not standing.signed(app_token):
-            standing = await store.installation_signed(app_token)
-        if standing is None:
-            return "refused"
+        if at:
+            # not compared with the application token: a portal updated at another address has a new one, and
+            # we have the former. The signature says whose event it is, the portal whether it is true
+            box = sessions.read_at(REMOVAL, at, 2)
+            standing = None if box is None else await store.installation(portal_account(*box))
+            if standing is None:
+                return "refused"
+        else:
+            standing = await store.installation(p["auth[member_id]"])
+            if standing is None or not standing.signed(app_token):
+                standing = await store.installation_signed(app_token)
+            if standing is None or not is_cloud(standing.portal):
+                return "refused"
+            note_other(p["auth[member_id]"], standing.member_id)
         member = standing.member_id
-        note_other(p["auth[member_id]"], member)
         sent = sent_at(p)
         if sent is not None and sent < standing.at:
             return "a late removal, installation kept"
@@ -368,7 +413,11 @@ def build_bitrix24_router(
         there = await portal_has_it(store, connectors, member)
         if there is Answer.YES:
             return "refused: the portal has the application"
-        if there is Answer.UNCLEAR:
+        if there in (Answer.UNCLEAR, Answer.TOLD):
+            if there is Answer.TOLD:
+                await store.told_gone(standing, asked)
+            elif at:  # one that has moved never confirms it: what it left goes with its last key
+                await store.removal_waits(standing, asked)
             return "not confirmed by the portal, left to the sweep"
         # with no key at all the application token is the only proof, and an employee may know it. The
         # connections hold no key and nobody can open them again, so they go; the installation waits
@@ -380,25 +429,29 @@ def build_bitrix24_router(
         return f"uninstalled, {gone} connection(s) erased{kept}"
 
     async def proven(refresh: str, portal: str, member: str, lang: str) -> Bitrix24Grant:
-        """Whose the token of a page's request is, by the token server; it must be of the portal the page is
-        shown in, at an address we can send to."""
+        """Whose the token of a page's request is, by the token server, for the address the page is shown at:
+        the one of a cloud portal, or whatever address its user has a self-hosted portal open at."""
         if not connectors.bitrix24_takes(portal):
             raise PageError(403, "e_b24_t", "e_b24_box", lang)
         try:
             grant = await connectors.bitrix24_grant(refresh)
-        except CrmAuthError as exc:
-            why = "e_b24_address" if exc.code == BAD_PORTAL_ADDRESS else "e_b24_open"
-            raise PageError(403, "e_b24_t", why, lang) from None
+        except CrmAuthError:
+            raise PageError(403, "e_b24_t", "e_b24_open", lang) from None
         except CrmError:
             raise PageError(503, "e_b24_t", "e_unreachable", lang) from None
         note_other(member, grant.member_id)
-        if grant.portal != portal:  # the token is good, so its owner may know where the portal really is
-            raise PageError(403, "e_b24_t", "e_b24_other", lang, portal=grant.portal)
+        try:
+            opened = grant.at(portal)
+        except CrmAuthError:
+            # in the cloud: its owner may know where the portal really is
+            if grant.portal is not None:
+                raise PageError(403, "e_b24_t", "e_b24_other", lang, portal=grant.portal) from None
+            raise PageError(403, "e_b24_t", "e_b24_open", lang) from None
         try:
             await check_portal(portal)
         except BlockedAddress:
             raise PageError(403, "e_b24_t", "e_b24_closed", lang) from None
-        return grant
+        return opened
 
     def refuse_address(request: Request, lang: str) -> None:
         """A portal opened over http, on a port or by a name inside a network: its frame gets the reason. The
@@ -417,7 +470,8 @@ def build_bitrix24_router(
         application. A portal binds ``ONAPPINSTALL`` by itself only for an application without that step, so
         the step binds it here with the installing user's token (proven at the token server like an opening
         of the application page), and the page tells the portal's library that the installation is
-        finished: the portal then posts ``ONAPPINSTALL``, which proves everything itself. Nothing is kept."""
+        finished: the portal then posts ``ONAPPINSTALL``, which proves everything itself. Nothing is kept:
+        where a self-hosted portal was open, and to whom, is signed in the address the event comes to."""
         if request.headers.get("sec-fetch-dest") != "iframe":
             return None
         refuse_address(request, portal_lang(request.query_params.get("LANG")))
@@ -434,8 +488,15 @@ def build_bitrix24_router(
         if not refresh or not connectors.bitrix24_app_on():
             raise PageError(403, "e_b24_t", "e_b24_open", lang)
         grant = await proven(refresh, portal, form.get("member_id", ""), lang)
+        at = ""
+        if not is_cloud(portal):
+            if not re.fullmatch(r"[0-9]{1,10}", grant.user_id):
+                raise PageError(403, "e_b24_t", "e_b24_open", lang)
+            at = sessions.sign_at(STEP, str(int(time.time())), grant.user_id, grant.member_id, portal)
+            if len(connectors.bitrix24_events(at)) > HANDLER_LIMIT:
+                raise PageError(403, "e_b24_t", "e_b24_address", lang)
         try:
-            await connectors.bitrix24_bind_install(grant)
+            await connectors.bitrix24_bind_install(grant, at)
         except CrmError as exc:
             raise PageError(503, "e_b24_t", portal_trouble(portal, exc), lang) from None
         request.state.scripts = (BX24_LIBRARY, "'self'")
@@ -460,14 +521,14 @@ def build_bitrix24_router(
             return PlainTextResponse("ok")
         if not counted.allow(ip, request.method):
             raise HookRefused(429)  # lost: a removal is then found by the sweep
-        store = store_of(request)
+        store, at = store_of(request), request.query_params.get("at", "")
         result = "ignored"
         if event == "ONAPPUNINSTALL":
-            result = await removal(store, p)
+            result = await removal(store, p, at)
         elif connectors.bitrix24_app_on():
             try:
                 async with asyncio.timeout(INSTALL_TIME):
-                    result = await install(store, p, update=event == "ONAPPUPDATE")
+                    result = await install(store, p, at, update=event == "ONAPPUPDATE")
             except TimeoutError:
                 result = "refused: the portal is too slow"
         sent = sent_at(p)
@@ -493,13 +554,14 @@ def build_bitrix24_router(
             raise PageError(403, "e_b24_t", "e_b24_open", lang)
         member = form.get("member_id")
         grant = await proven(refresh, portal, member if isinstance(member, str) else "", lang)
-        known = await installed_soon(store_of(request), grant.member_id)
+        known = await installed_soon(store_of(request), grant.account)
         if known is None:
-            # a self-hosted portal without the subscription passes the installation step and sends no event
-            why = "e_b24_not_installed" if is_cloud(portal) else "e_b24_no_subscription"
+            # a self-hosted portal at another address than it was installed at is another one; without the
+            # Market subscription it passes the installation step and sends no event
+            why = "e_b24_not_installed" if is_cloud(portal) else "e_b24_box_new"
             raise PageError(409, "e_b24_t", why, lang)
-        if known != portal:
-            await store_of(request).portal_moved(grant.member_id, portal)
+        if known != portal:  # never of a self-hosted one: it is kept under its address
+            await store_of(request).portal_moved(grant.account, portal)
         return portal, grant
 
     @router.api_route("/b24/app", methods=["GET", "POST"])
@@ -525,7 +587,7 @@ def build_bitrix24_router(
             mine = [
                 c
                 for c in await store.list(Sessions.owner(sid))
-                if c.crm is CrmKind.BITRIX24 and c.account == grant.member_id and c.status != "disabled"
+                if c.crm is CrmKind.BITRIX24 and c.account == grant.account and c.status != "disabled"
             ]
             if not mine or any(c.meta.get("user") != grant.user_id for c in mine):
                 sid = None
@@ -545,7 +607,7 @@ def build_bitrix24_router(
                 portal,
                 secrets,
                 label=portal,
-                account=grant.member_id,
+                account=grant.account,
                 meta={
                     "web": f"https://{portal}",
                     "via": "app",

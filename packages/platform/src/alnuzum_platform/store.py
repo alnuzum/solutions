@@ -16,7 +16,9 @@ the Zoho hosts against the CRM's own domains, the Odoo address and a self-hosted
 webhook or of the application) for https, a public name and public IPs. The addresses of Odoo and of every
 Bitrix24 are looked at again on every connect, see ``netguard``.
 
-A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the application's
+A connection of the Bitrix24 application has what its portal is kept under as its ``account``: the
+``member_id`` of a cloud portal, the ``member_id`` and the address together of a self-hosted one
+(``portal_account`` of the adapter); below, ``member_id`` of an installation is that. The application's
 removal from the portal erases exactly those, and leaves webhook connections of the same portal (``account``
 is their host) alone. Its ``meta["opened"]`` (epoch seconds) is the last time the portal opened the
 application page for it: one opened since a removal belongs to the installation after it, and stays.
@@ -35,11 +37,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from alnuzum_crm.bitrix24 import check_portal, parse_webhook, portal_host
+from alnuzum_crm.bitrix24 import BOX, check_portal, parse_webhook, portal_host
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.netguard import check_public_url
 from alnuzum_crm.oauth import (
@@ -94,6 +96,8 @@ class QuotaExceeded(RuntimeError):
 
 
 STATE_TTL = timedelta(minutes=15)
+#: in ``meta`` of a connection: since when the token server says that its portal has no application (epoch)
+TOLD = "told"
 LOCKS_KEPT = 1024
 
 
@@ -206,8 +210,8 @@ class Rotation:
 
 @dataclass(frozen=True)
 class Installation:
-    """A portal where the Bitrix24 application is installed. ``at``: when the portal sent the last event of
-    an installation or an update we took, by its own clock."""
+    """A portal where the Bitrix24 application is installed; ``member_id``: what it is kept under. ``at``:
+    when the portal sent the last event of an installation or an update we took, by its own clock."""
 
     member_id: str
     portal: str
@@ -516,11 +520,13 @@ class ConnectionStore:
                 self._erase(row, "expired")
         return held
 
-    async def list_active(self, limit: int = 500) -> Sequence[ConnectionInfo]:
+    async def list_active(self, limit: int = 500, *, boxes: bool = True) -> Sequence[ConnectionInfo]:
+        """``boxes``: whether with the connections our application made on self-hosted Bitrix24 portals."""
         async with self._sessions() as session:
             rows = await session.execute(
                 select(CrmConnection)
                 .where(CrmConnection.status == "active")
+                .where(true() if boxes else CrmConnection.account.not_like(f"{BOX}%"))
                 .order_by(CrmConnection.checked_at.asc().nulls_first())
                 .limit(limit)
             )
@@ -647,7 +653,9 @@ class ConnectionStore:
                 return None
             await self._moved(session, row, portal)
             row.app_token_hash, row.installed_at = digest, at
-            row.removed_at = None
+            if row.removed_at is not None:
+                row.removed_at = None
+                await self._untold(session, member_id)
             return await self._purge_portal(session, member_id, refs, at) if new else 0
 
     @staticmethod
@@ -669,8 +677,9 @@ class ConnectionStore:
         )
 
     async def portal_moved(self, member_id: str, portal: str) -> None:
-        """The token server named another address of an installed portal: a portal is its ``member_id``, which
-        stays when the address changes, so the installation goes on at the new one."""
+        """The token server named another address of an installed cloud portal: it is its ``member_id``, which
+        stays when the address changes, so the installation goes on at the new one. A self-hosted portal does
+        not move: at another address it is another one."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is not None:
@@ -775,12 +784,68 @@ class ConnectionStore:
                 row.removed_at = row.removed_at or before
             return await self._purge_portal(session, member_id, refs, before)
 
+    async def removal_waits(self, standing: Installation, before: datetime) -> None:
+        """A removal of this installation, asked about at ``before``, that its own address has not confirmed:
+        everything stays and the installation is marked."""
+        async with self._sessions.begin() as session:
+            await session.execute(
+                update(Bitrix24Install)
+                .where(
+                    Bitrix24Install.member_id == standing.member_id,
+                    Bitrix24Install.installed_at == standing.at,
+                    Bitrix24Install.app_token_hash == standing.app_token_hash,
+                    Bitrix24Install.removed_at.is_(None),
+                )
+                .values(removed_at=before)
+            )
+
+    async def told_gone(self, standing: Installation, at: datetime) -> datetime:
+        """The token server says, asked at ``at``, that the application is not installed, and the portal says
+        nothing. Marks this installation like ``removal_waits`` (one made while it was asked is another) and
+        returns since when the server says so. That time is its own (``meta["told"]`` of every connection that
+        holds a key), whoever posted a removal before; a connection made or opened since has none, and the
+        time starts anew."""
+        async with self._sessions.begin() as session:
+            install = await session.get(Bitrix24Install, standing.member_id, with_for_update=True)
+            asked_about = (standing.at, standing.app_token_hash)
+            if install is None or (install.installed_at, install.app_token_hash) != asked_about:
+                return at
+            install.removed_at = install.removed_at or at
+            keys = await self._with_keys(session, standing.member_id)
+            told = [(row.meta or {}).get(TOLD) for row in keys]
+            since = min((t for t in told if isinstance(t, int)), default=None)
+            if since is None or not all(isinstance(t, int) for t in told):
+                since = int(at.timestamp())
+                for row in keys:
+                    row.meta = (row.meta or {}) | {TOLD: since}
+            return datetime.fromtimestamp(since, UTC)
+
+    @staticmethod
+    async def _with_keys(session: AsyncSession, member_id: str) -> Sequence[CrmConnection]:
+        found = await session.execute(
+            select(CrmConnection)
+            .where(
+                CrmConnection.crm == CrmKind.BITRIX24.value,
+                CrmConnection.account == member_id,
+                CrmConnection.secret.is_not(None),
+            )
+            .with_for_update()
+        )
+        return found.scalars().all()
+
+    @classmethod
+    async def _untold(cls, session: AsyncSession, member_id: str) -> None:
+        for row in await cls._with_keys(session, member_id):
+            if TOLD in (row.meta or {}):
+                row.meta = {k: v for k, v in row.meta.items() if k != TOLD}
+
     async def not_removed(self, member_id: str) -> None:
         """The portal says it has the application: a removal that waited for its proof was not one."""
         async with self._sessions.begin() as session:
-            await session.execute(
-                update(Bitrix24Install).where(Bitrix24Install.member_id == member_id).values(removed_at=None)
-            )
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is not None:
+                row.removed_at = None
+                await self._untold(session, member_id)
 
     @classmethod
     async def _purge_portal(

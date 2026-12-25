@@ -154,10 +154,20 @@ async def test_odoo_through_the_network_guard() -> None:
 
 
 async def test_guard_reaches_a_host_listed_ipv6_first() -> None:
-    """A host whose DNS gives IPv6 first is reached from a network without IPv6 (CI runners, Docker)."""
+    """A host whose DNS gives IPv6 first is reached from a network without IPv6 (CI runners, Docker). Somebody
+    else's site may be down for a moment, so one of three is enough: a guard that stops at IPv6 reaches none."""
+    failed = []
     async with httpx.AsyncClient(transport=GuardedTransport(), timeout=20) as client:
-        resp = await client.get("https://nextcloud.com/", follow_redirects=False)
-    assert resp.status_code < 500
+        for host in ("pypi.org", "www.wikipedia.org", "www.python.org"):
+            try:
+                resp = await client.get(f"https://{host}/", follow_redirects=False)
+            except httpx.TransportError as exc:
+                failed.append(f"{host}: {exc!r}")
+                continue
+            if resp.status_code < 500:
+                return
+            failed.append(f"{host}: {resp.status_code}")
+    pytest.fail("; ".join(failed))
 
 
 # --- the lookups the mail triage added: companies by their requisites, users, a deal's stage and lead ---

@@ -75,6 +75,22 @@ class Sessions:
             return None
         return sid, portal
 
+    def sign_at(self, purpose: str, *fields: str) -> str:
+        """What we say to ourselves in an address a self-hosted Bitrix24 portal posts its events to: the
+        fields and our signature of them for one ``purpose``. Only the last field, the host, may have a dot;
+        every character stands in an address as it is."""
+        said = ".".join(fields)
+        return f"{_mac(self._secret, purpose, said)}.{said}"
+
+    def read_at(self, purpose: str, value: str, count: int) -> list[str] | None:
+        """The ``count`` fields we signed for this purpose, or None for anything else."""
+        if not value.isascii():
+            return None
+        sig, _, said = value.partition(".")
+        fields = said.split(".", count - 1)
+        expected = _mac(self._secret, purpose, said)
+        return fields if hmac.compare_digest(sig, expected) and len(fields) == count else None
+
     def set_frame_cookie(self, response: Response, sid: str, portal: str) -> None:
         """A cookie of the portal's frame: sent there (``SameSite=None``) and kept apart from the top-level
         one (``Partitioned``: keyed by the portal's site). Written by hand: the cookie module of Python before
@@ -189,7 +205,9 @@ UNLIMITED = frozenset({"/health", "/hooks/voice/telegram", "/hooks/bitrix24/even
 
 
 def make_middleware(
-    sessions_of: Callable[[Request], Sessions | None], limiter: RateLimiter
+    sessions_of: Callable[[Request], Sessions | None],
+    limiter: RateLimiter,
+    open_to: Callable[[str], bool] = lambda portal: True,
 ) -> Callable[[Request, Handler], Awaitable[Response]]:
     async def middleware(request: Request, call_next: Handler) -> Response:
         path = request.url.path
@@ -216,7 +234,7 @@ def make_middleware(
             request.state.sid = sessions.verify(request.cookies.get(sessions.cookie))
             if request.state.sid is None and request.headers.get("sec-fetch-dest", "iframe") == "iframe":
                 found = sessions.verify_frame(request.cookies.get(sessions.frame_cookie))
-                if found is not None:
+                if found is not None and open_to(found[1]):
                     request.state.sid, request.state.frame = found
                     framed = True
         response = await call_next(request)

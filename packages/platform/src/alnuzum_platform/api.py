@@ -63,6 +63,9 @@ AT_ONCE = POOL_SHARE
 # and each for so many seconds: 500 connections that answer in a second take two minutes, 500 that never
 # answer take an hour and a half
 CHECK_TIME = 45.0
+# how long the keys that are due wait for the round that asks with them: one may be the last key of a portal
+# whose removal never reached us, and without it nobody finds that removal
+ASKED_FIRST = 600.0
 # at the end of the service: for the exchanges of tokens under way, whose new token would be lost. Docker
 # kills the process ten seconds after it was told to stop
 EXCHANGE_WAIT = 8.0
@@ -162,8 +165,25 @@ async def sweep(
     """Check every active connection once: access removed on the CRM side (an uninstalled amoCRM
     integration, a deleted Bitrix24 webhook, a revoked Zoho or Odoo key) turns it to
     ``reauth_required``. A portal that removed our Bitrix24 application is erased whole, with the rows the
-    solutions name its connections in (``refs``). Returns (checked, lost)."""
-    active = await store.list_active()
+    solutions name its connections in (``refs``). Then ``erase_old``. Returns (checked, lost). The service
+    runs the two apart (``sweep_forever``): what is due does not wait for anybody's server."""
+    found = await ask_crms(store, connectors, refs)
+    await erase_old(store, connectors)
+    return found
+
+
+async def erase_old(store: ConnectionStore, connectors: Connectors) -> None:
+    """The keys nobody has used for ``EXPIRE_DAYS``, and old OAuth windows."""
+    for kind, held in await store.expire_unseen(EXPIRE_DAYS):
+        await connectors.revoke(kind, held)
+    await store.purge_states()
+
+
+async def ask_crms(
+    store: ConnectionStore, connectors: Connectors, refs: Iterable[ConnectionRef] = ()
+) -> tuple[int, int]:
+    """The half of a round that waits for the servers of others."""
+    active = await store.list_active(boxes=connectors.settings.bitrix24_app_self_hosted)
     several = asyncio.Semaphore(AT_ONCE)
 
     async def check(info: ConnectionInfo) -> bool:
@@ -175,35 +195,53 @@ async def sweep(
 
     # a server its customer runs may take as long as it likes to answer: the others do not wait for it
     checked, lost = len(active), sum(await asyncio.gather(*(check(i) for i in active)))
-    # before the keys nobody uses are erased: a portal is asked with them
     await sweep_portals(store, connectors, refs)
-    for kind, held in await store.expire_unseen(EXPIRE_DAYS):
-        await connectors.revoke(kind, held)
-    await store.purge_states()
     return checked, lost
 
 
+async def _ask_round(app: FastAPI, store: ConnectionStore) -> None:
+    try:
+        checked, lost = await ask_crms(store, app.state.connectors, app.state.connection_refs)
+        log.info("sweep: %d checked, %d lost access", checked, lost)
+    except Exception:
+        log.exception("sweep round failed")
+
+
 async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | None = None) -> None:
-    while True:
-        await asyncio.sleep(minutes * 60)
-        store: ConnectionStore | None = app.state.store
-        if store is not None:
+    """Every ``minutes``: the CRMs are asked in a task of its own, one round at a time, and what is erased by
+    its age goes at once, however long somebody's server takes to answer; keys wait ``ASKED_FIRST``."""
+    asking: asyncio.Task[None] | None = None
+    try:
+        while True:
+            await asyncio.sleep(minutes * 60)
+            store: ConnectionStore | None = app.state.store
+            if store is not None:
+                if asking is None or asking.done():
+                    asking = asyncio.create_task(_ask_round(app, store))
+                else:
+                    log.warning("sweep: the last round is still asking")
+            # apart from the round: a failure there must not keep the journal beyond the days the policy names
             try:
-                checked, lost = await sweep(store, app.state.connectors, app.state.connection_refs)
-                log.info("sweep: %d checked, %d lost access", checked, lost)
+                await app.state.rest_journal.purge()
             except Exception:
-                log.exception("sweep round failed")
-        # apart from the round: a failure there must not keep the journal beyond the days the policy names
-        try:
-            await app.state.rest_journal.purge()
-        except Exception:
-            log.exception("sweep of the bitrix24 journal failed")
-        for solution in solutions or []:
-            if solution.sweep is not None:
+                log.exception("sweep of the bitrix24 journal failed")
+            for solution in solutions or []:
+                if solution.sweep is not None:
+                    try:
+                        await solution.sweep(app)
+                    except Exception:
+                        log.exception("sweep of %s failed", solution.slug)
+            if store is not None and asking is not None:
+                await asyncio.wait({asking}, timeout=ASKED_FIRST)
                 try:
-                    await solution.sweep(app)
+                    await erase_old(store, app.state.connectors)
                 except Exception:
-                    log.exception("sweep of %s failed", solution.slug)
+                    log.exception("sweep of old connections failed")
+    finally:
+        if asking is not None:
+            asking.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asking
 
 
 def create_app(
@@ -270,7 +308,9 @@ def create_app(
     app.state.store = None
     limiter = RateLimiter(settings.rate_per_minute, settings.rate_post_per_minute)
     app.state.limiter = limiter
-    app.middleware("http")(make_middleware(lambda _: sessions if web_on else None, limiter))
+    app.middleware("http")(
+        make_middleware(lambda _: sessions if web_on else None, limiter, connectors.bitrix24_takes)
+    )
 
     @app.exception_handler(PageError)
     async def page_error(request: StarletteRequest, exc: PageError) -> HTMLResponse:

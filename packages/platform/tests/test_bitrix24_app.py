@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm import bitrix24
 from alnuzum_crm.http import RateLimiter
-from alnuzum_platform.api import sweep
+from alnuzum_platform.api import sweep, sweep_forever
 from alnuzum_platform.solutions import Solution, discover
 from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
@@ -54,7 +54,8 @@ class B24Net(Net):
         self.expired: set[str] = set()  # ones the portals call expired
         self.bind_fails = False  # event.bind refused by the portal
         self.bind_lost = False  # the portal subscribed us, and its answer did not come
-        self.user_of: dict[str, str] = {}  # access token -> its user; user "1" is the portal's administrator
+        self.user_of: dict[str, str] = {}  # access token -> its user
+        self.admins = {"1"}  # users the portals call their administrators
         # the application's subscriptions in each portal: an update of the application keeps them, only its
         # removal deletes them (apidocs.bitrix24.ru/settings/app-update.html)
         self.handlers: set[tuple[str, str, str]] = set()
@@ -149,7 +150,7 @@ class B24Net(Net):
         if host in self.portals and path == "/rest/user.admin.json":
             self.requests.append(request)
             auth = json.loads(request.content or b"{}").get("auth", "")
-            return httpx.Response(200, json={"result": self.user_of.get(auth) == "1"})
+            return httpx.Response(200, json={"result": self.user_of.get(auth) in self.admins})
         if host in self.portals and path.endswith("/crm.deal.list.json"):
             self.requests.append(request)
             return httpx.Response(200, json={"result": [], "total": 0})
@@ -916,6 +917,31 @@ async def later(engine: AsyncEngine, days: float) -> None:
             text("UPDATE bitrix24_installs SET removed_at = removed_at - make_interval(secs => :s)"),
             {"s": days * 86400},
         )
+
+
+async def test_a_lost_removal_is_found_with_a_key_that_is_due_in_the_same_round(
+    app: FastAPI,
+    net: B24Net,
+    engine: AsyncEngine,
+) -> None:
+    """The last key goes after the portal was asked with it: without a key nobody would find the removal."""
+    await install(app, net)
+    await open_app(frame(app), net)
+    net.remove()
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE crm_connections SET seen_at = now() - interval '31 days'"))
+    task = asyncio.create_task(sweep_forever(app, 0))
+    try:
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if not await rows(engine, "SELECT id FROM crm_connections WHERE secret IS NOT NULL"):
+                break
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == []
+    assert await rows(engine, "SELECT id FROM crm_connections") == []
 
 
 @pytest.mark.usefixtures("no_rules")

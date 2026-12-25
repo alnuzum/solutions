@@ -26,6 +26,7 @@ never a token, an address, a parameter or a value.
 import asyncio
 import base64
 import contextlib
+import hashlib
 import logging
 import re
 from collections import Counter
@@ -231,6 +232,20 @@ def portal_host(raw: str) -> str:
     elif not _ZONE.fullmatch(labels[-1]) or labels[-1] in INTERNAL_ZONES:
         raise ValueError("not a public name of a Bitrix24 portal")
     return host
+
+
+#: how what a self-hosted portal is kept under begins
+BOX = "box:"
+
+
+def portal_account(member_id: str, portal: str) -> str:
+    """What a portal of the application is kept under. In the cloud it is the ``member_id``. A self-hosted one
+    is its ``member_id`` together with the address the application was opened at: anybody may show us any
+    address, and what one address says must decide about nothing kept for another. 64 characters; the colon is
+    in no ``member_id``, and the host of a webhook has a dot."""
+    if is_cloud(portal):
+        return member_id
+    return BOX + hashlib.sha256(f"{member_id}@{portal}".encode()).hexdigest()[:60]
 
 
 async def check_portal(host: str) -> None:

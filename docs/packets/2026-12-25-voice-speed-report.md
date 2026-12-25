@@ -1,7 +1,7 @@
 # Packet "voice-speed": report
 
-Branch `voice-speed` from a733f00 (`b24-self-hosted`). Not merged, no pull request. Nothing here was tried on
-a live portal: the numbers are from a portal in memory (`alnuzum_crm.testing.MemoryPortal`) that answers in
+Branch `voice-speed` from a733f00 (`b24-self-hosted`), merged as #59; live numbers are in "Live, after the merge". The
+others are from a portal in memory (`alnuzum_crm.testing.MemoryPortal`) that answers in
 0.11 s, the real limiter, 1 s for the speech and 2.5 s for the model. The old code gives there what production
 gave: two notes at once took 54 s and 104 requests, on production 55 and 57 s.
 
@@ -55,9 +55,24 @@ A self-hosted portal has limits its owner sets, some are off by default.
   Zoho: 2 and 3-13 a spelling, 14-54 (20-80), 10 a second. Odoo: about 7 and 3 a spelling, 19 (25), 10 a second.
 - Stages take a request for each pipeline: ten pipelines add a second. Not changed.
 
+## Live, after the merge
+
+Pull request #59. The demo portal of Bitrix24 (cloud), two notes at once by the form of the page, ru-02 and uz-02:
+
+| | s | requests | refused |
+|---|---|---|---|
+| stand, before | 56.4 and 51.9 | 110 | 0 |
+| stand, after | 6.4 and 7.4 | 20 (10 of them batches, 0.24 s each) | 0 |
+| stand, after, catalog kept | 4.9 | 5 | 0 |
+| production, after | 5.9 and 7.3 | 20 | 0 |
+| production, the Telegram bot, one after another | 6.1 and 8.5 | | |
+
+The deal and the changes are the same in every run, and right. So `start` and `result_next` inside a batch and the filter
+of `catalog.product.list` as text work on a live portal; its lists inside a batch take less than a request of their own.
+
 ## Not checked
 
-- A live portal: `result_next` and `start` inside a batch, `catalog.product.list` with its filter as text, how
-  long 25 searches take in one request on a large portal. The journal should show ten requests for a cold note.
+- How long 25 searches take in one request on a large portal: the demo one is small. A live portal with more than 200
+  products.
 - The full suite and coverage: CI. Run here: `packages/crm`, voice-to-crm, contract-check, mail-triage (833
   passed), the Bitrix24 application of the platform, the catalog of order-to-deal; ruff, mypy, bandit as in CI.
