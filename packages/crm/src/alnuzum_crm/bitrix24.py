@@ -21,6 +21,7 @@ Market asks a server-side application to keep such a journal. It gets the names 
 never a token, an address, a parameter or a value.
 """
 
+import asyncio
 import base64
 import contextlib
 import logging
@@ -278,6 +279,10 @@ BUSY_CODES = frozenset(
 )
 
 
+#: how many times a search of a tax field the portal was too busy for is asked again
+BUSY_REPEATS = 2
+
+
 def _busy(exc: CrmError) -> bool:
     return isinstance(exc, CrmRateLimited | CrmUnavailable | CrmAuthError) or exc.code in BUSY_CODES
 
@@ -298,12 +303,14 @@ def _tax_search(number: str) -> dict[str, tuple[str, dict[str, Any]]]:
 KZ_KEYS = frozenset(TAX_FIELDS) - {"inn"}
 
 
-def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str]]:
+def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str], CrmError | None]:
     """What ``_tax_search`` gave: the companies, those found by RQ_INN first, and the fields this portal
-    answers about. A row counts only when it holds the number: a portal that passes over a filter it does not
-    know (as it does with %WEB, %EMAIL and %PHONE) gives its first companies, and the deal would go to a
-    stranger. The right one may then be on a later page: not found by this field. A field it refuses is left out, as if it were not there. When the portal was only busy
-    and nothing is found, that is raised: a company made now could be a second one."""
+    answers about; a field it refuses is left out, as if it were not there. Last, the error of a field the
+    portal was too busy for: with nothing found nobody can say the company is not there.
+
+    A row counts only when it holds the number: a portal that passes over a filter it does not know (as it
+    does with %WEB, %EMAIL and %PHONE) gives its first companies, and the deal would go to a stranger. The
+    right one may then be on a later page: not found by this field."""
     ids: list[int] = []
     known: list[str] = []
     late: CrmError | None = None
@@ -314,9 +321,7 @@ def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str
             continue
         known.append(name)
         ids += [int(r["ENTITY_ID"]) for r in _rows(found, key) if digits(r.get(name)) == number]
-    if late is not None and not ids:
-        raise late
-    return ids, known
+    return ids, known, late
 
 
 def _tax_numbers(row: dict[str, Any]) -> list[str]:
@@ -489,6 +494,23 @@ class Bitrix24(CRM):
         found = result.get("result")
         return (found if isinstance(found, dict) else {}) | failed
 
+    async def _find(self, cmds: dict[str, tuple[str, dict[str, Any]]], number: str) -> dict[str, Any]:
+        """A batch of searches. The answer to it is 200 even when the portal was too busy for one of them, so
+        ``HttpCore`` does not repeat it: the tax fields left without an answer are asked again here, alone,
+        while no company is found by the number."""
+        found = await self._batch(cmds, optional=KZ_KEYS)
+        for attempt in range(1, min(self._core.retry.max_retries, BUSY_REPEATS) + 1):
+            late = {k: cmds[k] for k, got in found.items() if isinstance(got, CrmError) and _busy(got)}
+            if not late or _tax_owners(found, number)[0]:
+                break
+            await asyncio.sleep(self._core.retry.delay(attempt, None))
+            try:
+                again = await self._batch(late, optional=KZ_KEYS)
+            except (CrmRateLimited, CrmUnavailable):
+                break  # what the other searches found still counts
+            found = {k: got for k, got in found.items() if k not in late} | again
+        return found
+
     async def _list(self, method: str, params: dict[str, Any], limit: int) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         start: Any = 0
@@ -512,7 +534,9 @@ class Bitrix24(CRM):
         known = ["RQ_INN"]
         if company.inn:
             number = digits(company.inn)
-            ids, known = _tax_owners(await self._batch(_tax_search(number), optional=KZ_KEYS), number)
+            ids, known, late = _tax_owners(await self._find(_tax_search(number), number), number)
+            if late is not None and not ids:
+                raise late  # a company made now could be a second one
             if ids:
                 return str(min(ids))
         rows = await self._list(
@@ -634,8 +658,8 @@ class Bitrix24(CRM):
                 "crm.company.list",
                 {"filter": {"%TITLE": keys["name"]}, "select": ["ID"], "order": {"ID": "ASC"}},
             )
-        found = await self._batch(cmds, optional=KZ_KEYS)
-        ids, _ = _tax_owners(found, keys["inn"]) if keys.get("inn") else ([], [])
+        found = await self._find(cmds, keys.get("inn", ""))
+        ids, _, late = _tax_owners(found, keys.get("inn", ""))
         # the site again by its host: a portal that ignored the filter would give its first 50 companies
         ids += [
             int(r["ID"])
@@ -648,6 +672,8 @@ class Bitrix24(CRM):
                 ids += [int(x) for x in dup.get("COMPANY", [])]
         ids += [int(r["ID"]) for r in _rows(found, "name")]
         wanted = list(dict.fromkeys(ids))[:limit]
+        if late is not None and not wanted:
+            raise late
         if not wanted:
             return []
         read = await self._batch(

@@ -31,6 +31,8 @@ class Portal:
         self.requisites = [dict(r) for r in requisites]
         self.companies = {str(r["ENTITY_ID"]): "ТОО Ромашка" for r in self.requisites}
         self.refuses: dict[str, dict[str, str]] = {}  # a tax field -> the error of a method that names it
+        self.busy_times: int | None = None  # how many batches ``refuses`` lasts; None: for ever
+        self.batches: list[list[str]] = []
         self.passes_over: set[str] = set()  # tax fields whose filter it ignores without an error
         self.posts: list[str] = []
         self.added: list[dict[str, Any]] = []
@@ -65,6 +67,8 @@ class Portal:
                 return None, error
             self.added.append(p["fields"])
             return 40, None
+        if method == "crm.duplicate.findbycomm":  # duplicates/crm-duplicate-find-by-comm.md
+            return {"COMPANY": [9]}, None
         assert method == "crm.company.add", method
         return 61, None
 
@@ -77,12 +81,21 @@ class Portal:
             return httpx.Response(400, json=error) if error else httpx.Response(200, json={"result": result})
         # settings/how-to-call-rest-api/batch.md: with halt 0 a failure goes to result_error under its key
         done, errors = {}, {}
+        self.batches.append(list(params["cmd"]))
+        if self.busy_times is not None:
+            self.busy_times -= 1
+            if self.busy_times < 0:
+                self.refuses = {}
         for key, cmd in params["cmd"].items():
             name, _, query = cmd.partition("?")
             nested: dict[str, Any] = {}
             for path, value in parse_qsl(query):
-                first, second, *third = re.findall(r"[^\[\]]+", path)
-                if third or first == "select":
+                first, *rest = re.findall(r"[^\[\]]+", path)
+                if not rest:
+                    nested[first] = value
+                    continue
+                second, *third = rest
+                if third or first in ("select", "values"):
                     node = nested.setdefault(first, {}) if third else nested
                     node.setdefault(second if third else first, []).append(value)
                 else:
@@ -94,11 +107,11 @@ class Portal:
                 done[key] = result
         return httpx.Response(200, json={"result": {"result": done or [], "result_error": errors or []}})
 
-    def crm(self) -> Bitrix24:
+    def crm(self, retries: int = 0) -> Bitrix24:
         return Bitrix24(
             "https://acme.bitrix24.kz/rest/1/abcdef123456/",
             rate=1000,
-            retry=RetryPolicy(max_retries=0),
+            retry=RetryPolicy(max_retries=retries, backoff=0.0),
             transport=httpx.MockTransport(self.handler),
         )
 
@@ -286,3 +299,45 @@ async def test_a_busy_portal_is_not_a_refusal(answer: dict[str, str]) -> None:
             with pytest.raises(Exception, match="requisite") as caught:
                 await search
             assert isinstance(caught.value, CrmRateLimited) == (answer is BUSY)
+
+
+@pytest.mark.parametrize("answer", [BUSY, BROKEN])
+@pytest.mark.parametrize("known", [True, False])
+async def test_a_field_the_portal_was_busy_for_is_asked_again(answer: dict[str, str], known: bool) -> None:
+    """The answer to a batch is 200 even when one of its searches met the limit: before the BIN the company was
+    simply found or made, and it still is."""
+    portal = Portal(requisites=[{"ENTITY_ID": "7", "RQ_BIN": BIN}] if known else [])
+    portal.refuses, portal.busy_times = {"RQ_BIN": answer}, 2
+    async with portal.crm(retries=4) as crm:
+        ref = await crm.find_or_create_company(CompanyIn("Другое имя", inn=BIN))
+    assert (ref.id, ref.created) == (("7", False) if known else ("61", True))
+    assert portal.batches == [["inn", "bin", "iin"], ["bin"], ["bin"]]  # only what had no answer
+
+
+async def test_a_field_busy_for_good_makes_no_second_company() -> None:
+    portal = Portal()
+    portal.refuses = {"RQ_BIN": BUSY}
+    async with portal.crm(retries=4) as crm:
+        with pytest.raises(CrmRateLimited):
+            await crm.find_or_create_company(CompanyIn("Другое имя", inn=BIN))
+    assert portal.batches == [["inn", "bin", "iin"], ["bin"], ["bin"]]
+    assert "crm.company.add" not in portal.posts
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_a_busy_tax_field_does_not_hide_what_another_key_found(
+    monkeypatch: pytest.MonkeyPatch, lost: bool
+) -> None:
+    portal = Portal(requisites=[{"ENTITY_ID": "9", "RQ_INN": "7702222222"}])
+    portal.refuses = {"RQ_BIN": BUSY}
+    real = portal.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if lost and list(json.loads(request.content).get("cmd", ())) == ["bin"]:
+            raise httpx.ConnectTimeout("the repeat did not come through")
+        return real(request)
+
+    monkeypatch.setattr(portal, "handler", handler)
+    async with portal.crm(retries=2) as crm:
+        (hit,) = await crm.find_companies(inn=BIN, email="info@romashka.kz")
+    assert (hit.id, hit.inn) == ("9", "7702222222")
