@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import logging
 import re
 import unicodedata
 from abc import ABC, abstractmethod
@@ -493,6 +494,8 @@ def dec(value: object) -> Decimal | None:
     return number if small and abs(number.adjusted()) <= ORDER_LIMIT else None
 
 
+log = logging.getLogger("alnuzum_crm")
+
 #: the code of an error for an answer that is not what the method gives
 BAD_ANSWER = "BAD_ANSWER"
 
@@ -520,7 +523,9 @@ def answers_checked[C: type["CRM"]](cls: C) -> C:
                 return await method(self, *args, **kw)
             except BlockedAddress:
                 raise
-            except (TypeError, KeyError, AttributeError, IndexError, ValueError, ArithmeticError):
+            except (TypeError, KeyError, AttributeError, IndexError, ValueError, ArithmeticError) as exc:
+                # it may be a fault of ours as well. No text: it may quote a value
+                log.warning("%s %s: %s", self.kind.value, method.__name__, type(exc).__name__)
                 raise bad_answer(self.kind.value) from None
 
         return run

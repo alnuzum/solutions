@@ -473,20 +473,23 @@ def build_bitrix24_router(
         }
         if grant.user_id:
             secrets["user_id"] = grant.user_id
-        info = await store.put(
-            Sessions.owner(sid),
-            CrmKind.BITRIX24,
-            portal,
-            secrets,
-            label=portal,
-            account=grant.member_id,
-            meta={
-                "web": f"https://{portal}",
-                "via": "app",
-                "user": grant.user_id,
-                "opened": int(time.time()),
-            },
-        )
+        try:
+            info = await store.put(
+                Sessions.owner(sid),
+                CrmKind.BITRIX24,
+                portal,
+                secrets,
+                label=portal,
+                account=grant.member_id,
+                meta={
+                    "web": f"https://{portal}",
+                    "via": "app",
+                    "user": grant.user_id,
+                    "opened": int(time.time()),
+                },
+            )
+        except BlockedAddress:  # the name was fine a moment ago
+            raise PageError(403, "e_b24_t", "e_b24_closed", lang) from None
         request.state.sid, request.state.frame, request.state.issue_frame = sid, portal, sid
         log.info("bitrix24 app opened: connection %s", info.id)
         solutions = portal_solutions(templates)

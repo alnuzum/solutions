@@ -68,7 +68,7 @@ class RetryPolicy:
     statuses: frozenset[int] = field(default_factory=lambda: frozenset({429, 500, 502, 503, 504}))
 
     def delay(self, attempt: int, retry_after: str | None) -> float:
-        if retry_after and retry_after.strip().isdigit():
+        if retry_after and retry_after.isascii() and retry_after.strip().isdigit():
             return min(float(retry_after), self.max_delay)
         return float(min(self.backoff * 2 ** (attempt - 1), self.max_delay))
 
@@ -112,8 +112,7 @@ async def _bounded(got: httpx.Response, limit: int) -> httpx.Response:
             raise _Oversize
         return got
     encoding = got.headers.get("content-encoding", "identity").strip().lower()
-    if encoding not in (*_ZIPPED, "identity", ""):
-        raise zlib.error("an encoding nobody asked for")
+    # any other name (``utf-8``, ``none``) is of a body that is not packed: we ask for these alone
     # 47: the header says whether it is gzip or zlib. httpx unpacks a piece whole, whatever it unpacks into
     unzip = zlib.decompressobj(47) if encoding in _ZIPPED else None
     body, wire = bytearray(), 0
@@ -231,7 +230,7 @@ class HttpCore:
                 if big:
                     raise self.too_large() from None
                 raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm) from None
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, ssl.SSLError) as exc:  # the second: a broken record of TLS
                 seen(type(exc).__name__)
                 if _bad_certificate(exc):
                     raise CrmUnavailable(

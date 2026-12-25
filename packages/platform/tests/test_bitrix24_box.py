@@ -19,6 +19,7 @@ from alnuzum_crm.http import BAD_CERTIFICATE
 from alnuzum_crm.testing import NO_METHOD
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform import api
+from alnuzum_platform import store as store_module
 from alnuzum_platform.api import sweep
 from alnuzum_platform.web import bitrix24_app
 
@@ -535,3 +536,18 @@ async def test_a_portal_without_its_crm_module_is_not_called_unreachable(
     form = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
     assert form.status_code == 400 and "нет нужной функции модуля CRM" in form.text
     assert "не отвечает из интернета" not in form.text
+
+
+async def test_a_name_that_fails_between_the_check_and_the_write_is_said_on_the_page(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await install(app, net, BOX)
+
+    async def fails(host: str) -> None:
+        raise netguard.Unresolved(host)
+
+    monkeypatch.setattr(store_module, "check_portal", fails)  # the page has looked at the name already
+    page = await open_app(frame(app), net, BOX)
+    assert page.status_code == 403 and "не отвечает из интернета" in page.text

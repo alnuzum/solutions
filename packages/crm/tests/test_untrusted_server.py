@@ -612,3 +612,43 @@ async def test_a_name_server_out_of_time_is_a_network_error_and_is_tried_again(
         with pytest.raises(CrmUnavailable):
             await crm.account()
     assert asked == 3
+
+
+# --- what a server may do to the request itself ---
+
+
+@pytest.mark.parametrize("name", ["utf-8", "none", "UTF-8"])
+async def test_an_encoding_that_packs_nothing_is_read_as_it_is(name: str) -> None:
+    async with core_of(core(lambda: Once(b'{"a":1}'), {"content-encoding": name}, max_bytes=100)) as c:
+        assert (await c.send("GET", "https://b24.example.com/")).json() == {"a": 1}
+
+
+async def test_a_broken_record_of_tls_is_a_network_error() -> None:
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise ssl.SSLError(1, "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC]")
+
+    retry = RetryPolicy(max_retries=1, backoff=0.01)
+    async with Bitrix24(HOOK, rate=1000, retry=retry, transport=httpx.MockTransport(broken)) as crm:
+        with pytest.raises(CrmUnavailable, match="SSLError"):
+            await crm.account()
+
+
+def test_a_retry_after_in_other_digits_is_no_number() -> None:
+    policy = RetryPolicy(backoff=0.5)
+    assert policy.delay(1, "\xb2") == policy.delay(1, "٣") == policy.delay(1, None) == 0.5
+    assert policy.delay(1, " 7 ") == 7
+
+
+async def test_a_fault_while_reading_an_answer_leaves_its_class_in_the_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mistake of ours reads as a bad answer to the person; the log says what it was, and no value."""
+
+    async def fault(*_a: Any, **_k: Any) -> Any:
+        raise KeyError("secret value")
+
+    monkeypatch.setattr(Bitrix24, "_result", fault)
+    async with Bitrix24(HOOK) as crm:
+        with pytest.raises(CrmError):
+            await crm.users()
+    assert [r.getMessage() for r in caplog.records] == ["bitrix24 users: KeyError"]
