@@ -5,14 +5,14 @@ domain and the accounts server come from the browser redirect, which the user co
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from alnuzum_crm.bitrix24 import endpoint_host
+from alnuzum_crm.bitrix24 import endpoint_host, is_cloud, portal_account
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmUnavailable
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -244,34 +244,52 @@ async def zoho_refresh(
 #: the token server of Bitrix24 applications: a fixed host, so no address from a request decides where our
 #: client secret goes (``oauth.bitrix.info`` answers the same, 29.11.2026)
 BITRIX24_OAUTH = "https://oauth.bitrix24.tech/oauth/token/"
-#: the code of ``CrmAuthError`` when the token is good and the portal's own address is not: http, a port, an
-#: IP address, a name of an internal network
-BAD_PORTAL_ADDRESS = "BAD_PORTAL_ADDRESS"
 
 
 @dataclass(frozen=True)
 class Bitrix24Grant:
     """What the token server says about a refresh token of our application: new tokens, and on which
-    portal (``member_id``, the host of ``client_endpoint``) and for which user they work."""
+    portal (``member_id``, the host of ``client_endpoint``) and for which user they work.
+
+    ``portal`` is None for a self-hosted portal: its address there is the ``Host`` of the last request to it,
+    which anybody may send (seen live), so these tokens have no address to go to until ``at`` gives them
+    one."""
 
     tokens: TokenSet
     member_id: str
-    portal: str
+    portal: str | None
     user_id: str
     scope: str
+
+    def at(self, opened: str) -> "Bitrix24Grant":
+        """The same for the address the user of these tokens opened the application at, the only one they may
+        be sent to. In the cloud it must be the one the token server names: CrmAuthError for any other, for a
+        cloud portal shown under somebody's own address too."""
+        if self.portal is None and not is_cloud(opened):
+            return replace(self, portal=opened)
+        if self.portal != opened:
+            raise CrmAuthError("the application is open at another address than its portal's", crm="bitrix24")
+        return self
+
+    @property
+    def account(self) -> str:
+        """What this portal is kept under (``portal_account``)."""
+        if self.portal is None:
+            raise ValueError("a self-hosted portal is not known without its address")
+        return portal_account(self.member_id, self.portal)
 
     def __repr__(self) -> str:
         return f"Bitrix24Grant(portal={self.portal!r}, member_id={self.member_id!r}, user={self.user_id!r})"
 
 
 class PortalMoved(CrmAuthError):
-    """An exchange that went through, for tokens of a portal at another address than was thought: ``portal``,
-    or None for one we cannot ask (``BAD_PORTAL_ADDRESS``). The token sent may be spent, so ``tokens``
-    may be the only key left: keep them, and send them to no other address."""
+    """An exchange that went through, for tokens of a cloud portal that is at another address by now
+    (``portal``), or of another portal than was thought (None: there is nowhere to send them). The token sent
+    may be spent, so ``tokens`` may be the only key left: keep them, and send them to no other address."""
 
     def __init__(self, tokens: TokenSet, member_id: str, portal: str | None) -> None:
-        text = "the portal is at another address" if portal else "the portal has no public https address"
-        super().__init__(text, crm="bitrix24", status=401, code=None if portal else BAD_PORTAL_ADDRESS)
+        text = "the portal is at another address" if portal else "the token is of another portal"
+        super().__init__(text, crm="bitrix24", status=401)
         self.tokens, self.member_id, self.portal = tokens, member_id, portal
 
 
@@ -322,7 +340,8 @@ async def bitrix24_refresh(
         raise CrmAuthError("the token server named no portal id", crm="bitrix24")
     tokens = TokenSet(str(data["access_token"]), str(data["refresh_token"]), _expires(data, 3600))
     try:
-        portal = endpoint_host(str(data.get("client_endpoint", "")))
+        named = endpoint_host(str(data.get("client_endpoint", "")))
     except ValueError:
-        raise PortalMoved(tokens, member, None) from None
+        named = ""
+    portal = named if is_cloud(named) else None
     return Bitrix24Grant(tokens, member, portal, str(data.get("user_id", "")), str(data.get("scope", "")))

@@ -16,7 +16,9 @@ the Zoho hosts against the CRM's own domains, the Odoo address and a self-hosted
 webhook or of the application) for https, a public name and public IPs. The addresses of Odoo and of every
 Bitrix24 are looked at again on every connect, see ``netguard``.
 
-A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the application's
+A connection of the Bitrix24 application has what its portal is kept under as its ``account``: the
+``member_id`` of a cloud portal, the ``member_id`` and the address together of a self-hosted one
+(``portal_account`` of the adapter); below, ``member_id`` of an installation is that. The application's
 removal from the portal erases exactly those, and leaves webhook connections of the same portal (``account``
 is their host) alone. Its ``meta["opened"]`` (epoch seconds) is the last time the portal opened the
 application page for it: one opened since a removal belongs to the installation after it, and stays.
@@ -206,8 +208,8 @@ class Rotation:
 
 @dataclass(frozen=True)
 class Installation:
-    """A portal where the Bitrix24 application is installed. ``at``: when the portal sent the last event of
-    an installation or an update we took, by its own clock."""
+    """A portal where the Bitrix24 application is installed; ``member_id``: what it is kept under. ``at``:
+    when the portal sent the last event of an installation or an update we took, by its own clock."""
 
     member_id: str
     portal: str
@@ -669,8 +671,9 @@ class ConnectionStore:
         )
 
     async def portal_moved(self, member_id: str, portal: str) -> None:
-        """The token server named another address of an installed portal: a portal is its ``member_id``, which
-        stays when the address changes, so the installation goes on at the new one."""
+        """The token server named another address of an installed cloud portal: it is its ``member_id``, which
+        stays when the address changes, so the installation goes on at the new one. A self-hosted portal does
+        not move: at another address it is another one."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
             if row is not None:
@@ -774,6 +777,21 @@ class ConnectionStore:
             elif row is not None:
                 row.removed_at = row.removed_at or before
             return await self._purge_portal(session, member_id, refs, before)
+
+    async def removal_waits(self, standing: Installation, before: datetime) -> None:
+        """A removal of this installation, asked about at ``before``, that its own address has not confirmed:
+        everything stays and the installation is marked."""
+        async with self._sessions.begin() as session:
+            await session.execute(
+                update(Bitrix24Install)
+                .where(
+                    Bitrix24Install.member_id == standing.member_id,
+                    Bitrix24Install.installed_at == standing.at,
+                    Bitrix24Install.app_token_hash == standing.app_token_hash,
+                    Bitrix24Install.removed_at.is_(None),
+                )
+                .values(removed_at=before)
+            )
 
     async def not_removed(self, member_id: str) -> None:
         """The portal says it has the application: a removal that waited for its proof was not one."""

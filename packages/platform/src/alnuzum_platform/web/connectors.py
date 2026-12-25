@@ -13,14 +13,16 @@
 - Odoo: address, database, login and API key. Stored: database, login, key.
 
 Every address that came from the browser (amoCRM ``referer``, Zoho ``accounts-server``, the Bitrix24
-webhook, the Odoo address) is checked against the CRM's own domains or for a public https address, and so is
-the portal's address from the token server (the owner of a self-hosted Bitrix24 decides what it says),
-before anything secret is sent to it.
+webhook, the Odoo address) is checked against the CRM's own domains or for a public https address before
+anything secret is sent to it. The address of a self-hosted Bitrix24 is never taken from the token server
+(anybody decides what it says there): a user's tokens go to the address this very user opened the application
+at (``Bitrix24Grant.at``) and stay with it.
 """
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
@@ -78,17 +80,24 @@ ZOHO_SCOPES = "ZohoCRM.modules.ALL,ZohoCRM.settings.ALL,ZohoCRM.org.READ,ZohoCRM
 AMO_NAME = "Al-Nuzum"
 AMO_DESCRIPTION = "Открытые решения Al-Nuzum: запись сделок, контактов и задач из ваших документов"
 QUICK = RetryPolicy(max_retries=1, backoff=0.5)
-#: the token server's word for a refresh token that works no more
-DEAD_KEY = "invalid_grant"
+#: the token server's word for a portal without our application, whatever the address
+NOT_INSTALLED = "NOT_INSTALLED"
 #: the rights our Bitrix24 application asks for: deals, contacts, companies, to-dos and the timeline (crm),
 #: products with stock (catalog), names of the users who lead deals (user_brief)
 BITRIX24_SCOPES = ("crm", "catalog", "user_brief")
 BITRIX24_EVENTS = "/hooks/bitrix24/events"
 
 
-class DeadKey(Exception):
-    """The token server takes this key of a self-hosted portal no more. A key also dies alone, unused for long
-    or spent, so this says nothing of the portal: another key may still live."""
+class Answer(Enum):
+    """What is said about our application on a portal."""
+
+    YES = "installed"
+    NO = "not installed"
+    #: of a self-hosted portal, by the token server alone. It speaks of a ``member_id``: of every address
+    #: and every copy of the portal, not of this one
+    TOLD = "not installed, says the token server"
+    UNCLEAR = "no answer that says either"
+    NO_KEY = "nothing to ask with"
 
 
 class LinkError(Exception):
@@ -270,7 +279,7 @@ class Connectors:
 
     async def bitrix24_admin(self, grant: Bitrix24Grant) -> bool:
         """Whether the user of these tokens administers the portal (``user.admin``, answered by the portal
-        the token server named). Asked with patience: it is the first request with a new token, and the event
+        itself). Asked with patience: it is the first request with a new token, and the event
         of an installation comes once."""
         async with self._bitrix24_of(grant) as adapter:
             return (await adapter.call("user.admin")).get("result") is True
@@ -287,37 +296,41 @@ class Connectors:
             raise CrmUnavailable("no list of subscriptions in the answer", crm=CrmKind.BITRIX24.value)
         return any(isinstance(h, dict) and str(h.get("event", "")).upper() == "ONAPPUNINSTALL" for h in found)
 
-    async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant) -> None:
+    def bitrix24_events(self, at: str = "") -> str:
+        """Our address for the events of a portal. ``at``: for a self-hosted one, what we signed about it."""
+        return f"{self.settings.origin}{BITRIX24_EVENTS}" + (f"?at={at}" if at else "")
+
+    async def bitrix24_bind_uninstall(self, grant: Bitrix24Grant, at: str = "") -> None:
         """Ask the portal to tell us when the application is removed there (the installer's token, once).
         A portal over its request limit is waited for: an installation without the event does not count."""
-        await self._bitrix24_bind(grant, "ONAPPUNINSTALL")
+        await self._bitrix24_bind(grant, "ONAPPUNINSTALL", at)
 
     async def bitrix24_bind_update(self, grant: Bitrix24Grant) -> None:
         """Ask the portal to tell us when the application is updated there: its application token changes."""
         await self._bitrix24_bind(grant, "ONAPPUPDATE")
 
-    async def bitrix24_bind_install(self, grant: Bitrix24Grant) -> None:
+    async def bitrix24_bind_install(self, grant: Bitrix24Grant, at: str = "") -> None:
         """At the Market's installation step: ask the portal to post ``ONAPPINSTALL`` when the step finishes.
         A portal binds it by itself only for an application without that step."""
-        await self._bitrix24_bind(grant, "ONAPPINSTALL")
+        await self._bitrix24_bind(grant, "ONAPPINSTALL", at)
 
     def _bitrix24(self, webhook_url: str | None = None, **kw: Any) -> Bitrix24:
         """The one place an adapter of Bitrix24 is made: every request it sends goes to the journal."""
         return Bitrix24(webhook_url, transport=self._transport, on_request=self.on_bitrix24, **kw)
 
     def _bitrix24_of(self, grant: Bitrix24Grant, retry: RetryPolicy | None = None) -> Bitrix24:
+        if grant.portal is None:
+            raise ValueError("no address to send this token to")
         return self._bitrix24(
             portal=grant.portal,
             tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
             retry=retry or RetryPolicy(max_retries=3, backoff=1.0),
         )
 
-    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> None:
+    async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str, at: str = "") -> None:
         async with self._bitrix24_of(grant) as adapter:
             try:
-                await adapter.call(
-                    "event.bind", {"event": event, "handler": f"{self.settings.origin}{BITRIX24_EVENTS}"}
-                )
+                await adapter.call("event.bind", {"event": event, "handler": self.bitrix24_events(at)})
             except CrmValidationError as exc:
                 # ERROR_CORE "Handler already binded": the portal keeps the first binding
                 if "already" not in str(exc).lower():
@@ -325,67 +338,80 @@ class Connectors:
 
     async def bitrix24_installed(
         self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore", portal: str
-    ) -> bool | None:
+    ) -> Answer:
         """Whether our application is installed on the portal of this connection, in the words of the portal
-        at its present address (``portal``); None: they say neither. ``app.info`` answers every user of an
-        installed application. When the key does not work and cannot be refreshed, the portal is asked with
-        the old one: it tells a key of a removed application from a dead one (see ``application_gone``),
-        and so may the token server. CrmUnavailable and CrmRateLimited are raised: there is no point in
-        asking with another key.
+        (``portal``: where it is now). ``app.info`` answers every user of an installed application. When the
+        key does not work and cannot be refreshed, the portal is asked with the old one: it tells a key of a
+        removed application from a dead one (see ``application_gone``), and so may the token server.
+        CrmUnavailable and CrmRateLimited are raised: there is no point in asking with another key.
 
-        In the cloud the vendor answers for every name. The name of a self-hosted portal may lapse and be
-        bought by anybody, so there the token server is asked first: it names the present address, and the
-        question goes there. A refresh token may be single-use, so every exchange keeps the new one in the
-        store: a key we have used up ourselves must not look like a dead one. Of a dead one, and of no other
-        refusal, DeadKey is raised: whether to believe the address is for whoever has asked with every key
-        (``bitrix24_answers``)."""
+        A refresh token may be single-use, so every exchange keeps the new one in the store. A self-hosted
+        portal is asked where the connection was opened and nowhere else, and its word goes before the token
+        server's (``Answer.TOLD``)."""
         old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
-        member = secrets["member_id"]
-        answer = None
+        if not is_cloud(portal):
+            return await self._box_installed(info, secrets, store, old)
         try:
-            if is_cloud(portal):
-                active = info.status == "active" and info.endpoint == portal
-                answer = await self._bitrix24_ask(
-                    portal, self._bitrix24_tokens(info, secrets, store) if active else old
-                )
-                if answer is None and active:
-                    answer = await self._bitrix24_ask(portal, old)
-                if answer is not None or active:
-                    return answer
-            try:
-                fresh = await store.refresh_tokens(info.id, None, self._bitrix24_refresher(member, portal))
-            except (CrmUnavailable, CrmRateLimited, PortalMoved):
-                raise
-            except CrmError as exc:
-                if application_gone(exc):
-                    return False
-                if exc.code != DEAD_KEY or is_cloud(portal):
-                    return None  # too many requests, a page of maintenance, our own keys refused
-                raise DeadKey from None
+            if info.status == "active" and info.endpoint == portal:
+                answer = await self._bitrix24_ask(portal, self._bitrix24_tokens(info, secrets, store))
+                return answer if answer is not Answer.UNCLEAR else await self._bitrix24_ask(portal, old)
+            answer = await self._bitrix24_ask(portal, old)
+            if answer is not Answer.UNCLEAR:
+                return answer
+            fresh = await store.refresh_tokens(
+                info.id, None, self._bitrix24_refresher(secrets["member_id"], portal)
+            )
         except PortalMoved as moved:
             if moved.portal is None:
-                return None  # the key lives, the portal is where we cannot ask
+                return Answer.UNCLEAR  # the key lives, and is of another portal
             portal, fresh = moved.portal, moved.tokens
+        except (CrmUnavailable, CrmRateLimited):
+            raise
+        except CrmError as exc:
+            return Answer.NO if application_gone(exc) else Answer.UNCLEAR
         return await self._bitrix24_ask(portal, StaticToken(fresh.access_token, crm=CrmKind.BITRIX24.value))
 
-    async def bitrix24_answers(self, portal: str, secrets: Mapping[str, str]) -> bool | None:
-        """The same in the words of whoever answers at this address, asked with the key as it is."""
-        return await self._bitrix24_ask(
-            portal, StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
-        )
+    async def _box_installed(
+        self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore", old: TokenSource
+    ) -> Answer:
+        portal, said = info.endpoint, Answer.UNCLEAR
+        try:
+            if info.status == "active":
+                tokens: TokenSource = self._bitrix24_tokens(info, secrets, store)
+            else:  # the exchange first: a portal that is gone from its address does not answer
+                fresh = await store.refresh_tokens(
+                    info.id, None, self._bitrix24_refresher(secrets["member_id"], portal)
+                )
+                tokens = StaticToken(fresh.access_token, crm=CrmKind.BITRIX24.value)
+            said = await self._bitrix24_ask(portal, tokens)
+        except (CrmUnavailable, CrmRateLimited):
+            raise
+        except CrmError as exc:  # a dead key, or by now one of another portal (``PortalMoved``)
+            said = Answer.TOLD if exc.code == NOT_INSTALLED else Answer.UNCLEAR
+        if said in (Answer.YES, Answer.NO):
+            return said
+        try:
+            answer = await self._bitrix24_ask(portal, old)
+        except (CrmUnavailable, CrmRateLimited):
+            if said is Answer.UNCLEAR:
+                raise
+            return said
+        return answer if answer in (Answer.YES, Answer.NO) else said
 
-    async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
+    async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> Answer:
         try:
             async with self._bitrix24(portal=portal, tokens=tokens, retry=QUICK, timeout=10.0) as adapter:
                 await adapter.call("app.info")
         except (CrmUnavailable, CrmRateLimited, PortalMoved):
             raise
         except CrmError as exc:
+            if exc.code == NOT_INSTALLED and not is_cloud(portal):
+                return Answer.TOLD
             if application_gone(exc):
-                return False
+                return Answer.NO
             # the application is there, this employee may not use it
-            return True if exc.code == "user_access_error" else None
-        return True
+            return Answer.YES if exc.code == "user_access_error" else Answer.UNCLEAR
+        return Answer.YES
 
     # --- forms ---
 
@@ -493,16 +519,14 @@ class Connectors:
 
     def _bitrix24_refresher(self, member: str, portal: str) -> Refresher:
         """An exchange at the token server for a portal thought to be at this address. Tokens of another
-        portal (one registered anew) are kept as well: the key is not dead."""
+        portal (one registered anew) are kept as well: the key is not dead. A self-hosted portal stays where
+        its connection was opened, whatever address the token server names."""
 
         async def refresher(current: TokenSet) -> TokenSet:
-            try:
-                grant = await self.bitrix24_grant(current.refresh_token)
-            except PortalMoved as moved:
-                raise PortalMoved(moved.tokens, member, None) from None
+            grant = await self.bitrix24_grant(current.refresh_token)
             if grant.member_id != member:
                 raise PortalMoved(grant.tokens, member, None)
-            if grant.portal != portal:
+            if is_cloud(portal) and grant.portal != portal:
                 raise PortalMoved(grant.tokens, member, grant.portal)
             return grant.tokens
 

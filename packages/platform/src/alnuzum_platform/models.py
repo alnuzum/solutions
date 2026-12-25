@@ -107,12 +107,13 @@ class Bitrix24Install(Base):
 
     __tablename__ = "bitrix24_installs"
 
+    # of a self-hosted portal, a hash of its member_id and its address (``portal_account`` of the adapter)
     member_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     portal: Mapped[str] = mapped_column(String(255))
     app_token_hash: Mapped[str] = mapped_column(String(64))
     installed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    # a removal came and there was no key to ask the portal with: the installation goes later (see
-    # ``web.bitrix24_app.sweep_portals``), unless the portal turns out to have the application
+    # a removal came and the portal could not be asked, or did not confirm it: the installation goes later
+    # (see ``web.bitrix24_app.sweep_portals``), unless the portal turns out to have the application
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

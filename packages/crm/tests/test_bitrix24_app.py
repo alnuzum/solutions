@@ -7,10 +7,10 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from alnuzum_crm.bitrix24 import Bitrix24, is_cloud, portal_host
+from alnuzum_crm.bitrix24 import Bitrix24, is_cloud, portal_account, portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmUnavailable
 from alnuzum_crm.http import RetryPolicy
-from alnuzum_crm.oauth import BAD_PORTAL_ADDRESS, BITRIX24_OAUTH, bitrix24_refresh
+from alnuzum_crm.oauth import BITRIX24_OAUTH, Bitrix24Grant, bitrix24_refresh
 from alnuzum_crm.tokens import MemoryOAuthToken, StaticToken, TokenSet
 from alnuzum_crm.types import DealIn
 
@@ -216,10 +216,19 @@ async def test_what_does_not_prove_a_portal_is_refused(status: int, body: object
     assert "secret-x" not in str(caught.value) and "RT-old" not in str(caught.value)
 
 
+async def named(endpoint: str) -> Bitrix24Grant:
+    """A grant whose ``client_endpoint`` is this."""
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=grant_json(client_endpoint=endpoint)))
+    return await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=transport)
+
+
 @pytest.mark.parametrize(
     "endpoint",
     [
         "",
+        "https://b24.example.com/rest/",
+        "https://B24.example.com:443/rest/",
+        "https://evil.example.com/rest/",
         "http://b24.example.com/rest/",
         "https://b24.example.com:8443/rest/",
         "https://10.0.0.5/rest/",
@@ -231,22 +240,43 @@ async def test_what_does_not_prove_a_portal_is_refused(status: int, body: object
         "//b24.example.com/rest/",
     ],
 )
-async def test_an_address_we_cannot_send_to_is_refused_by_name(endpoint: str) -> None:
-    """The owner of a self-hosted portal decides what the token server says here."""
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=grant_json(client_endpoint=endpoint)))
-    with pytest.raises(CrmAuthError) as caught:
-        await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=transport)
-    assert caught.value.code == BAD_PORTAL_ADDRESS
-    assert "RT-" not in str(caught.value)
+async def test_the_address_the_token_server_names_for_a_self_hosted_portal_is_not_taken(
+    endpoint: str,
+) -> None:
+    """Whoever sent the last request to such a portal decides what it is. The tokens have no address until the
+    one their user opened the application at is given, and then no other."""
+    grant = await named(endpoint)
+    assert grant.portal is None and grant.tokens.refresh_token == "RT-new"
+    with pytest.raises(ValueError, match="without its address"):
+        _ = grant.account
+    opened = grant.at("portal.example.com")
+    assert opened.portal == "portal.example.com" and opened.tokens is grant.tokens
+    assert opened.at("portal.example.com") is opened
+    for other in ("evil.example.com", "acme.bitrix24.kz"):
+        with pytest.raises(CrmAuthError):
+            opened.at(other)
+    with pytest.raises(CrmAuthError):
+        grant.at("acme.bitrix24.kz")  # not a cloud portal, whatever its frame says
 
 
-async def test_the_token_server_names_a_self_hosted_portal() -> None:
-    for endpoint in ("https://B24.example.com/rest/", "https://b24.example.com:443/rest/"):
-        transport = httpx.MockTransport(
-            lambda r, e=endpoint: httpx.Response(200, json=grant_json(client_endpoint=e))
-        )
-        grant = await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=transport)
-        assert grant.portal == "b24.example.com"
+async def test_tokens_of_a_cloud_portal_go_to_its_own_address_alone() -> None:
+    grant = await named("https://acme.bitrix24.kz/rest/")
+    assert grant.portal == "acme.bitrix24.kz" and grant.at("acme.bitrix24.kz") is grant
+    for other in ("other.bitrix24.kz", "evil.example.com"):
+        with pytest.raises(CrmAuthError):
+            grant.at(other)
+
+
+async def test_a_self_hosted_portal_is_kept_under_its_member_id_and_its_address() -> None:
+    member = str(grant_json()["member_id"])
+    cloud = await named("https://acme.bitrix24.kz/rest/")
+    assert cloud.account == portal_account(member, "acme.bitrix24.kz") == member
+    box = await named("https://b24.example.com/rest/")
+    here, there = box.at("b24.example.com").account, box.at("evil.example.com").account
+    assert here == portal_account(member, "b24.example.com") and here != there
+    for kept in (here, there):  # fits the column, and is neither a member_id nor the host of a webhook
+        assert len(kept) == 64 and kept.startswith("box:") and "." not in kept and member not in kept
+    assert portal_account("a" * 32, "b24.example.com") != portal_account("b" * 32, "b24.example.com")
 
 
 async def test_no_token_sends_nothing_and_a_dead_server_is_unavailable() -> None:

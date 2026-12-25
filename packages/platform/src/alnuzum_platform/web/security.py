@@ -75,6 +75,22 @@ class Sessions:
             return None
         return sid, portal
 
+    def sign_at(self, purpose: str, *fields: str) -> str:
+        """What we say to ourselves in an address a self-hosted Bitrix24 portal posts its events to: the
+        fields and our signature of them for one ``purpose``. Only the last field, the host, may have a dot;
+        every character stands in an address as it is."""
+        said = ".".join(fields)
+        return f"{_mac(self._secret, purpose, said)}.{said}"
+
+    def read_at(self, purpose: str, value: str, count: int) -> list[str] | None:
+        """The ``count`` fields we signed for this purpose, or None for anything else."""
+        if not value.isascii():
+            return None
+        sig, _, said = value.partition(".")
+        fields = said.split(".", count - 1)
+        expected = _mac(self._secret, purpose, said)
+        return fields if hmac.compare_digest(sig, expected) and len(fields) == count else None
+
     def set_frame_cookie(self, response: Response, sid: str, portal: str) -> None:
         """A cookie of the portal's frame: sent there (``SameSite=None``) and kept apart from the top-level
         one (``Partitioned``: keyed by the portal's site). Written by hand: the cookie module of Python before

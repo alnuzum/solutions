@@ -54,7 +54,8 @@ class B24Net(Net):
         self.expired: set[str] = set()  # ones the portals call expired
         self.bind_fails = False  # event.bind refused by the portal
         self.bind_lost = False  # the portal subscribed us, and its answer did not come
-        self.user_of: dict[str, str] = {}  # access token -> its user; user "1" is the portal's administrator
+        self.user_of: dict[str, str] = {}  # access token -> its user
+        self.admins = {"1"}  # users the portals call their administrators
         # the application's subscriptions in each portal: an update of the application keeps them, only its
         # removal deletes them (apidocs.bitrix24.ru/settings/app-update.html)
         self.handlers: set[tuple[str, str, str]] = set()
@@ -149,7 +150,7 @@ class B24Net(Net):
         if host in self.portals and path == "/rest/user.admin.json":
             self.requests.append(request)
             auth = json.loads(request.content or b"{}").get("auth", "")
-            return httpx.Response(200, json={"result": self.user_of.get(auth) == "1"})
+            return httpx.Response(200, json={"result": self.user_of.get(auth) in self.admins})
         if host in self.portals and path.endswith("/crm.deal.list.json"):
             self.requests.append(request)
             return httpx.Response(200, json={"result": [], "total": 0})
