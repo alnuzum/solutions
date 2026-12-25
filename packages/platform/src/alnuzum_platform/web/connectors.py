@@ -17,17 +17,17 @@ webhook, the Odoo address) is checked against the CRM's own domains or for a pub
 before anything secret is sent to it.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode
 
 import httpx
 
 from alnuzum_crm.amocrm import AmoCRM, Kommo
 from alnuzum_crm.base import CRM
-from alnuzum_crm.bitrix24 import Bitrix24, application_gone, parse_webhook
+from alnuzum_crm.bitrix24 import Bitrix24, RestRequest, application_gone, parse_webhook
 from alnuzum_crm.errors import (
     CrmAuthError,
     CrmError,
@@ -101,6 +101,8 @@ class Connectors:
         through the SSRF guard."""
         self.settings = settings
         self._transport = transport
+        #: the journal of requests to the REST of Bitrix24 portals, set when the service starts
+        self.on_bitrix24: Callable[[RestRequest], None] | None = None
 
     # --- OAuth ---
 
@@ -235,12 +237,7 @@ class Connectors:
     async def bitrix24_admin(self, grant: Bitrix24Grant) -> bool:
         """Whether the user of these tokens administers the portal (``user.admin``, answered by the portal
         the token server named)."""
-        async with Bitrix24(
-            portal=grant.portal,
-            tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
-            transport=self._transport,
-            retry=QUICK,
-        ) as adapter:
+        async with self._bitrix24_of(grant, QUICK) as adapter:
             return (await adapter.call("user.admin")).get("result") is True
 
     async def bitrix24_subscribed(self, grant: Bitrix24Grant) -> bool:
@@ -269,12 +266,15 @@ class Connectors:
         A portal binds it by itself only for an application without that step."""
         await self._bitrix24_bind(grant, "ONAPPINSTALL")
 
-    def _bitrix24_of(self, grant: Bitrix24Grant) -> Bitrix24:
-        return Bitrix24(
+    def _bitrix24(self, webhook_url: str | None = None, **kw: Any) -> Bitrix24:
+        """The one place an adapter of Bitrix24 is made: every request it sends goes to the journal."""
+        return Bitrix24(webhook_url, transport=self._transport, on_request=self.on_bitrix24, **kw)
+
+    def _bitrix24_of(self, grant: Bitrix24Grant, retry: RetryPolicy | None = None) -> Bitrix24:
+        return self._bitrix24(
             portal=grant.portal,
             tokens=StaticToken(grant.tokens.access_token, crm="bitrix24"),
-            transport=self._transport,
-            retry=RetryPolicy(max_retries=3, backoff=1.0),
+            retry=retry or RetryPolicy(max_retries=3, backoff=1.0),
         )
 
     async def _bitrix24_bind(self, grant: Bitrix24Grant, event: str) -> None:
@@ -315,9 +315,7 @@ class Connectors:
 
     async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
         try:
-            async with Bitrix24(
-                portal=portal, tokens=tokens, transport=self._transport, retry=QUICK, timeout=10.0
-            ) as adapter:
+            async with self._bitrix24(portal=portal, tokens=tokens, retry=QUICK, timeout=10.0) as adapter:
                 await adapter.call("app.info")
         except (CrmUnavailable, CrmRateLimited):
             raise
@@ -337,7 +335,7 @@ class Connectors:
         except ValueError:
             raise LinkError("e_webhook") from None
         try:
-            async with Bitrix24(url, transport=self._transport, retry=QUICK) as adapter:
+            async with self._bitrix24(url, retry=QUICK) as adapter:
                 account = await adapter.account()
         except (CrmAuthError, CrmPermissionError, CrmValidationError):
             raise LinkError("e_webhook_refused") from None
@@ -412,13 +410,9 @@ class Connectors:
                 info.endpoint, store.token_source(info.id, zoho_refresher), transport=self._transport
             )
         if crm is CrmKind.BITRIX24 and "webhook_url" in secrets:
-            return Bitrix24(secrets["webhook_url"], transport=self._transport)
+            return self._bitrix24(secrets["webhook_url"])
         if crm is CrmKind.BITRIX24:
-            return Bitrix24(
-                portal=info.endpoint,
-                tokens=self._bitrix24_tokens(info, secrets, store),
-                transport=self._transport,
-            )
+            return self._bitrix24(portal=info.endpoint, tokens=self._bitrix24_tokens(info, secrets, store))
         return Odoo(
             info.endpoint,
             secrets["database"],

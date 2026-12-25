@@ -32,6 +32,7 @@ from alnuzum_crm.types import CrmKind
 from alnuzum_platform.config import Settings, get_settings
 from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.db import make_engine, make_sessionmaker, ping
+from alnuzum_platform.rest_journal import RestJournal
 from alnuzum_platform.solutions import Kit, Solution, discover
 from alnuzum_platform.store import (
     ConnectionDisabled,
@@ -165,6 +166,11 @@ async def sweep_forever(app: FastAPI, minutes: int, solutions: list[Solution] | 
                 log.info("sweep: %d checked, %d lost access", checked, lost)
             except Exception:
                 log.exception("sweep round failed")
+        # apart from the round: a failure there must not keep the journal beyond the days the policy names
+        try:
+            await app.state.rest_journal.purge()
+        except Exception:
+            log.exception("sweep of the bitrix24 journal failed")
         for solution in solutions or []:
             if solution.sweep is not None:
                 try:
@@ -202,6 +208,9 @@ def create_app(
         keys = settings.secret_keys.get_secret_value()
         app.state.store = ConnectionStore(maker, Keyring.from_env(keys)) if keys else None
         app.state.sessionmaker = maker
+        journal = app.state.rest_journal = RestJournal(maker)
+        connectors.on_bitrix24 = journal.record
+        writing = asyncio.create_task(journal.run())
         for solution in found:
             if solution.startup is not None:
                 try:
@@ -216,6 +225,10 @@ def create_app(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        writing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await writing
+        await journal.close()
         await engine.dispose()
 
     app = FastAPI(

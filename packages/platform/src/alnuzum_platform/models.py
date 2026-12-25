@@ -5,13 +5,16 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     LargeBinary,
+    SmallInteger,
     String,
     func,
 )
@@ -111,3 +114,22 @@ class Bitrix24Install(Base):
     # a removal came and there was no key to ask the portal with: the installation goes later (see
     # ``web.bitrix24_app.sweep_portals``), unless the portal turns out to have the application
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Bitrix24Request(Base):
+    """One request to the REST of a Bitrix24 portal: its outline, never a token, an address, a parameter or a
+    value (see ``rest_journal``). It names no connection on purpose: a removal of the application deletes the
+    rows of every table that does, and this journal goes by its own age."""
+
+    __tablename__ = "bitrix24_requests"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    portal: Mapped[str] = mapped_column(String(255))
+    method: Mapped[str] = mapped_column(String(120))
+    # none: no answer came
+    status: Mapped[int | None] = mapped_column(SmallInteger)
+    error: Mapped[str | None] = mapped_column(String(60))
+    ms: Mapped[int] = mapped_column(Integer)
+    # the methods of a batch and how many times each
+    nested: Mapped[dict[str, int] | None] = mapped_column(JSONB(none_as_null=True))

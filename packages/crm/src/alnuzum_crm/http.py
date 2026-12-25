@@ -5,10 +5,12 @@ secret in the path, and httpx exception texts may quote the URL.
 """
 
 import asyncio
+import contextlib
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -65,6 +67,11 @@ class RetryPolicy:
         return float(min(self.backoff * 2 ** (attempt - 1), self.max_delay))
 
 
+#: told about every request that went out, a repeated one too: when it started, how many milliseconds it took,
+#: and the answer or the class of the network error
+Observer = Callable[[datetime, int, httpx.Response | str], None]
+
+
 class HttpCore:
     def __init__(
         self,
@@ -101,21 +108,35 @@ class HttpCore:
         content: bytes | None = None,
         files: Any = None,
         retry_if: Callable[[httpx.Response], bool] | None = None,
+        observe: Observer | None = None,
     ) -> httpx.Response:
-        """One request with pacing and retries; the last answer is returned whatever its status."""
+        """One request with pacing and retries; the last answer is returned whatever its status. What
+        ``observe`` raises is dropped: watching a request never breaks it."""
+
+        def seen(got: httpx.Response | str) -> None:
+            if observe is not None:
+                with contextlib.suppress(Exception):
+                    observe(at, round((time.monotonic() - started) * 1000), got)
+
         attempt = 0
         while True:
             await self.limiter.acquire()
+            at, started = datetime.now(UTC), time.monotonic()
             try:
                 resp = await self.http.request(
                     method, url, headers=headers, params=params, json=json, content=content, files=files
                 )
             except httpx.TransportError as exc:
+                seen(type(exc).__name__)
                 if attempt < self.retry.max_retries:
                     attempt += 1
                     await asyncio.sleep(self.retry.delay(attempt, None))
                     continue
                 raise CrmUnavailable(f"unreachable ({type(exc).__name__})", crm=self.crm) from None
+            except asyncio.CancelledError:  # the caller stopped waiting: the request went out all the same
+                seen("Cancelled")
+                raise
+            seen(resp)
             retryable = resp.status_code in self.retry.statuses or (retry_if is not None and retry_if(resp))
             if retryable and attempt < self.retry.max_retries:
                 attempt += 1

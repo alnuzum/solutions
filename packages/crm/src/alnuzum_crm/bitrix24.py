@@ -13,13 +13,19 @@ What differs from other CRMs, checked live:
 The webhook URL is a secret (the token is in the path): it never appears in errors or logs. Through the
 application the same methods go to ``https://<portal>/rest/<method>.json`` with the access token in the
 body (never in the address), and a token the portal calls expired is refreshed once and the call repeated.
+
+``on_request`` is told about every request to the portal's REST, a repeated one too (``RestRequest``): the
+Market asks a server-side application to keep such a journal. It gets the names of methods and the outcome,
+never a token, an address, a parameter or a value.
 """
 
 import base64
 import contextlib
 import logging
 import re
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -114,6 +120,28 @@ SCOPE_CODES = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class RestRequest:
+    """One request to the REST of a portal, as a journal may keep it."""
+
+    at: datetime
+    portal: str
+    method: str
+    #: None: no answer came
+    status: int | None
+    #: the portal's error code, ``no_json`` for an answer that is not one, ``empty`` for an error
+    #: without a code, the class of a network error
+    error: str | None
+    ms: int
+    #: the methods inside a ``batch`` and how many times each
+    nested: dict[str, int] = field(default_factory=dict)
+
+
+# a machine code of an error (``ERROR_CORE``, ``expired_token``, ``100``). A portal decides what it writes
+# there, so nothing else is taken for a code: a phone or a tax number is longer than five digits
+_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}|[0-9]{1,5}")
+
+
 def portal_host(raw: str) -> str:
     """The host of a cloud portal ("acme.bitrix24.kz"), lower case; ValueError for anything else. A portal
     name (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server
@@ -169,6 +197,34 @@ def application_gone(exc: CrmError) -> bool:
     return exc.code in ("APPLICATION_NOT_FOUND", "NOT_INSTALLED") or (
         exc.code == "ERROR_OAUTH" and "not installed" in exc.message.lower()
     )
+
+
+def _error_code(resp: httpx.Response, secret: str) -> str | None:
+    """The error of an answer for the journal: the code alone, never ``error_description`` (it may quote a
+    value). Of a ``batch`` that failed in part, the code of its first failed method."""
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        return "no_json"
+    found = data.get("error")
+    result = data.get("result")
+    if found is None and isinstance(result, dict) and isinstance(result.get("result_error"), dict):
+        first = next(iter(result["result_error"].values()), None)
+        found = first.get("error", "") if isinstance(first, dict) else first
+    if found is None:
+        return None if resp.status_code < 400 else "other"
+    code = str(found)
+    if not code:
+        return "empty"
+    return code if _CODE.fullmatch(code) and secret not in code else "other"
+
+
+def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
+    cmds = body.get("cmd") if method == "batch" else None
+    names = (str(c).partition("?")[0] for c in cmds.values()) if isinstance(cmds, dict) else ()
+    return dict(Counter(n for n in names if re.fullmatch(r"[a-z0-9_.]+", n)))
 
 
 def _dt(value: Any) -> datetime | None:
@@ -230,9 +286,11 @@ class Bitrix24(CRM):
         retry: RetryPolicy | None = None,
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        on_request: Callable[[RestRequest], None] | None = None,
     ) -> None:
         """Either an inbound ``webhook_url``, or a cloud ``portal`` host and the ``tokens`` of our
-        application installed there."""
+        application installed there. ``on_request`` must return at once: the call waits for it."""
+        self._on_request = on_request
         self._tokens: TokenSource | None = None
         if webhook_url is not None and portal is None and tokens is None:
             self.host, self._base = parse_webhook(webhook_url)
@@ -275,10 +333,7 @@ class Bitrix24(CRM):
         if not re.fullmatch(r"[a-z0-9_.]+", method):
             raise ValueError("not a REST method name")
         if self._tokens is None:
-            resp = await self._core.send(
-                "POST", f"{self._base}/{method}.json", json=params or {}, retry_if=_limit_answer
-            )
-            return self._parse(method, resp)
+            return self._parse(method, await self._post(method, params or {}, self._base.rsplit("/", 1)[1]))
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
         if _token_refused(resp):
@@ -287,9 +342,19 @@ class Bitrix24(CRM):
 
     async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
-        body = dict(params or {})
-        body["auth"] = token
-        return await self._core.send("POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer)
+        return await self._post(method, {**(params or {}), "auth": token}, token)
+
+    async def _post(self, method: str, body: dict[str, Any], secret: str) -> httpx.Response:
+        def journal(at: datetime, ms: int, got: httpx.Response | str) -> None:
+            if self._on_request is None:
+                return
+            status = None if isinstance(got, str) else got.status_code
+            error = got if isinstance(got, str) else _error_code(got, secret)
+            self._on_request(RestRequest(at, self.host, method, status, error, ms, _nested(method, body)))
+
+        return await self._core.send(
+            "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
+        )
 
     def _parse(self, method: str, resp: httpx.Response) -> dict[str, Any]:
         crm, status = self.kind.value, resp.status_code
