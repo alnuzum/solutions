@@ -29,9 +29,11 @@ import httpx
 from alnuzum_crm.base import (
     CRM,
     E2E_TAG,
+    article,
     at_most_one,
     aware,
     catalog_lines,
+    cut,
     dec,
     digits,
     hits_in_order,
@@ -218,7 +220,8 @@ class Odoo(CRM):
         self, model: str, domain: list[Any], fields: list[str], **kw: Any
     ) -> list[dict[str, Any]]:
         rows = await self.kw(model, "search_read", [domain], {"fields": fields, **kw})
-        return list(rows or [])
+        # a server that does not keep to the limit gives no more rows than were asked for
+        return list(rows or [])[: kw.get("limit")]
 
     async def _search(self, model: str, domain: list[Any], **kw: Any) -> list[int]:
         return [int(i) for i in await self.kw(model, "search", [domain], kw) or []]
@@ -426,12 +429,12 @@ class Odoo(CRM):
         items = tuple(
             Product(
                 id=str(r["id"]),
-                name=str(r.get("name", "")),
-                sku=r.get("default_code") or None,
+                name=cut(r.get("name")),
+                sku=article(r.get("default_code")),
                 price=dec(r.get("list_price")),
-                currency=r["currency_id"][1] if r.get("currency_id") else None,
-                unit=r["uom_id"][1] if r.get("uom_id") else None,
-                category=r["categ_id"][1] if r.get("categ_id") else None,
+                currency=cut(r["currency_id"][1]) if r.get("currency_id") else None,
+                unit=cut(r["uom_id"][1]) if r.get("uom_id") else None,
+                category=cut(r["categ_id"][1]) if r.get("categ_id") else None,
                 description=r.get("description_sale") or None,
                 stock=dec(r.get("qty_available")) if stocked else None,
             )
@@ -577,7 +580,7 @@ class Odoo(CRM):
                 rows_l = await self._read("sale.order.line", [["order_id", "in", orders]], fields, order="id")
                 lines = tuple(
                     DealLine(
-                        name=str(r.get("name", "")),
+                        name=cut(r.get("name")),
                         quantity=Decimal(str(r.get("product_uom_qty", 0))),
                         unit_price=Decimal(str(r.get("price_unit", 0))),
                         product_id=str(r["product_id"][0]) if r.get("product_id") else None,
@@ -827,7 +830,7 @@ class Odoo(CRM):
             out.append(
                 Purchase(
                     deal_id=deal.id,
-                    title=deal.title,
+                    title=cut(deal.title),
                     closed_at=deal.closed_at or datetime.min.replace(tzinfo=UTC),
                     amount=deal.amount,
                     currency=deal.currency,
@@ -857,7 +860,7 @@ class Odoo(CRM):
                 continue
             out.setdefault(lead_of[int(order[0])], []).append(
                 DealLine(
-                    name=str(r.get("name", "")),
+                    name=cut(r.get("name")),
                     quantity=Decimal(str(r.get("product_uom_qty", 0))),
                     unit_price=Decimal(str(r.get("price_unit", 0))),
                     product_id=str(r["product_id"][0]) if r.get("product_id") else None,

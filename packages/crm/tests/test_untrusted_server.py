@@ -406,7 +406,7 @@ async def test_the_largest_lawful_page_passes() -> None:
     assert len(page) * 1.4 < MAX_ANSWER and marks * 1.4 < MAX_MARKS
     transport = httpx.MockTransport(lambda r: httpx.Response(200, stream=Once(page)))
     async with Bitrix24(CLOUD, transport=transport, rate=1000) as crm:
-        lines = await crm._lines_of([str(d) for d in range(1, 51)])
+        lines = await crm._lines_of([str(d) for d in range(1, 51)], [0])
     assert sum(map(len, lines.values())) == 3000
 
 
@@ -421,7 +421,7 @@ async def test_a_batch_too_large_is_asked_in_halves() -> None:
         return httpx.Response(200, stream=Once(json.dumps({"result": {"result": rows}}).encode()))
 
     async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=1000) as crm:
-        lines = await crm._lines_of([str(d) for d in range(1, 11)])
+        lines = await crm._lines_of([str(d) for d in range(1, 11)], [0])
     assert asked == [10, 5, 5]
     assert len(lines) == 10 and all(len(x[0].name) == 500 for x in lines.values())
 
@@ -465,3 +465,65 @@ async def test_a_list_too_large_for_its_long_texts_comes_without_them() -> None:
 
     async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=1000) as crm:
         assert len(await crm.client_tasks(company_id="1")) == 50
+
+
+def purchases_portal(asked: list[int], lines_of_a_deal: str, deals: int = 50) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.url.path.endswith("crm.deal.list.json"):
+            row = '{"ID":"#","TITLE":"t","CLOSEDATE":"2026-12-01T10:00:00+03:00"}'
+            rows = ",".join(row.replace("#", str(i)) for i in range(1, deals + 1))
+            return httpx.Response(200, content=f'{{"result":[{rows}]}}')
+        asked.append(len(body["cmd"]))
+        found = ",".join(f'"{key}":[{lines_of_a_deal}]' for key in body["cmd"])
+        return httpx.Response(200, stream=Once(f'{{"result":{{"result":{{{found}}}}}}}'.encode()))
+
+    return httpx.MockTransport(handler)
+
+
+async def test_products_of_deals_have_one_budget_with_all_the_halves() -> None:
+    """Each deal alone within the limits, all of them together not: an error, never a part of the purchases."""
+    asked: list[int] = []
+    hostile = ",".join(["{}"] * 70_000)
+    async with Bitrix24(CLOUD, transport=purchases_portal(asked, hostile), rate=1000) as crm:
+        tracemalloc.start()
+        with pytest.raises(CrmUnavailable) as caught:
+            await crm.purchases(company_id="1", limit=300)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    assert caught.value.code == ANSWER_TOO_LARGE and peak < 128 * 2**20
+    assert len(asked) < 12  # halves are not asked once the budget is spent
+
+
+async def test_two_readings_of_one_adapter_do_not_share_a_budget() -> None:
+    line = json.dumps(product_row(1), ensure_ascii=False)
+    async with Bitrix24(CLOUD, transport=purchases_portal([], ",".join([line] * 60)), rate=1000) as crm:
+        pages = await asyncio.gather(*(crm.purchases(company_id="1", limit=300) for _ in range(6)))
+    assert [sum(len(x.lines) for x in p.items) for p in pages] == [3000] * 6
+
+
+async def test_a_page_has_no_more_rows_than_a_page() -> None:
+    async with Bitrix24(CLOUD, transport=purchases_portal([], "", deals=3000), rate=1000) as crm:
+        assert len((await crm.recent_purchases()).items) == 50
+
+
+async def test_an_odoo_gives_no_more_rows_than_asked_and_no_long_texts() -> None:
+    row = {"id": 1, "name": "n" * 2000, "default_code": "s" * 2000, "list_price": 1.0, "uom_id": [1, "u" * 2000],
+           "currency_id": [1, "c" * 2000], "categ_id": [1, "g" * 2000], "description_sale": False}  # fmt: skip
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        call = json.loads(request.content)["params"]
+        rows = (
+            7
+            if call["method"] == "authenticate"
+            else []
+            if "ir.model.fields" in call["args"]
+            else [row] * 300
+        )
+        return httpx.Response(200, json={"jsonrpc": "2.0", "result": rows})
+
+    async with Odoo("https://odoo.example.com", "d", "u", "k", transport=httpx.MockTransport(handler)) as crm:
+        items = (await crm.list_products(limit=200)).items
+    assert len(items) == 200
+    x = items[0]
+    assert [len(t or "") for t in (x.name, x.sku, x.unit, x.currency, x.category)] == [500, 0, 500, 500, 500]

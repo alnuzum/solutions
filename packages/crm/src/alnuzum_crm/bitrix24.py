@@ -39,9 +39,11 @@ import httpx
 
 from alnuzum_crm.base import (
     CRM,
+    article,
     at_most_one,
     aware,
     catalog_lines,
+    cut,
     dec,
     digits,
     hits_in_order,
@@ -405,8 +407,8 @@ def _tax_numbers(row: dict[str, Any]) -> list[str]:
     return [n for name in TAX_FIELDS.values() if (n := digits(row.get(name)))]
 
 
-#: the length names of products and deals are cut to (the portal's own limit is 255)
-NAME_LIMIT = 500
+#: what one line of a deal takes in memory without its name, rounded up
+LINE_WEIGHT = 1000
 NO_BBCODE = str.maketrans({"[": "［", "]": "］"})  # fullwidth brackets read the same, parse as text
 
 
@@ -479,15 +481,20 @@ class Bitrix24(CRM):
 
     async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """One REST method; the whole answer (``result``, ``total``, ``next``)."""
+        return (await self._weighed(method, params))[0]
+
+    async def _weighed(self, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
+        """``call``, and at most how much memory the answer takes."""
         if not re.fullmatch(r"[a-z0-9_.]+", method):
             raise ValueError("not a REST method name")
         if self._tokens is None:
-            return self._parse(method, await self._post(method, params or {}))
+            resp = await self._post(method, params or {})
+            return self._parse(method, resp), resp.extensions.get("weight", 0)
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
         if _token_refused(resp):
             resp = await self._send_with(method, params, await self._tokens.refresh(token))
-        return self._parse(method, resp)
+        return self._parse(method, resp), resp.extensions.get("weight", 0)
 
     async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
@@ -606,12 +613,13 @@ class Bitrix24(CRM):
         a next page for ever) and no more than one reading may leave in memory."""
         rows: list[dict[str, Any]] = []
         start: Any = 0
-        before = self._core.weight
+        kept = 0
         for _ in range(limit // PAGE + 2):
             if start is None or len(rows) >= limit:
                 break
-            data = await self.call(method, {**params, "start": start})
-            if self._core.weight - before > MAX_READING:
+            data, weight = await self._weighed(method, {**params, "start": start})
+            kept += weight
+            if kept > MAX_READING:
                 raise self._core.too_large()
             result = data.get("result")
             if isinstance(result, dict):
@@ -868,7 +876,7 @@ class Bitrix24(CRM):
         if self._measures is None:
             rows = await self._result("crm.measure.list") or []
             self._measures = {
-                str(m["ID"]): str(m.get("SYMBOL_RUS") or m.get("SYMBOL") or m.get("CODE") or "") for m in rows
+                str(m["ID"]): cut(m.get("SYMBOL_RUS") or m.get("SYMBOL") or m.get("CODE")) for m in rows
             }
         return self._measures
 
@@ -876,7 +884,7 @@ class Bitrix24(CRM):
         """Product section id -> name."""
         if self._sections is None:
             rows = await self._list("crm.productsection.list", {"select": ["ID", "NAME"]}, 500)
-            self._sections = {str(r["ID"]): str(r.get("NAME", "")) for r in rows}
+            self._sections = {str(r["ID"]): cut(r.get("NAME")) for r in rows}
         return self._sections
 
     async def _catalog_id(self) -> int:
@@ -973,12 +981,12 @@ class Bitrix24(CRM):
                 self.stock_denied = True
         items = tuple(
             Product(
-                id=str(r["ID"]),
-                name=str(r.get("NAME", ""))[:NAME_LIMIT],
+                id=cut(r["ID"]),
+                name=cut(r.get("NAME")),
                 # XML_ID is the external code; Bitrix24 fills it with the ID when nothing was given
-                sku=str(r["XML_ID"]) if r.get("XML_ID") and str(r["XML_ID"]) != str(r["ID"]) else None,
+                sku=article(r.get("XML_ID")) if str(r.get("XML_ID")) != str(r["ID"]) else None,
                 price=dec(r.get("PRICE")),
-                currency=r.get("CURRENCY_ID") or None,
+                currency=cut(r.get("CURRENCY_ID")) or None,
                 unit=measures.get(str(r.get("MEASURE") or "")) or None,
                 category=sections.get(str(r.get("SECTION_ID") or "")) or None,
                 description=r.get("DESCRIPTION") or None,
@@ -1282,22 +1290,23 @@ class Bitrix24(CRM):
         else:
             data = await self.call("crm.deal.list", {**params, "start": int(cursor or 0)})
             result = data.get("result")
-            rows = [r for r in result if isinstance(r, dict)] if isinstance(result, list) else []
+            rows = [r for r in result[:PAGE] if isinstance(r, dict)] if isinstance(result, list) else []
             next_cursor = str(data["next"]) if data.get("next") is not None else None
         rows = [r for r in rows if in_period(_dt(r.get("CLOSEDATE")), since, until)]
         products: dict[str, tuple[DealLine, ...]] = {}
+        kept = [0]
         for i in range(0, len(rows) if lines else 0, 50):
-            products |= await self._lines_of([str(int(r["ID"])) for r in rows[i : i + 50]])
+            products |= await self._lines_of([str(int(r["ID"])) for r in rows[i : i + 50]], kept)
         out: list[Purchase] = []
         for r in rows:
             deal = self._deal(r)
             out.append(
                 Purchase(
                     deal_id=deal.id,
-                    title=deal.title[:NAME_LIMIT],
+                    title=cut(deal.title),
                     closed_at=_dt(r.get("CLOSEDATE")) or datetime.min,
                     amount=deal.amount,
-                    currency=deal.currency,
+                    currency=cut(deal.currency) or None,
                     company_id=str(r["COMPANY_ID"]) if int(r.get("COMPANY_ID") or 0) else None,
                     contact_id=str(r["CONTACT_ID"]) if int(r.get("CONTACT_ID") or 0) else None,
                     lines=products.get(str(r["ID"]), ()),
@@ -1305,27 +1314,33 @@ class Bitrix24(CRM):
             )
         return Page(tuple(out), next_cursor)
 
-    async def _lines_of(self, deals: list[str]) -> dict[str, tuple[DealLine, ...]]:
-        """The products of up to 50 deals in one request, in two halves when that is too large an answer."""
+    async def _lines_of(self, deals: list[str], kept: list[int]) -> dict[str, tuple[DealLine, ...]]:
+        """The products of up to 50 deals in one request, in two halves when that is too large an answer.
+        ``kept``: at most how much memory the lines of the whole reading take; over ``MAX_READING`` it is an
+        error, since a reader that misses some of the purchases concludes wrongly."""
         try:
             found = await self._batch({f"d{i}": ("crm.deal.productrows.get", {"id": int(i)}) for i in deals})
         except CrmUnavailable as exc:
             if exc.code != ANSWER_TOO_LARGE or len(deals) == 1:
                 raise
             half = len(deals) // 2
-            return await self._lines_of(deals[:half]) | await self._lines_of(deals[half:])
-        return {
-            i: tuple(
+            return await self._lines_of(deals[:half], kept) | await self._lines_of(deals[half:], kept)
+        out: dict[str, tuple[DealLine, ...]] = {}
+        for i in deals:
+            rows = _rows(found, f"d{i}")
+            kept[0] += sum(LINE_WEIGHT + 4 * len(cut(x.get("PRODUCT_NAME"))) for x in rows)
+            if kept[0] > MAX_READING:
+                raise self._core.too_large()
+            out[i] = tuple(
                 DealLine(
-                    name=str(x.get("PRODUCT_NAME", ""))[:NAME_LIMIT],
-                    quantity=Decimal(str(x.get("QUANTITY", 0))),
-                    unit_price=Decimal(str(x.get("PRICE", 0))),
-                    product_id=str(x["PRODUCT_ID"]) if int(x.get("PRODUCT_ID") or 0) else None,
+                    name=cut(x.get("PRODUCT_NAME")),
+                    quantity=dec(x.get("QUANTITY")) or Decimal(0),
+                    unit_price=dec(x.get("PRICE")) or Decimal(0),
+                    product_id=cut(x["PRODUCT_ID"]) if int(x.get("PRODUCT_ID") or 0) else None,
                 )
-                for x in _rows(found, f"d{i}")
+                for x in rows
             )
-            for i in deals
-        }
+        return out
 
     @staticmethod
     def _owner_type(company_id: str | None, contact_id: str | None, crm: str) -> tuple[int, int]:

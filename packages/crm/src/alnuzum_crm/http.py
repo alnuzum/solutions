@@ -86,7 +86,7 @@ MAX_ANSWER = 4 * 1024 * 1024
 #: 54 MiB; 50 deals with 60 products each, the largest page an adapter asks for, have 99 thousand marks in
 #: 2.2 MB
 MAX_MARKS = 150_000
-#: the most that may stay in memory from one paged reading (``HttpCore.weight``)
+#: the most that may stay in memory from one reading of several answers
 MAX_READING = 64 * 1024 * 1024
 #: the code of ``CrmUnavailable`` for an answer over these limits
 ANSWER_TOO_LARGE = "ANSWER_TOO_LARGE"
@@ -163,9 +163,6 @@ class HttpCore:
         self.crm = crm
         self.max_bytes = max_bytes
         self.total = total
-        #: at most how many bytes everything parsed from the bounded answers so far may take: four a character
-        #: and 200 for each mark, more than any shape measured
-        self.weight = 0
         self.limiter = limiter
         self.retry = retry or RetryPolicy()
         self.http = httpx.AsyncClient(
@@ -187,7 +184,9 @@ class HttpCore:
         marks = _marks(resp.content)
         if marks > MAX_MARKS:
             raise _Oversize
-        self.weight += 4 * len(resp.content) + 200 * marks
+        # at most how many bytes it takes once parsed: four a character and 200 for each mark, more than any
+        # shape measured
+        resp.extensions["weight"] = 4 * len(resp.content) + 200 * marks
         return resp
 
     def too_large(self) -> CrmUnavailable:

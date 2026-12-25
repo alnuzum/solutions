@@ -445,10 +445,26 @@ def record_id(value: str | None, crm: str) -> str:
     return value
 
 
+#: texts a reading keeps (names, units, titles) are cut to this length, an article longer than it is none: two
+#: cut ones could be taken for the same. Bitrix24 keeps 255 characters at most
+TEXT_LIMIT = 500
+NUMBER_LIMIT = 64
+
+
+def cut(value: object) -> str:
+    return str(value or "")[:TEXT_LIMIT]
+
+
+def article(value: object) -> str | None:
+    text = str(value or "")
+    return text if 0 < len(text) <= TEXT_LIMIT else None
+
+
 def dec(value: object) -> Decimal | None:
-    if value is None or value == "" or value is False:
+    text = str(value)
+    if value is None or value is False or not 0 < len(text) <= NUMBER_LIMIT:
         return None
-    return Decimal(str(value))
+    return Decimal(text)
 
 
 def round_money(value: Decimal, places: str = "0.01") -> Decimal:
