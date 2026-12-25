@@ -314,6 +314,8 @@ def build_bitrix24_router(
         note_other(p["auth[member_id]"], member)
         try:
             admin = await connectors.bitrix24_admin(grant)
+        except (CrmUnavailable, CrmRateLimited):
+            return "refused: the portal did not answer"
         except CrmError:
             return "refused"
         if not admin:

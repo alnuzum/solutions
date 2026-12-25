@@ -133,6 +133,49 @@ async def test_a_token_refused_again_after_the_refresh_is_an_auth_error() -> Non
             await crm.account()
 
 
+UNCHECKED = {"error": "CONNECTION_ERROR", "error_description": "Error connecting to authorization server"}
+
+
+@pytest.mark.parametrize("silent", [1, 2, 9])
+async def test_a_token_the_portal_could_not_check_is_not_a_refused_one(silent: int) -> None:
+    """A self-hosted portal asks the token server about a token it has not seen; when it gets no answer, it says
+    401 and runs nothing. The request goes again, a writing one too, and is never a lost access."""
+    asked: list[str] = []
+
+    def portal(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        return httpx.Response(401, json=UNCHECKED) if len(asked) <= silent else httpx.Response(200, json=OK)
+
+    OK = {"result": 501}
+    crm = Bitrix24(
+        portal="b24.example.com",
+        tokens=StaticToken("AT-1", crm="bitrix24"),
+        rate=1000,
+        retry=RetryPolicy(max_retries=4, backoff=0.0),
+        transport=httpx.MockTransport(portal),
+    )
+    async with crm:
+        if silent < 3:
+            assert (await crm.call("crm.deal.add", {"fields": {}})) == OK
+            assert len(asked) == silent + 1
+            return
+        with pytest.raises(CrmUnavailable) as caught:
+            await crm.call("crm.deal.add", {"fields": {}})
+    assert caught.value.code == "CONNECTION_ERROR" and len(asked) == 3
+
+
+async def test_an_application_held_back_for_its_load_is_not_a_lost_access() -> None:
+    held = {"error": "OVERLOAD_LIMIT", "error_description": "REST API is blocked due to overload."}
+    async with Bitrix24(
+        portal="b24.example.com",
+        tokens=StaticToken("AT-1", crm="bitrix24"),
+        retry=NO_RETRY,
+        transport=httpx.MockTransport(lambda _: httpx.Response(401, json=held)),
+    ) as crm:
+        with pytest.raises(CrmUnavailable):
+            await crm.account()
+
+
 async def test_the_token_server_names_the_portal_and_the_user() -> None:
     seen: list[httpx.Request] = []
 

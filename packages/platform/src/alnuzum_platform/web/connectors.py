@@ -266,8 +266,9 @@ class Connectors:
 
     async def bitrix24_admin(self, grant: Bitrix24Grant) -> bool:
         """Whether the user of these tokens administers the portal (``user.admin``, answered by the portal
-        the token server named)."""
-        async with self._bitrix24_of(grant, QUICK) as adapter:
+        the token server named). Asked with patience: it is the first request with a new token, and the event
+        of an installation comes once."""
+        async with self._bitrix24_of(grant) as adapter:
             return (await adapter.call("user.admin")).get("result") is True
 
     async def bitrix24_subscribed(self, grant: Bitrix24Grant) -> bool:

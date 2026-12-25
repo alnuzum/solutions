@@ -15,7 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm import netguard
-from alnuzum_crm.http import BAD_CERTIFICATE
+from alnuzum_crm.http import BAD_CERTIFICATE, RetryPolicy
 from alnuzum_crm.testing import NO_METHOD
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform import api
@@ -122,6 +122,58 @@ async def test_a_removal_of_one_portal_leaves_the_webhook_and_the_neighbours(
     await removed(app, net, BOX)
     left = {(e, a) for e, a, _ in await connections(engine)}
     assert left == {(A, MEMBER[A]), (BOX, BOX)}
+
+
+class Unsure:
+    """A portal that cannot reach the token server: ``times`` requests with a token it has not seen fail."""
+
+    def __init__(self, net: B24Net, times: int) -> None:  # noqa: F811
+        self.net, self.times, self.said = net, times, 0
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if self.said < self.times:
+            self.said += 1
+            text = "Error connecting to authorization server"
+            return httpx.Response(401, json={"error": "CONNECTION_ERROR", "error_description": text})
+        self.net.portal_says = None
+        try:
+            return self.net.handler(request)
+        finally:
+            self.net.portal_says = self
+
+
+@pytest.fixture
+def no_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(RetryPolicy, "delay", lambda *_: 0.0)
+
+
+@pytest.mark.usefixtures("no_pause")
+async def test_an_installation_survives_a_portal_that_could_not_check_our_token_at_once(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """Its event comes once: seen live, both attempts to install failed so."""
+    net.portal_says = Unsure(net, 2)
+    await install(app, net, BOX)
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(BOX,)]
+
+
+@pytest.mark.usefixtures("no_pause")
+async def test_a_portal_that_cannot_check_our_token_keeps_its_connection(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    net.portal_says = Unsure(net, 10**6)
+    await an_hour_later(app)
+    for _ in range(2):
+        await sweep(app.state.store, app.state.connectors)
+        assert await connections(engine) == [(BOX, MEMBER[BOX], "active")]
+    net.portal_says = None
+    assert await sweep(app.state.store, app.state.connectors) == (1, 0)
 
 
 # --- somebody else's address ---

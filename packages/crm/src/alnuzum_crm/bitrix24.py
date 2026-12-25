@@ -286,11 +286,18 @@ def _limit_answer(resp: httpx.Response) -> bool:
 TOKEN_REFUSED = frozenset({"expired_token", "invalid_token", "NO_AUTH_FOUND"})
 
 
-def _token_refused(resp: httpx.Response) -> bool:
+#: the portal sees a token for the first time and could not ask the token server about it: it gives up after
+#: 15 seconds and has run nothing, so the request is sent again (rest/lib/oauth/auth.php, seen live)
+UNCHECKED = "CONNECTION_ERROR"
+#: a 401 that takes no right away: that one, and an application the portal holds back for its load
+NOT_NOW = frozenset({UNCHECKED, "OVERLOAD_LIMIT"})
+
+
+def _refused_as(resp: httpx.Response, codes: Iterable[str]) -> bool:
     if resp.status_code != 401:
         return False
     data = _json(resp)
-    return isinstance(data, dict) and _said(data.get("error")) in TOKEN_REFUSED
+    return isinstance(data, dict) and _said(data.get("error")) in codes
 
 
 def application_gone(exc: CrmError) -> bool:
@@ -425,7 +432,8 @@ BUSY_CODES = frozenset(
 )
 
 
-#: how many times a search of a tax field the portal was too busy for is asked again
+#: how many times a search of a tax field the portal was too busy for is asked again, and a request whose
+#: token it could not check
 BUSY_REPEATS = 2
 
 
@@ -575,14 +583,21 @@ class Bitrix24(CRM):
             return self._parse(method, resp), resp.extensions.get("weight", 0)
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
-        if _token_refused(resp):
+        if _refused_as(resp, TOKEN_REFUSED):
             resp = await self._send_with(method, params, await self._tokens.refresh(token))
         return self._parse(method, resp), resp.extensions.get("weight", 0)
 
     async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
         self._spent.add(token)
-        return await self._post(method, {**(params or {}), "auth": token})
+        body = {**(params or {}), "auth": token}
+        resp = await self._post(method, body)
+        for attempt in range(1, min(self._core.retry.max_retries, BUSY_REPEATS) + 1):
+            if not _refused_as(resp, (UNCHECKED,)):
+                break
+            await asyncio.sleep(self._core.retry.delay(attempt, None))
+            resp = await self._post(method, body)
+        return resp
 
     async def _post(self, method: str, body: dict[str, Any]) -> httpx.Response:
         def journal(at: datetime, ms: int, got: httpx.Response | str) -> None:
@@ -618,6 +633,8 @@ class Bitrix24(CRM):
         for secret in self._spent:
             said = said.replace(secret, "***")
         text = f"{method}: {said or code or status}"
+        if code in NOT_NOW:
+            raise CrmUnavailable(text, crm=crm, status=status, code=code)
         # a missing scope comes as 401 too: it is a right to add, not a webhook to replace
         if code in SCOPE_CODES or (status == 403 and code not in AUTH_CODES):
             raise CrmPermissionError(text, crm=crm, status=status, code=code)
