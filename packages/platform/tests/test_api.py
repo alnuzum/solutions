@@ -1,14 +1,26 @@
 """Every route but /health needs the admin token; answers never carry secrets."""
 
+import asyncio
 import base64
+import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-from alnuzum_platform.api import create_app
+from alnuzum_crm.tokens import TokenSet
+from alnuzum_crm.types import CrmKind
+from alnuzum_platform import api
+from alnuzum_platform.api import create_app, sweep
 from alnuzum_platform.config import Settings
+from alnuzum_platform.crypto import Keyring
+from alnuzum_platform.db import POOL_OVERFLOW, POOL_SIZE, make_engine, make_sessionmaker
+from alnuzum_platform.store import ConnectionStore
+from alnuzum_platform.web.connectors import Connectors
 
 KEYS = "k1:" + base64.b64encode(b"\x01" * 32).decode()
 TOKEN = "admin-token-for-tests-0123456789abcdef"
@@ -120,3 +132,73 @@ async def test_without_secret_keys_the_api_is_503(migrated: str) -> None:
     app = create_app(Settings(database_url=migrated, admin_token=TOKEN))
     async with _client(app) as c:
         assert (await c.get("/connections?owner=acme", headers=AUTH)).status_code == 503
+
+
+async def test_a_round_leaves_the_pages_their_database_connections(
+    migrated: str, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow token server and more connections than the pool: each refresh of tokens holds a database
+    connection until it answers. Checks out of time leave their exchanges running, which hold them too."""
+    asked = 0
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        nonlocal asked
+        if request.url.path != "/oauth2/access_token":
+            return httpx.Response(200, json={"id": 1, "name": "x", "subdomain": "x"})
+        asked += 1
+        await asyncio.sleep(0.8)
+        token = json.loads(request.content)["refresh_token"]
+        fresh = {"access_token": f"A{token}", "refresh_token": f"N{token}", "expires_in": 86400}
+        return httpx.Response(200, json=fresh)
+
+    monkeypatch.setattr(api, "CHECK_TIME", 0.5)  # every check is cut in the middle of its exchange
+    site = make_engine(migrated)  # the pool of the service
+    store = ConnectionStore(make_sessionmaker(site), Keyring.from_env(KEYS))
+    total = POOL_SIZE + POOL_OVERFLOW
+    past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
+    for i in range(total + 2):
+        keys = {"access_token": f"a{i}", "refresh_token": f"r{i}", "expires_at": past}
+        keys |= {"client_id": "c", "client_secret": "s"}
+        await store.create(f"s{i}", CrmKind.AMOCRM, f"acme{i}.amocrm.ru", keys, account=f"acc{i}")
+    settings = Settings(database_url=migrated, secret_keys=KEYS)
+    task = asyncio.create_task(sweep(store, Connectors(settings, transport=httpx.MockTransport(slow))))
+    try:
+        held = []
+        for _ in range(12):
+            await asyncio.sleep(0.15)
+            held.append(site.pool.checkedout())  # type: ignore[attr-defined]
+            async with asyncio.timeout(0.5), site.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        assert max(held) <= total // 2, held
+        await task
+        assert asked == total + 2
+        async with site.connect() as conn:
+            states = (await conn.execute(text("SELECT DISTINCT status FROM crm_connections"))).all()
+        assert [tuple(r) for r in states] == [("active",)]  # no new token was lost
+    finally:
+        task.cancel()
+        await asyncio.wait([task])
+        await store.exchanges_over(5)
+        await site.dispose()
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM crm_connections"))
+
+
+async def test_the_service_stops_after_the_exchange_under_way(migrated: str, engine: AsyncEngine) -> None:
+    app = create_app(Settings(database_url=migrated, secret_keys=KEYS))
+    now = datetime.now(UTC)
+    old = {"access_token": "a", "refresh_token": "r", "expires_at": now.isoformat()}
+
+    async def refresher(tokens: TokenSet) -> TokenSet:
+        await asyncio.sleep(0.4)
+        return TokenSet("a2", "r2", now + timedelta(hours=1))
+
+    async with app.router.lifespan_context(app):
+        info = await app.state.store.create("acme", CrmKind.AMOCRM, "acme", old)
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await app.state.store.refresh_tokens(info.id, "a", refresher)
+    store = ConnectionStore(make_sessionmaker(engine), Keyring.from_env(KEYS))
+    assert (await store.secrets(info.id))["refresh_token"] == "r2"
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM crm_connections"))

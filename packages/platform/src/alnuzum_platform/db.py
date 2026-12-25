@@ -19,8 +19,14 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING)
 
 
+POOL_SIZE = 5
+POOL_OVERFLOW = 5
+#: how many connections of the pool a round of checks may hold at once: under half, the pages need the rest
+POOL_SHARE = (POOL_SIZE + POOL_OVERFLOW) // 2 - 1
+
+
 def make_engine(url: str) -> AsyncEngine:
-    return create_async_engine(url, pool_pre_ping=True, pool_size=5, max_overflow=5)
+    return create_async_engine(url, pool_pre_ping=True, pool_size=POOL_SIZE, max_overflow=POOL_OVERFLOW)
 
 
 def make_sessionmaker(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
