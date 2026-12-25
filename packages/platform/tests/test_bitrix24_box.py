@@ -465,6 +465,38 @@ async def test_a_removal_from_an_old_copy_leaves_the_portal_that_goes_on(
     assert page.status_code == 200
 
 
+async def test_a_removal_from_an_old_copy_waits_for_a_portal_we_cannot_ask(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """The portal that goes on has moved to http://: its key lives, and says neither yes nor no."""
+    await install(app, net, NEW)
+    await open_app(frame(app), net, NEW, user="1")
+    await open_app(frame(app), net, BOX, user="2")
+    net.endpoint[NEW] = f"http://{NEW}/rest/"
+    net.portal_says = lambda request: httpx.Response(401, json={"error": "expired_token"})
+    net.away.add(BOX)
+    net.server_away = httpx.Response(401, json={"error": "NOT_INSTALLED"})
+    await uninstall(app, BOX)
+    for _ in range(2):
+        await sweep(app.state.store, app.state.connectors)
+        assert len(await connections(engine)) == 2
+
+
+async def test_a_removal_is_found_with_more_keys_than_are_tried(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(bitrix24_app, "KEYS_TRIED", 3)
+    net.server_away = httpx.Response(401, json={"error": "NOT_INSTALLED"})
+    await staff(app, net, engine, 4, alive="1")
+    await removed(app, net, BOX)
+    assert await connections(engine) == []
+
+
 async def test_more_dead_keys_than_are_tried_prove_nothing(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811

@@ -200,7 +200,8 @@ async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_i
     The address of a self-hosted portal is believed only when every key it has is dead. One that lives, or
     that nobody could say anything of, may be the key of a portal that is somewhere else by now. Nor is one
     "removed" the last word there: an old copy of the portal has the same ``member_id``, and the application
-    may be gone from the copy alone. One key by which it is installed outweighs that."""
+    may be gone from the copy alone. One key by which it is installed outweighs that, and so
+    does one that is unclear: what is erased does not come back, a removal is found in a later round too."""
     keys = await store.portal_keys(member_id, KEYS_TRIED)
     dead: list[tuple[ConnectionInfo, Mapping[str, str]]] = []
     unclear, gone = 0, False
@@ -227,10 +228,12 @@ async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_i
                 unclear += 1
                 if unclear == KEYS_ASKED:
                     break
+            if unclear:
+                return Answer.UNCLEAR
             if gone:
                 return Answer.NO
-            if unclear or len(keys) == KEYS_TRIED:
-                return Answer.UNCLEAR
+            if len(keys) == KEYS_TRIED:
+                return Answer.UNCLEAR  # all dead so far, and there are more
             for info, key in dead[:KEYS_ASKED]:
                 portal = await store.installed(member_id) or info.endpoint
                 there = await connectors.bitrix24_answers(portal, key)
