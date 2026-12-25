@@ -63,7 +63,8 @@ AT_ONCE = POOL_SHARE
 # and each for so many seconds: 500 connections that answer in a second take two minutes, 500 that never
 # answer take an hour and a half
 CHECK_TIME = 45.0
-# at the end of the service: for the exchanges of tokens under way, whose new token would be lost
+# at the end of the service: for the exchanges of tokens under way, whose new token would be lost. Docker
+# kills the process ten seconds after it was told to stop
 EXCHANGE_WAIT = 8.0
 
 log = logging.getLogger("alnuzum_platform")

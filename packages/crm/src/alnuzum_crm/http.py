@@ -112,7 +112,7 @@ async def _bounded(got: httpx.Response, limit: int) -> httpx.Response:
             raise _Oversize
         return got
     encoding = got.headers.get("content-encoding", "identity").strip().lower()
-    # any other name (``utf-8``, ``none``) is of a body that is not packed: we ask for these alone
+    # httpx asks for gzip and deflate alone: a body under any other name (``utf-8``, ``none``) is not packed
     # 47: the header says whether it is gzip or zlib. httpx unpacks a piece whole, whatever it unpacks into
     unzip = zlib.decompressobj(47) if encoding in _ZIPPED else None
     body, wire = bytearray(), 0
