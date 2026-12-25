@@ -1,7 +1,7 @@
 # Packet "b24-box-app": report
 
-Status: tasks 1 to 5 are committed, the gate is green. Before a merge: a narrow check of access and erasing by a fresh
-reader, then the live check on a self-hosted portal.
+Status: tasks 1 to 5 are committed, the narrow check of access and erasing says "may be merged", what it found is
+closed (see "Narrow check"), the gate is green. Before a merge: the live check on a self-hosted portal.
 Branch: `b24-box-app`, on 5ec5dac (pull request #58, the same tree as 394c232). Not pushed.
 
 The owner waits for: the application may be opened to self-hosted portals. It is closed to them by
@@ -28,7 +28,7 @@ Decisions, each with the price of a mistake:
 1. **No address of a self-hosted portal comes from the token server.** `bitrix24_refresh` (packages/crm, oauth.py:278)
    gives a grant with the address of a cloud portal or with none; one place, `Bitrix24Grant.at(address)`, turns it into
    a grant that can be used, and a request with a grant that has no address is an error. In the cloud `at` demands the
-   address the server names, as now. Price: a place that takes the address from elsewhere is the hole again, so the type
+   address the server names, as now; outside it no name of the server is looked at. Price: a place that takes the address from elsewhere is the hole again, so the type
    has no address to take.
 2. **An exchange leaves a self-hosted connection where it is** (C: web/connectors.py:494), whatever the server names:
    the key goes to the address this connection was opened at. Only another `member_id` still stops it. Price: a portal
@@ -52,14 +52,15 @@ Decisions, each with the price of a mistake:
    as the installation would send keys of later administrators to an old address. Price: a version of the portal that
    updates without the step leaves an old application token with us, and a removal is then found by the round.
 6. **`ONAPPUNINSTALL` is bound to `?at=<mac>.<member_id>.<host>`**, with a mac of another purpose, and decides about that
-   pair alone, with the application token as before; the portal is asked at that address. Without `at` an event is
+   pair alone; the portal is asked at that address. The application token is not compared: a portal updated at another
+   address has a new one. Without `at` an event is
    of a cloud portal. Price: after a change of `SESSION_SECRET` these events are refused, the round finds the removals.
 7. **Its own address has the last word on a pair**, and the first key that gets a yes or a no is enough, as in the
    cloud: hundreds of keys, dead ones apart and a yes that outweighs a no were for one portal at several addresses, and
    go. Its own word is `APPLICATION_NOT_FOUND`. "Not installed" is the token server's, passed on by a portal that had
    to ask about a key (P: lib/oauth/auth.php, `check`), and is about the `member_id`, so about every address and every
-   copy of the portal: it alone erases nothing at once. The removal is marked and waits `REMOVAL_WAIT` (7 days) for a yes or a new
-   installation. The same mark is put when a self-hosted portal does not confirm its own removal event: a portal
+   copy of the portal: it alone erases nothing at once. The removal is marked and waits
+   `REMOVAL_WAIT` (7 days, from the server's first such word) for a yes or a new installation. The same mark is put when a self-hosted portal does not confirm its own removal event: a portal
    that has moved never will, and what it left goes when its keys have expired. Price: 7 days instead of an hour
    for a portal that is gone, or whose key is too old for it to answer.
 8. **A move is a new installation.** 409 says so. `PortalMoved` stays for a renamed cloud portal and for a key of
@@ -79,18 +80,19 @@ The tasks hold each other, so the code is one commit.
 | 4 | the words of 409 (`e_b24_box_new`); `portal_moved`, dead keys and hundred keys of self-hosted portals gone | de25dbc |
 | 2 | "not installed" that a portal passes on from the token server is not its own word | 9cc6a05 |
 | | a probe that depended on the second it ran in | b7907c6 |
+| | the findings of the narrow check | 662f793 |
 | 5 | the cloud, webhooks, other CRMs: their probes unchanged and green; the setting is off by default | |
 
 ## Gate
 
-On b7907c6, after it only this report:
+On 662f793, after it only this report:
 - ruff: all checks passed. ruff format --check: 210 files. mypy --strict with the list of `ci.yml`: no issues in 162
   files. bandit with the list of `ci.yml`: no findings. gitleaks over the commits of the branch: no leaks.
-- pytest, every suite of `testpaths` in three runs: 234 passed (the two files of the application), 538 passed (the six
-  solutions), 765 passed and 1 skipped (adapters, files, the rest of the platform; the skipped one is for Linux).
-- The probes that depend on the clock, 24 times over: green.
+- pytest, every suite of `testpaths` in three runs: 240 passed (the two files of the application), 538 passed (the six
+  solutions), 766 passed and 1 skipped (adapters, files, the rest of the platform; the skipped one is for Linux).
+- The probes that depend on the clock: 24 times over on b7907c6, those of the narrow check 9 times over: green.
 
-Red on 394c232, by the new test file over the old code with stubs of `portal_account` (the bare `member_id`) and
+Red on 394c232 (counted at b7907c6, before the narrow check), by the new test file over the old code with stubs of `portal_account` (the bare `member_id`) and
 `sign_at` (the old code subscribes the plain address): 70 of 113 probes. Those that say what the task asked for:
 
 | task | probe | what the old code does |
@@ -120,10 +122,10 @@ named by the token server are written anew under other names.
 
 ## Ruling
 
-- Ruling: the token server's address is not even compared for a self-hosted portal, with one exception: when it names a
-  cloud portal, an opening or an installation at another address is refused. Otherwise a key of a cloud portal could be
-  turned into a fresh one and sent to an address somebody made up. Price: whoever floods a self-hosted portal
-  with requests under a cloud name keeps the application from opening there; connections that stand do not notice.
+- Ruling (the coordinator, after the check): at an address outside the cloud nothing the token server names is looked at,
+  a cloud name neither. The first version refused then, and one request under a cloud name between the step and its
+  event lost the installation. Price: whoever holds a key of a cloud portal may have a portal of their own with it at an
+  address of their own, with nothing of the cloud one.
 - Ruling: the user of the step is part of what is signed. Brief: "the pair of portal and address". An administrator of
   the portal may subscribe any address of ours for the keys of whoever acts next, so the pair alone would let one
   person's step decide where another's key goes.
@@ -134,8 +136,30 @@ named by the token server are written anew under other names.
   erased at once, as before.
 - Ruling: a page names no address to the people of a self-hosted portal but the one they are at. Price: 409 cannot say
   where the application is installed.
+- Ruling: since when the token server says "not installed" is kept in `meta["told"]` of the portal's connections that hold a
+  key: no migration, and it goes by itself when somebody opens the application. Price: none seen; without a key nobody
+  asks the server.
+- Ruling: a round has 15 minutes for all portals and 45 seconds for a self-hosted one, four at once; the order of the last
+  round is in the memory of the process. Price: after a restart the slow ones are met once more.
+- Ruling: expired keys are erased while the CRMs are being asked, not after. Price: a portal in doubt whose last key turns
+  30 days old in this very round may go unasked; it was asked in every round before.
 - Ruling: no fall back to the application token alone for a self-hosted portal's removal. Price: after a change of
   `SESSION_SECRET` removals are found by the round only.
+
+## Narrow check
+
+A fresh reader: no Critical, may be merged with the setting off. Closed in 662f793, each probe red on 325f9df (limits the
+old code lacks were given as stubs):
+
+| finding | probe | what is done |
+|---|---|---|
+| I-1: one owner of many slow names holds the round of everybody, and what is erased by its age waits for it | `test_one_owner_of_many_slow_names_does_not_hold_the_round_of_the_others`, `test_what_is_erased_by_its_age_does_not_wait_for_a_portal` | `sweep_portals`: four at once, `ROUND_TIME`, the cloud first, slow ones last, those not reached first next time; `sweep_forever` asks in a task of its own |
+| I-2: a cloud name in `Host` shuts a self-hosted portal out | `test_an_installation_and_an_opening_do_not_look_at_the_address_the_token_server_names` (2 more names), `test_keys_of_a_cloud_portal_at_an_address_of_ones_own_are_of_another_portal` | the exception is gone from `Bitrix24Grant.at` |
+| M-1: what an updated portal left at its old address stays for ever | `test_what_an_updated_portal_left_at_its_old_address_goes_too` | a signed removal is looked into whatever application token it has |
+| M-2: the week is counted from an event an employee may cause | `test_the_week_of_the_token_servers_word_is_not_counted_from_an_event_anybody_may_have_caused` | `told_gone`: the server's own first word |
+| M-4: the setting off does not close what is open | `test_with_the_setting_off_again_nothing_opened_before_works_or_is_asked` | no frame session, no adapter, no exchange, no question of a round or of an event |
+
+M-3 and M-5 are left, see "Doubts".
 
 ## Privacy policy
 
@@ -154,6 +178,21 @@ portal holds a hash of it. "Within an hour" may be a week there (see Ruling): th
    `member_id`; they need the step first and `portal_account`.
 4. Not run here: coverage, the live E2E, docker compose: CI does them. pip-audit: no dependency has changed.
 
+## Hand-over: the live check
+
+First step: on the test portal's machine, a build of this branch with `BITRIX24_APP_SELF_HOSTED=true`, then the local rehearsal
+without a tunnel. Its driver was written for the plain event and the bare `member_id`, so before that:
+- setup: open the installation step first (`POST /hooks/bitrix24/events?DOMAIN=…`, `Sec-Fetch-Dest: iframe`, `Origin`, the
+  administrator's `REFRESH_ID`); it subscribes the real portal. Read the address from the portal's `event.get` with the
+  administrator's token and post `ONAPPINSTALL` there, with a key of the same administrator, within a day;
+- rows of the portal: by `portal_account(member_id, host)`, not by `member_id`; the count of the closed setting too;
+- the case of an inner `Host` and of somebody else's public one: connections stay active, nothing reaches the receiver;
+- a removal both sides know of is found at once while the portal knows our key; with a key an hour old it waits 7 days;
+- new cases: the setting off again; an opening under another name of the portal reads 409.
+
+No need to repeat: what the first report calls seen live, and the comparison of the cloud with the old code (304 scenarios, by
+the narrow check).
+
 ## Doubts
 
 - A name that changes hands within 30 days after the last visit gets the keys of the connections opened there (decision 2).
@@ -161,3 +200,7 @@ portal holds a hash of it. "Within an hour" may be a week there (see Ruling): th
   of their own by opening the page with it. Before, it opened our page alone. The tokens come to us in the frame's
   form, together with an access token, and nobody else is sent them.
 - Employees who open a portal at two public names need the application installed at each: 409 tells them so.
+- M-3: a cloud portal the token server names an address outside the cloud for stays where it is, and is not asked at
+  that address (before, it was moved there). Not known to happen; no key leaves the cloud by it.
+- M-5: two administrators who pass the step on one day: if the vendor's queue sends one single-use key to both addresses, and
+  the other one's first, that installation is lost and has to be repeated. Not known whether it does.
