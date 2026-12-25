@@ -172,7 +172,7 @@ def short_install_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def quick_portals(monkeypatch: pytest.MonkeyPatch) -> None:
     """The portals here take more than two requests a second."""
-    monkeypatch.setattr(bitrix24, "shared_limiter", lambda key, rate: RateLimiter(1000))
+    monkeypatch.setattr(bitrix24, "shared_limiter", lambda key, rate, **_: RateLimiter(1000))
 
 
 @pytest.fixture

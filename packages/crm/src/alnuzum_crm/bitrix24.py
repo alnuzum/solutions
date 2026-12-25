@@ -11,7 +11,8 @@ What differs from other CRMs, checked live:
 - a file goes to the deal timeline as a comment with the file attached;
 - a task is a CRM to-do (``crm.activity.todo.add``): a webhook with the crm scope cannot create
   tasks of the Tasks module without the extra task scope;
-- the portal allows about two requests a second and answers 503 ``QUERY_LIMIT_EXCEEDED``.
+- the portal takes two requests a second, ``BURST`` more after a pause, and answers 503
+  ``QUERY_LIMIT_EXCEEDED`` over its limit.
 
 The webhook URL is a secret (the token is in the path): it never appears in errors or logs. Through the
 application the same methods go to ``https://<portal>/rest/<method>.json`` with the access token in the
@@ -424,6 +425,10 @@ TAX_FIELDS = {"inn": "RQ_INN", "bin": "RQ_BIN", "iin": "RQ_IIN"}
 KZ_DIGITS = 12
 #: rows of one page of a list
 PAGE = 50
+#: requests a quiet portal gets at once. It counts them for each address they come from, takes two a second
+#: off the count and refuses over 50 (250 and five a second on the Enterprise plan; limits.md). A fifth of
+#: that: other processes of ours behind the same address have counts of their own here and one there
+BURST = 10
 #: pipelines whose stages are read, a request for each
 MAX_PIPELINES = 100
 #: a method inside a batch did not run now and may run later; any other error is a refusal
@@ -553,7 +558,7 @@ class Bitrix24(CRM):
         )
         self._core = HttpCore(
             self.kind.value,
-            limiter=shared_limiter(f"bitrix24:{self.host}", rate),
+            limiter=shared_limiter(f"bitrix24:{self.host}", rate, burst=BURST),
             retry=retry or RetryPolicy(max_retries=4, backoff=1.0),
             timeout=timeout,
             # every portal, a cloud one too: one rule for wherever a key goes

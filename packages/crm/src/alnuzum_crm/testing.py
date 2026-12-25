@@ -78,6 +78,19 @@ def php_params(query: str) -> dict[str, Any]:
 Failure = tuple[int, dict[str, str]]
 
 
+class Clock:
+    """Time for a test of waiting: ``asyncio.sleep`` moves it and returns at once. Good for one task."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class MemoryPortal(httpx.AsyncBaseTransport):
     """A Bitrix24 portal whose lists are ``tables`` (method -> rows): filters by equality and ``%`` (a part of
     the text, any case), ``select``, pages of 50, and ``batch``, where PHP writes every empty part as ``[]``.

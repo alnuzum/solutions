@@ -29,6 +29,8 @@ USER_AGENT = "alnuzum-crm/0.1 (+https://github.com/alnuzum/solutions)"
 class RateLimiter:
     """Sliding window: at most ``rate`` calls of ``acquire()`` per ``period`` seconds."""
 
+    burst: int | None = None
+
     def __init__(self, rate: float, period: float = 1.0) -> None:
         if rate <= 0:
             raise ValueError("rate must be positive")
@@ -48,15 +50,46 @@ class RateLimiter:
                     return
                 await asyncio.sleep(self.period - (now - self._times[0]))
 
+    def refused(self) -> None:
+        """The account answered that it takes no more for now."""
+
+
+class LeakyBucket(RateLimiter):
+    """The way Bitrix24 counts (limits.md of github.com/bitrix-tools/b24-rest-docs): each call adds one, the
+    level falls by ``rate`` a second, and a call that would raise it over ``burst`` waits. A quiet account
+    takes ``burst`` calls at once, a busy one ``rate`` a second."""
+
+    def __init__(self, rate: float, burst: int) -> None:
+        super().__init__(rate)
+        if burst < 1:
+            raise ValueError("burst must be positive")
+        self.burst: int = burst
+        self._level = 0.0
+        self._at = time.monotonic()
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            self._level = max(0.0, self._level - (now - self._at) * self.rate) + 1
+            self._at = now
+            if self._level > self.burst:
+                await asyncio.sleep((self._level - self.burst) / self.rate)
+
+    def refused(self) -> None:
+        # somebody else behind our address has filled the count of the account: no more bursts until it falls
+        self._level, self._at = max(self._level, float(self.burst)), time.monotonic()
+
 
 _limiters: dict[tuple[str, float], RateLimiter] = {}
 
 
-def shared_limiter(key: str, rate: float, period: float = 1.0) -> RateLimiter:
-    """One limiter per CRM account in the process: every client of the account shares its limit."""
+def shared_limiter(key: str, rate: float, period: float = 1.0, *, burst: int | None = None) -> RateLimiter:
+    """One limiter per CRM account in the process: every client of the account shares its limit. With
+    ``burst`` it is a ``LeakyBucket``."""
     lim = _limiters.get((key, period))
-    if lim is None or lim.rate != rate:
-        lim = _limiters[(key, period)] = RateLimiter(rate, period)
+    if lim is None or (lim.rate, lim.burst) != (rate, burst):
+        lim = RateLimiter(rate, period) if burst is None else LeakyBucket(rate, burst)
+        _limiters[(key, period)] = lim
     return lim
 
 
@@ -204,8 +237,9 @@ class HttpCore:
         retry_if: Callable[[httpx.Response], bool] | None = None,
         observe: Observer | None = None,
     ) -> httpx.Response:
-        """One request with pacing and retries; the last answer is returned whatever its status. What
-        ``observe`` raises is dropped: watching a request never breaks it."""
+        """One request with pacing and retries; the last answer is returned whatever its status. ``retry_if``
+        knows an answer that says the limit of the account is reached. What ``observe`` raises is dropped:
+        watching a request never breaks it."""
 
         def seen(got: httpx.Response | str) -> None:
             if observe is not None:
@@ -245,8 +279,10 @@ class HttpCore:
                 seen("Cancelled")
                 raise
             seen(resp)
-            retryable = resp.status_code in self.retry.statuses or (retry_if is not None and retry_if(resp))
-            if retryable and attempt < self.retry.max_retries:
+            limited = retry_if is not None and retry_if(resp)
+            if limited:
+                self.limiter.refused()
+            if (limited or resp.status_code in self.retry.statuses) and attempt < self.retry.max_retries:
                 attempt += 1
                 await asyncio.sleep(self.retry.delay(attempt, resp.headers.get("Retry-After")))
                 continue

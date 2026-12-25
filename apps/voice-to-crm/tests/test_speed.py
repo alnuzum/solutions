@@ -1,16 +1,19 @@
 """How many requests a note takes from a Bitrix24 portal, which lets about two a second through: a person
 waits for the plan with a phone in hand."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from alnuzum_voice.engine import Result, analyze
 from alnuzum_voice.model import VoiceReader
 
+from alnuzum_crm import http
 from alnuzum_crm.bitrix24 import Bitrix24
-from alnuzum_crm.testing import MemoryPortal
+from alnuzum_crm.testing import Clock, MemoryPortal
 from alnuzum_orders.catalog import read_catalog
 from alnuzum_orders.demo_catalog import DEMO_CATALOG
 
@@ -83,10 +86,17 @@ async def free(_kind: str, _worst: Decimal, _seconds: int = 0) -> Callable[..., 
     return done
 
 
-async def note(crm: Bitrix24, catalog: Any, names: list[str]) -> Result:
+async def note(
+    crm: Bitrix24, catalog: Any, names: list[str], thinks: Callable[[], None] = lambda: None
+) -> Result:
     reader = VoiceReader(API_KEY)
     said = intent(deal={"queries": names, "phrases": [1]}, stage={"id": "TALKS", "phrases": [1]})
-    messages = FakeMessages([said])
+
+    def answer(_request: Any) -> Any:
+        thinks()
+        return said
+
+    messages = FakeMessages([answer])
     reader._client = SimpleNamespace(beta=SimpleNamespace(messages=messages))  # type: ignore[assignment]
     return await analyze(
         phrases=[SAID], language="rus", source="voice", crm=crm, catalog=catalog, reader=reader, gate=free,
@@ -109,3 +119,27 @@ async def test_a_note_takes_a_few_requests_from_the_portal() -> None:
         # nobody has the whole name: its words are looked for too, all at once
         assert (await note(crm, catalog, ["Дилшот Расулов"])).deal_id == "12"
         assert len(portal.asked) <= 2 + 4, portal.asked
+
+
+async def test_a_note_is_planned_in_seconds_at_the_rate_of_the_portal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answer takes 0.11 s, as measured on production on 25.12.2026, the speech 1 s and the model 3 s. The
+    goal is 10 s from a note to its plan with the catalog to read and 7 s without it."""
+    clock = Clock()
+    monkeypatch.setattr(http, "time", clock)
+    monkeypatch.setattr(asyncio, "sleep", clock.sleep)
+    portal = demo_portal(delay=0.11)
+
+    def thinks() -> None:
+        clock.now += 3
+
+    catalog, took = None, []
+    async with Bitrix24("https://speed.bitrix24.ru/rest/1/WEBHOOKTOKEN/", transport=portal) as crm:
+        for _ in range(4):
+            start = clock.now
+            clock.now += 1
+            catalog = catalog or await read_catalog(crm)
+            assert (await note(crm, catalog, NAMES, thinks)).deal_id == "12"
+            took.append(round(clock.now - start, 1))
+    assert took[0] <= 6.5 and max(took[1:]) <= 5, took  # one note right after another
