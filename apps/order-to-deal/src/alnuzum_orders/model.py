@@ -427,8 +427,9 @@ class ClaudeReader:
         refusal: anthropic.APIStatusError | None = None
         if self._oauth is not None and (self._client is None or not self.bench.out(self.clock())):
             system = [{"type": "text", "text": OAUTH_SYSTEM}, {"type": "text", "text": request["system"]}]
+            by_token: dict[str, Any] = request | {"system": system}
             try:
-                return await self._oauth.beta.messages.create(**(request | {"system": system})), "oauth"
+                return await self._oauth.beta.messages.create(**by_token), "oauth"
             except anthropic.APIStatusError as exc:
                 if self._client is None or not token_refused(exc):
                     raise
