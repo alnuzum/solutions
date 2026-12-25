@@ -87,8 +87,8 @@ BITRIX24_EVENTS = "/hooks/bitrix24/events"
 
 
 class DeadKey(Exception):
-    """The token server takes this key of a self-hosted portal no more. A key dies with its employee too, so
-    this says nothing of the portal: another key may still live."""
+    """The token server takes this key of a self-hosted portal no more. A key also dies alone, unused for long
+    or spent, so this says nothing of the portal: another key may still live."""
 
 
 class LinkError(Exception):

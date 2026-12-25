@@ -193,8 +193,9 @@ class Answer(Enum):
 
 async def portal_has_it(store: ConnectionStore, connectors: Connectors, member_id: str) -> Answer:
     """Ask the portal whether our application is installed there, with the keys of the connections it made. A
-    dead key proves nothing (it dies with its employee too), so the next one is tried. A portal that takes
-    longer than ``ASK_TIME`` has not answered: others wait behind it.
+    dead key proves nothing, nor does that of a dismissed employee (the token server renews it, the portal
+    refuses it), so the next one is tried. A portal that takes longer than ``ASK_TIME`` has not answered:
+    others wait behind it.
 
     The address of a self-hosted portal is believed only when every key it has is dead. One that lives, or
     that nobody could say anything of, may be the key of a portal that is somewhere else by now."""

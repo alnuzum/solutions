@@ -411,8 +411,8 @@ async def test_a_dead_key_does_not_speak_for_a_portal_another_key_of_which_lives
     how: str,
     people: int,
 ) -> None:
-    """The portal has moved, its old name says that the application is not there. The keys of dismissed people
-    are dead; the one that lives knows the new address, however many come before it."""
+    """The portal has moved, its old name says that the application is not there. The key that lives knows the
+    new address, however many dead ones come before it."""
     await staff(app, net, engine, people, alive="1")
     move(net)
     if how == "removal":

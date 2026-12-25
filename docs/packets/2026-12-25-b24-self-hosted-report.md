@@ -193,7 +193,10 @@ Found and closed, each probe red on 55c2b43:
 Now the token server is asked with every key first, a hundred at most. The address is believed only when all of them are
 dead, and dead is `invalid_grant` alone. Seen live on the token server, 400 each: `invalid_grant` for a refresh token
 that works no more, `invalid_client` for a wrong secret, `wrong_client` for a wrong id; the last two do not spend the
-token. A real removal with every key dead is found as before
+token. The key of a deactivated employee is renewed as if nothing had happened, and the portal answers it 401
+`authorization_error`: unclear, the next key is asked. Of a removed application the token server says 401 `NOT_INSTALLED`
+and the portal 401 `APPLICATION_NOT_FOUND`, both known to `application_gone`; the removal was made by hand, step by step
+as the portal does it for an application of the Market. A real removal with every key dead is found as before
 (`test_a_removal_is_found_when_every_key_of_a_self_hosted_portal_is_dead`).
 
 ## Memory
