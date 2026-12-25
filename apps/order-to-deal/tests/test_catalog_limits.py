@@ -7,14 +7,15 @@ import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
+from weakref import WeakSet
 
 import httpx
 import pytest
 
 from alnuzum_crm.base import host, norm_name, search_text
 from alnuzum_crm.bitrix24 import Bitrix24
-from alnuzum_crm.errors import CrmValidationError
-from alnuzum_crm.types import Product
+from alnuzum_crm.errors import CrmUnavailable, CrmValidationError
+from alnuzum_crm.types import CrmKind, Page, Product
 from alnuzum_orders import catalog
 from alnuzum_orders.catalog import MAX_ITEMS, Catalog, CatalogCache, item_of, parse_description, read_catalog
 from alnuzum_orders.demo_catalog import DEMO_CATALOG
@@ -176,30 +177,100 @@ async def test_an_ordinary_catalog_of_five_thousand_products_is_read_and_kept() 
     assert found.index.weight < catalog.MAX_WEIGHT / 2
 
 
-async def test_large_catalogs_read_at_once_are_refused_above_a_weight_and_small_ones_never(
+@pytest.fixture(autouse=True)
+def nobody_elses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The catalogs and caches other probes left behind do not count in this one."""
+    monkeypatch.setattr(catalog, "_ALIVE", WeakSet())
+    monkeypatch.setattr(catalog, "_CACHES", WeakSet())
+
+
+async def read(products: int) -> Catalog | str | None:
+    """A catalog of so many products, or the code of its refusal (the error itself would hold the catalog)."""
+    rows = [{"ID": p.id, "NAME": p.name, "XML_ID": p.sku} for p in ordinary(products)]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("crm.product.list.json"):
+            return httpx.Response(404, json={"error": "ERROR_METHOD_NOT_FOUND"})
+        at = json.loads(request.content)["start"]
+        more = {"next": at + 50} if at + 50 < products else {}
+        return httpx.Response(200, json={"result": rows[at : at + 50], **more})
+
+    async with Bitrix24(HOOK, transport=httpx.MockTransport(answer), rate=100_000) as crm:
+        try:
+            return await read_catalog(crm)
+        except CrmValidationError as exc:
+            return exc.code
+
+
+async def alive(want: int) -> bool:
+    """All catalogs together weigh ``want``, once the thread that read the last one has let go of it."""
+    for _ in range(100):
+        if catalog._alive() == want:
+            return True
+        await asyncio.sleep(0.05)
+    return False
+
+
+async def test_a_catalog_weighs_as_long_as_somebody_holds_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    in_work, cache = await read(100), CatalogCache()
+    assert isinstance(in_work, Catalog)
+    one = in_work.index.weight
+    assert await alive(one)
+    cache.put("own", in_work)
+    assert await alive(one)  # the same one, not twice
+    cache.drop("own")
+    assert await alive(one)  # left the cache, an order still works with it
+    del in_work
+    assert await alive(0)
+    monkeypatch.setattr(catalog, "MAX_WEIGHT", one // 2)
+    assert await read(100) == "catalog_too_large" and await alive(0)
+
+
+async def test_catalogs_together_meet_a_ceiling_the_large_first_and_the_small_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def read(products: int) -> Catalog:
-        rows = [{"ID": p.id, "NAME": p.name, "XML_ID": p.sku} for p in ordinary(products)]
+    held: list[Any] = [await read(100)]
+    one = held[0].index.weight
+    monkeypatch.setattr(catalog, "FREE_WEIGHT", 2 * one)
+    monkeypatch.setattr(catalog, "CROWDED_WEIGHT", 3 * one)
+    monkeypatch.setattr(catalog, "MAX_ALIVE_WEIGHT", 5 * one + one // 2)
+    held.append(await read(100))
+    assert await read(250) == "catalog_busy" and await alive(2 * one)  # two and a half more
+    held += [await read(100) for _ in range(3)]
+    assert all(isinstance(x, Catalog) for x in held) and await alive(5 * one)
+    assert await read(100) == "catalog_busy" and await alive(5 * one)
+    cache = CatalogCache()
+    for n in range(3):
+        cache.put(str(n), held.pop())
+    assert isinstance(await read(100), Catalog) and cache.get("0") is None  # the kept ones made room
+    held.clear()
+    assert await alive(0) and isinstance(await read(250), Catalog)
 
-        def answer(request: httpx.Request) -> httpx.Response:
-            if not request.url.path.endswith("crm.product.list.json"):
-                return httpx.Response(404, json={"error": "ERROR_METHOD_NOT_FOUND"})
-            at = json.loads(request.content)["start"]
-            more = {"next": at + 50} if at + 50 < products else {}
-            return httpx.Response(200, json={"result": rows[at : at + 50], **more})
 
-        async with Bitrix24(HOOK, transport=httpx.MockTransport(answer), rate=100_000) as crm:
-            return await read_catalog(crm)
+async def test_a_slow_crm_does_not_hold_its_catalog_longer_than_its_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Slow:
+        kind = CrmKind.BITRIX24
+        held = 0
 
-    one = (await read(1000)).index.weight
-    monkeypatch.setattr(catalog, "FREE_WEIGHT", one // 4)
-    monkeypatch.setattr(catalog, "MAX_READING_WEIGHT", one * 3 // 2)
-    found = await asyncio.gather(*(read(n) for n in (1000, 1000, 100, 100, 100)), return_exceptions=True)
-    refused = [x for x in found if isinstance(x, CrmValidationError)]
-    assert [x.code for x in refused] == [catalog.BUSY] and refused[0] in found[:2]
-    assert sorted(len(x.items) for x in found if isinstance(x, Catalog)) == [100, 100, 100, 1000]
-    assert not catalog._READING and len((await read(1000)).items) == 1000  # nothing is held after them
+        async def list_products(self, *, cursor: str | None = None, limit: int = 200) -> Page[Product]:
+            if cursor:
+                self.held = catalog._alive()
+                await asyncio.sleep(3600)
+            return Page(tuple(ordinary(50)), "50")
+
+    monkeypatch.setattr(catalog, "READ_SECONDS", 0.3)
+    crm: Any = Slow()
+
+    async def refused() -> bool:
+        try:
+            await asyncio.wait_for(read_catalog(crm), 20)
+        except CrmUnavailable:
+            return True
+        return False
+
+    assert await refused() and crm.held > 0 and await alive(0)
 
 
 def test_kept_catalogs_stay_within_their_weight_and_the_first_read_leaves_first() -> None:

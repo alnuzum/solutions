@@ -18,9 +18,10 @@ from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from itertools import islice
 from sys import getsizeof
+from weakref import WeakSet
 
 from alnuzum_crm.base import CRM, cut
-from alnuzum_crm.errors import CrmValidationError
+from alnuzum_crm.errors import CrmUnavailable, CrmValidationError
 from alnuzum_crm.types import Product
 from alnuzum_orders.text import norm, sku_key, unit_of, weight, words_of
 
@@ -35,15 +36,19 @@ MAX_PACKS = 20
 #: 80 ms (2026-12, a laptop), an ordinary line in an ordinary catalog 4 ms. The words after them are not
 #: compared, only counted into the weight of their name: such a product scores lower, never higher
 MAX_WORDS = 200
-#: what one catalog may take in memory, in bytes. 5000 products with four synonyms take 12 MiB, with twenty
+#: what one catalog may take in memory, in bytes. 5000 products with four synonyms take 13 MiB, with twenty
 #: synonyms 26 MiB; 5000 products with every text at its limit took 113 MiB. A heavier catalog is refused
 MAX_WEIGHT = 32 * 2**20
-#: what the catalogs being read at one moment may take together: above it one that has passed ``FREE_WEIGHT``
-#: is refused, nobody waits. An ordinary catalog of 5000 products (13 MiB) is always read
-MAX_READING_WEIGHT, FREE_WEIGHT = 96 * 2**20, 16 * 2**20
+#: what all catalogs in memory may take together: being read, in work and kept. The process has 512 MB, takes
+#: some 160 at rest and up to 54 for one answer of a CRM. Above ``CROWDED_WEIGHT`` a catalog being read is
+#: refused once it has passed ``FREE_WEIGHT`` (5000 ordinary products take 13), above ``MAX_ALIVE_WEIGHT`` any
+#: is. Nobody waits
+MAX_ALIVE_WEIGHT, CROWDED_WEIGHT, FREE_WEIGHT = 224 * 2**20, 160 * 2**20, 16 * 2**20
+#: for a whole catalog: 5000 products of Bitrix24 are 100 pages and twice as many requests, two a second
+READ_SECONDS = 300
 #: ``code`` of the two refusals, for whoever tells a person about them
 TOO_LARGE, BUSY = "catalog_too_large", "catalog_busy"
-#: what one cache may keep; the process has two (orders and voice) and 512 MB for everything
+#: what one cache may keep; the process has two, of orders and of voice
 MAX_KEPT_WEIGHT = 48 * 2**20
 MAX_KEPT = 200
 #: in ``Index.names``: more than one product has this name
@@ -149,7 +154,7 @@ class Index:
     word, how much each name weighs, whose a whole name or an article is. ``weight`` is what the products and
     all of this take in memory, in bytes."""
 
-    __slots__ = ("full", "items", "names", "owner", "skus", "weight", "words")
+    __slots__ = ("__weakref__", "full", "items", "names", "owner", "skus", "weight", "words")
 
     def __init__(self, items: Iterable[CatalogItem] = ()) -> None:
         self.items: list[CatalogItem] = []
@@ -162,6 +167,7 @@ class Index:
         self.owner = array("I")
         self.full = array("f")
         self.weight = 0
+        _ALIVE.add(self)
         for item in items:
             self.add(item)
 
@@ -194,8 +200,12 @@ class Index:
             self.weight += 10 + 5 * taken  # numbers of four bytes, and the room arrays keep to grow
 
 
-#: the catalogs being read now, for orders and voice alike
-_READING: set[Index] = set()
+#: every index somebody holds, for orders and voice alike: it leaves by itself with the last of them
+_ALIVE: WeakSet[Index] = WeakSet()
+
+
+def _alive() -> int:
+    return sum(index.weight for index in _ALIVE)
 
 
 def _bytes_of(item: CatalogItem) -> int:
@@ -241,20 +251,24 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
                     )
 
     cursor: str | None = None
-    _READING.add(index)
     try:
-        for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
-            if len(index.items) >= MAX_ITEMS:
-                break
-            page = await crm.list_products(cursor=cursor, limit=200)
-            await asyncio.to_thread(take, page.items)
-            if index.weight > FREE_WEIGHT and sum(i.weight for i in _READING) > MAX_READING_WEIGHT:
-                raise CrmValidationError("large catalogs are being read", crm=crm.kind.value, code=BUSY)
-            if page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-    finally:
-        _READING.discard(index)
+        async with asyncio.timeout(READ_SECONDS):
+            for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
+                if len(index.items) >= MAX_ITEMS:
+                    break
+                page = await crm.list_products(cursor=cursor, limit=200)
+                await asyncio.to_thread(take, page.items)
+                if _alive() > MAX_ALIVE_WEIGHT:  # what is only kept goes first, it can be read again
+                    for cache in _CACHES:
+                        cache.clear()
+                room = MAX_ALIVE_WEIGHT if index.weight <= FREE_WEIGHT else CROWDED_WEIGHT
+                if _alive() > room:
+                    raise CrmValidationError("too many catalogs in memory", crm=crm.kind.value, code=BUSY)
+                if page.next_cursor is None:
+                    break
+                cursor = page.next_cursor
+    except TimeoutError:
+        raise CrmUnavailable(f"no whole catalog in {READ_SECONDS} s", crm=crm.kind.value) from None
     items = tuple(index.items)
     currency = next((i.currency for i in items if i.currency), None)
     warning = "w_b24_catalog" if getattr(crm, "stock_denied", False) else None
@@ -270,6 +284,7 @@ class CatalogCache:
     def __init__(self, ttl: float = 600) -> None:
         self.ttl = ttl
         self._kept: dict[str, tuple[float, Catalog]] = {}
+        _CACHES.add(self)
 
     @property
     def weight(self) -> int:
@@ -290,3 +305,9 @@ class CatalogCache:
 
     def drop(self, key: str) -> None:
         self._kept.pop(key, None)
+
+    def clear(self) -> None:
+        self._kept.clear()
+
+
+_CACHES: WeakSet[CatalogCache] = WeakSet()
