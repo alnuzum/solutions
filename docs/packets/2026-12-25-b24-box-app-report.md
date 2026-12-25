@@ -1,7 +1,8 @@
 # Packet "b24-box-app": report
 
-Status: design, before the code.
-Branch: `b24-box-app`, on 5ec5dac (pull request #58, the same tree as 394c232).
+Status: tasks 1 to 5 are committed, the gate is green. Before a merge: a narrow check of access and erasing by a fresh
+reader, then the live check on a self-hosted portal.
+Branch: `b24-box-app`, on 5ec5dac (pull request #58, the same tree as 394c232). Not pushed.
 
 The owner waits for: the application may be opened to self-hosted portals. It is closed to them by
 `bitrix24_app_self_hosted`, because the address the token server names is the `Host` of anybody's last request to the
@@ -64,3 +65,99 @@ Decisions, each with the price of a mistake:
 8. **A move is a new installation.** 409 says so. `PortalMoved` stays for a renamed cloud portal and for a key of
    another `member_id`; no self-hosted portal is moved. An address is never named to the person on a self-hosted
    portal's word (`e_b24_other` is for the cloud): the one who changed the `Host` would choose it.
+
+## Tasks and commits
+
+The tasks hold each other, so the code is one commit.
+
+| task | what | commit |
+|---|---|---|
+| | the design | f2c0afa |
+| 1 | the grant without an address, `Bitrix24Grant.at`, an exchange that moves nothing | de25dbc |
+| 2 | `portal_account`: installation, connections, removal and round by `member_id` and address; the waiting removal | de25dbc |
+| 3 | the installation step signed in the address of `ONAPPINSTALL`, `ONAPPUNINSTALL` signed for its portal | de25dbc |
+| 4 | the words of 409 (`e_b24_box_new`); `portal_moved`, dead keys and hundred keys of self-hosted portals gone | de25dbc |
+| 2 | "not installed" that a portal passes on from the token server is not its own word | 9cc6a05 |
+| | a probe that depended on the second it ran in | b7907c6 |
+| 5 | the cloud, webhooks, other CRMs: their probes unchanged and green; the setting is off by default | |
+
+## Gate
+
+On b7907c6, after it only this report:
+- ruff: all checks passed. ruff format --check: 210 files. mypy --strict with the list of `ci.yml`: no issues in 162
+  files. bandit with the list of `ci.yml`: no findings. gitleaks over the commits of the branch: no leaks.
+- pytest, every suite of `testpaths` in three runs: 234 passed (the two files of the application), 538 passed (the six
+  solutions), 765 passed and 1 skipped (adapters, files, the rest of the platform; the skipped one is for Linux).
+- The probes that depend on the clock, 24 times over: green.
+
+Red on 394c232, by the new test file over the old code with stubs of `portal_account` (the bare `member_id`) and
+`sign_at` (the old code subscribes the plain address): 70 of 113 probes. Those that say what the task asked for:
+
+| task | probe | what the old code does |
+|---|---|---|
+| 1 | `test_a_key_stays_at_the_address_its_owner_opened_whatever_the_token_server_names` (8 addresses) | asks to sign in again; for a public name the key goes there |
+| 1, 3 | `test_an_installation_and_an_opening_do_not_look_at_the_address_the_token_server_names` (7) | the administrator's key goes to the named address, or no installation |
+| 3 | `test_an_administrators_key_goes_nowhere_without_the_step_of_that_administrator` (10) | the key goes to the named address |
+| 3 | `test_an_employee_installs_nothing_at_the_portal_and_only_their_own_at_another_address` | the installation moves to the employee's server |
+| 2 | `test_whoever_calls_themselves_the_portal_sees_changes_and_erases_nothing_of_it` | the portal's data is changed and erased |
+| 2 | `test_a_removal_at_one_address_erases_that_address_alone` (4), `test_a_removal_event_counts_only_at_the_address_signed_for_that_portal` (4 of 5) | one installation for both addresses, erased for both |
+| 2 | `test_a_portal_that_has_the_application_outweighs_the_token_server` (3 of 4), `test_the_token_servers_word_alone_waits_a_week` (24) | the data is erased at once |
+| 4 | `test_a_portal_that_moved_is_told_to_install_again_and_its_old_data_goes_with_the_last_key` | the installation moves |
+
+Guards of the new code taken out one at a time, the two files of probes run whole each time, each red: the user of the
+step not compared, its `member_id` not compared, its age not looked at, the setting not looked at in the event, one
+purpose for both signatures, no limit of the length, an exchange that moves a self-hosted portal, a cloud token taken at
+an address of one's own, a cloud name shown to a self-hosted portal's people, the bare `member_id`, an unsigned removal of
+a self-hosted portal, no mark for an unconfirmed removal, the token server's word enough (in its own answer; passed on by
+the portal).
+
+Probes gone from `test_bitrix24_box.py`, all about one self-hosted portal at several addresses: a moved portal goes on
+(`test_a_moved_portal_goes_on_at_its_new_address`, `test_the_address_a_portal_has_left_cannot_have_its_data_erased`,
+`test_a_round_that_finds_the_portal_moved_keeps_its_data_and_its_key`,
+`test_the_word_of_an_address_the_portal_left_meanwhile_does_not_count`), an address we cannot ask (2), dead keys against a
+living one (3), more keys than are tried (2), an old copy of the portal (2, now two portals). The two about an address
+named by the token server are written anew under other names.
+
+## Ruling
+
+- Ruling: the token server's address is not even compared for a self-hosted portal, with one exception: when it names a
+  cloud portal, an opening or an installation at another address is refused. Otherwise a key of a cloud portal could be
+  turned into a fresh one and sent to an address somebody made up. Price: whoever floods a self-hosted portal
+  with requests under a cloud name keeps the application from opening there; connections that stand do not notice.
+- Ruling: the user of the step is part of what is signed. Brief: "the pair of portal and address". An administrator of
+  the portal may subscribe any address of ours for the keys of whoever acts next, so the pair alone would let one
+  person's step decide where another's key goes.
+- Ruling: a step counts for a day. Price: an event the vendor's queue holds longer is a lost installation.
+- Ruling: `ONAPPUPDATE` is not used on a self-hosted portal: the step runs again. Seen in the portal's code, not live.
+- Ruling: the token server alone erases nothing for a week. Price, with the policy: it promises an hour, and that a
+  deletion waits while the portal does not answer. A portal that answers and whose own key is known to it is
+  erased at once, as before.
+- Ruling: a page names no address to the people of a self-hosted portal but the one they are at. Price: 409 cannot say
+  where the application is installed.
+- Ruling: no fall back to the application token alone for a self-hosted portal's removal. Price: after a change of
+  `SESSION_SECRET` removals are found by the round only.
+
+## Privacy policy
+
+Not changed, no page touched. "Keeps the portal's `member_id`" is true of the sealed keys; the installation of a self-hosted
+portal holds a hash of it. "Within an hour" may be a week there (see Ruling): the owner's decision before the setting is on.
+
+## Not proven
+
+1. Any real `ONAPPINSTALL` or `ONAPPUNINSTALL`: without a Market subscription none comes. In particular that the vendor's
+   queue keeps `?at=…` of a handler: the portal stores and passes the address whole (P: lib/api/event.php, lib/sqs.php),
+   what the queue does with it is not seen. If it cut it, no self-hosted portal would install, and no key would go
+   anywhere.
+2. That the administrator who passes the step is the user of `ONAPPINSTALL`, and that an update shows the step: by the
+   portal's code.
+3. The code on a self-hosted portal: the live check follows. Its scripts post a plain event and look for rows by
+   `member_id`; they need the step first and `portal_account`.
+4. Not run here: coverage, the live E2E, docker compose: CI does them. pip-audit: no dependency has changed.
+
+## Doubts
+
+- A name that changes hands within 30 days after the last visit gets the keys of the connections opened there (decision 2).
+- Whoever holds a refresh token of an employee of a self-hosted portal can have a fresh access token sent to an address
+  of their own by opening the page with it. Before, it opened our page alone. The tokens come to us in the frame's
+  form, together with an access token, and nobody else is sent them.
+- Employees who open a portal at two public names need the application installed at each: 409 tells them so.
