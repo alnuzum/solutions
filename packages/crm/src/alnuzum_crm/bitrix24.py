@@ -544,6 +544,7 @@ class Bitrix24(CRM):
         self._preset_fields: frozenset[str] | None = None
         self._measures: dict[str, str] | None = None
         self._sections: dict[str, str] | None = None
+        self._sections_unknown = False
         self._catalog_iblock: int | None = None
         # the webhook has no «catalog» scope (or the portal no product catalog): products are read
         # without stock, and the caller can tell the user which right to add
@@ -708,10 +709,22 @@ class Bitrix24(CRM):
             start = ref(data.get("next"))
         return rows[:limit]
 
-    async def _base_currency(self) -> str:
+    async def _base_currency(self) -> str | None:
+        """The portal's own currency; None where it does not say: a guess could price a deal in another."""
         if self._currency is None:
-            self._currency = cut(await self._result("crm.currency.base.get"))
-        return self._currency
+            try:
+                self._currency = cut(await self._result("crm.currency.base.get"))
+            except CrmUnsupported:
+                self._currency = await self._listed_currency()
+        return self._currency or None
+
+    async def _listed_currency(self) -> str:
+        """The currency the list marks as the base one (crm/currency/crm-currency-list.md)."""
+        try:
+            rows = _items(await self._result("crm.currency.list"))
+        except CrmUnsupported:
+            return ""
+        return next((cut(r.get("CURRENCY")) for r in rows if r.get("BASE") == "Y"), "")
 
     def _made(self, result: Any) -> str:
         """The id of a record just made."""
@@ -953,7 +966,10 @@ class Bitrix24(CRM):
     async def _measure_names(self) -> dict[str, str]:
         """Measure id -> symbol."""
         if self._measures is None:
-            rows = _items(await self._result("crm.measure.list"))
+            try:
+                rows = _items(await self._result("crm.measure.list"))
+            except CrmUnsupported:  # products without units
+                rows = []
             self._measures = {
                 m["ID"]: cut(m.get("SYMBOL_RUS") or m.get("SYMBOL") or m.get("CODE")) for m in rows
             }
@@ -962,7 +978,10 @@ class Bitrix24(CRM):
     async def _section_names(self) -> dict[str, str]:
         """Product section id -> name."""
         if self._sections is None:
-            rows = await self._list("crm.productsection.list", {"select": ["ID", "NAME"]}, 500)
+            try:
+                rows = await self._list("crm.productsection.list", {"select": ["ID", "NAME"]}, 500)
+            except CrmUnsupported:  # products without categories
+                rows, self._sections_unknown = [], True
             self._sections = {r["ID"]: cut(r.get("NAME")) for r in rows}
         return self._sections
 
@@ -980,8 +999,9 @@ class Bitrix24(CRM):
         fields: dict[str, Any] = {
             "NAME": product.name,
             "PRICE": float(product.price),
-            "CURRENCY_ID": await self._base_currency(),
         }
+        if currency := await self._base_currency():
+            fields["CURRENCY_ID"] = currency
         if product.sku:
             fields["XML_ID"] = product.sku
         if product.description:
@@ -994,7 +1014,8 @@ class Bitrix24(CRM):
         if product.category:
             sections = await self._section_names()
             section = next((i for i, n in sections.items() if n == product.category), None)
-            if section is None:
+            # not made when the portal cannot list them: it could be the second of that name
+            if section is None and not self._sections_unknown:
                 section = self._made(
                     await self._result(
                         "crm.productsection.add",
@@ -1002,7 +1023,8 @@ class Bitrix24(CRM):
                     )
                 )
                 sections[section] = product.category
-            fields["SECTION_ID"] = int(section)
+            if section is not None:
+                fields["SECTION_ID"] = int(section)
         pid = self._made(await self._result("crm.product.add", {"fields": fields}))
         if product.stock is not None:
             await self._result(
@@ -1084,10 +1106,11 @@ class Bitrix24(CRM):
     async def create_deal(self, deal: DealIn) -> CreatedDeal:
         fields: dict[str, Any] = {
             "TITLE": deal.title,
-            "CURRENCY_ID": deal.currency or await self._base_currency(),
             "OPPORTUNITY": float(deal.amount),
             "IS_MANUAL_OPPORTUNITY": "Y",
         }
+        if currency := deal.currency or await self._base_currency():
+            fields["CURRENCY_ID"] = currency
         if deal.company_id:
             fields["COMPANY_ID"] = int(deal.company_id)
         if deal.contact_id:

@@ -5,6 +5,8 @@ import inspect
 import json
 import re
 from collections.abc import Callable
+from decimal import Decimal
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -16,6 +18,7 @@ from alnuzum_crm import errors as e
 from alnuzum_crm.bitrix24 import LACKS, Bitrix24, RestRequest, lacked
 from alnuzum_crm.http import RetryPolicy
 from alnuzum_crm.testing import NO_METHOD
+from alnuzum_crm.types import DealIn, ProductIn
 
 HOOK = "https://b24.example.com/rest/1/whsecrettoken123456/"
 Answers = dict[str, Callable[[dict[str, Any]], Any]]
@@ -134,3 +137,98 @@ def test_every_method_of_the_adapter_fits_where_codes_are_kept() -> None:
     names = set(re.findall(r'"((?:crm|catalog|user|app|event)\.[a-z.]+[a-z])"', inspect.getsource(bitrix24)))
     assert len(names) > 25
     assert not [n for n in names if len(LACKS + n) > 40]
+
+
+# --- what is read or written without a method ---
+
+PRODUCT = {
+    "ID": "7", "NAME": "Кабель", "PRICE": "10.00", "CURRENCY_ID": "RUB", "XML_ID": "SKU-7", "MEASURE": "5",
+    "SECTION_ID": "3",
+}  # fmt: skip
+
+
+def _same(answer: Any, _params: dict[str, Any]) -> Any:
+    return answer
+
+
+def shop(**more: Any) -> Answers:
+    answers: dict[str, Any] = {
+        "crm.product.list": [PRODUCT],
+        "crm.measure.list": [{"ID": "5", "SYMBOL_RUS": "м"}],
+        "crm.productsection.list": [{"ID": "3", "NAME": "Кабели"}],
+        "crm.product.add": 70,
+        "crm.deal.add": 50,
+        "crm.currency.base.get": "KZT",
+        "crm.currency.list": [{"CURRENCY": "USD", "BASE": "N"}, {"CURRENCY": "UZS", "BASE": "Y"}],
+    }
+    return {m: partial(_same, got) for m, got in (answers | more).items()}
+
+
+NO_STOCK = {"catalog.catalog.list", "catalog.product.list"}
+
+
+@pytest.mark.parametrize(
+    ("missing", "unit", "category"),
+    [
+        (set(), "м", "Кабели"),
+        ({"crm.measure.list"}, None, "Кабели"),
+        ({"crm.productsection.list"}, "м", None),
+        ({"crm.measure.list", "crm.productsection.list"}, None, None),
+    ],
+)
+async def test_products_are_read_without_units_or_categories(
+    missing: set[str], unit: str | None, category: str | None
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    async with box(shop(), missing | NO_STOCK, calls) as crm:
+        for _ in range(2):  # the second page of a catalog does not ask again
+            (found,) = (await crm.list_products()).items
+            assert (found.name, found.sku, found.unit, found.category) == ("Кабель", "SKU-7", unit, category)
+        assert crm.stock_denied and crm.stock_lacked
+
+
+async def test_a_product_is_made_without_what_the_portal_cannot_name() -> None:
+    """Without the list of sections a new one could be the second of its name: none is made."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    async with box(shop(), {"crm.measure.list", "crm.productsection.list"}, calls) as crm:
+        assert await crm.create_product(ProductIn("Кабель", Decimal(10), unit="м", category="Кабели")) == "70"
+    ((_, made),) = [c for c in calls if c[0].endswith(".add")]
+    assert made["fields"] == {"NAME": "Кабель", "PRICE": 10.0, "CURRENCY_ID": "KZT"}
+
+
+@pytest.mark.parametrize(
+    ("missing", "answers", "currency"),
+    [
+        (set(), {}, "KZT"),
+        ({"crm.currency.base.get"}, {}, "UZS"),
+        ({"crm.currency.base.get"}, {"crm.currency.list": [{"CURRENCY": "USD", "BASE": "N"}]}, None),
+        ({"crm.currency.base.get"}, {"crm.currency.list": []}, None),
+        ({"crm.currency.base.get", "crm.currency.list"}, {}, None),
+    ],
+)
+async def test_the_currency_is_the_portals_or_left_to_it(
+    missing: set[str], answers: dict[str, Any], currency: str | None
+) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    async with box(shop(**answers), missing, calls) as crm:
+        for _ in range(2):
+            await crm.create_deal(DealIn("d", total=Decimal(1)))
+    made = [p["fields"] for m, p in calls if m == "crm.deal.add"]
+    assert len(made) == 2 and all(f.get("CURRENCY_ID") == currency for f in made)
+    assert currency is not None or not any("CURRENCY_ID" in f for f in made)
+    assert sum(m.startswith("crm.currency.") for m, _ in calls) <= 1  # asked once
+
+
+@pytest.mark.parametrize("method", ["crm.measure.list", "crm.productsection.list"])
+async def test_a_portal_that_is_busy_is_not_one_without_the_method(method: str) -> None:
+    def portal(request: httpx.Request) -> httpx.Response:
+        if method in request.url.path:
+            return httpx.Response(503, json={"error": "QUERY_LIMIT_EXCEEDED"})
+        return httpx.Response(
+            200, json={"result": shop()[request.url.path.rsplit("/", 1)[1].removesuffix(".json")]({})}
+        )
+
+    retry = RetryPolicy(max_retries=0)
+    async with Bitrix24(HOOK, rate=1000, retry=retry, transport=httpx.MockTransport(portal)) as crm:
+        with pytest.raises(e.CrmRateLimited):
+            await crm.list_products()
