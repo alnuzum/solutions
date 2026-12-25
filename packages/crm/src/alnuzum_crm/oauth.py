@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from alnuzum_crm.bitrix24 import portal_host
+from alnuzum_crm.bitrix24 import endpoint_host
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmUnavailable
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -244,6 +244,9 @@ async def zoho_refresh(
 #: the token server of Bitrix24 applications: a fixed host, so no address from a request decides where our
 #: client secret goes (``oauth.bitrix.info`` answers the same, 29.11.2026)
 BITRIX24_OAUTH = "https://oauth.bitrix24.tech/oauth/token/"
+#: the code of ``CrmAuthError`` when the token is good and the portal's own address is not: http, a port, an
+#: IP address, a name of an internal network
+BAD_PORTAL_ADDRESS = "BAD_PORTAL_ADDRESS"
 
 
 @dataclass(frozen=True)
@@ -303,9 +306,13 @@ async def bitrix24_refresh(
             code=code or None,
         )
     try:
-        portal = portal_host(urlsplit(str(data.get("client_endpoint", ""))).hostname or "")
+        portal = endpoint_host(str(data.get("client_endpoint", "")))
     except ValueError:
-        raise CrmAuthError("the token server named no cloud portal", crm="bitrix24") from None
+        raise CrmAuthError(
+            "the portal has no public https address",
+            crm="bitrix24",
+            code=BAD_PORTAL_ADDRESS,
+        ) from None
     member = str(data.get("member_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", member):
         raise CrmAuthError("the token server named no portal id", crm="bitrix24")

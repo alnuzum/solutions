@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from alnuzum_crm import bitrix24
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -81,7 +82,7 @@ async def test_disable_erases_the_secret(store: ConnectionStore, engine: AsyncEn
     [
         (CrmKind.AMOCRM, "evil.example.com", {"access_token": "t"}, "account domain"),
         (CrmKind.KOMMO, "acme.amocrm.ru", {"access_token": "t"}, "account domain"),
-        (CrmKind.BITRIX24, "", {"webhook_url": "https://evil.example.com/rest/1/abcdef123456/"}, "Bitrix24"),
+        (CrmKind.BITRIX24, "", {"webhook_url": "https://b24.internal/rest/1/abcdef123456/"}, "Bitrix24"),
         (
             CrmKind.ZOHO,
             "https://evil.example.com",
@@ -130,13 +131,46 @@ async def test_odoo_on_a_public_address_is_stored(
     assert info.endpoint == "https://odoo.example.com"
 
 
+APP_KEYS = {
+    "access_token": "a",
+    "refresh_token": "r",
+    "expires_at": "2027-01-01T00:00:00+00:00",
+    "member_id": "a" * 32,
+}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "secrets"),
+    [("", {"webhook_url": "https://B24.example.com/rest/1/abcdef123456/"}), ("b24.example.com", APP_KEYS)],
+)
+async def test_a_self_hosted_portal_is_looked_up_when_it_is_saved(
+    store: ConnectionStore, monkeypatch: pytest.MonkeyPatch, endpoint: str, secrets: dict[str, str]
+) -> None:
+    fake_dns(monkeypatch, "93.184.215.14")
+    info = await store.create("acme", CrmKind.BITRIX24, endpoint, secrets)
+    assert info.endpoint == "b24.example.com"
+    for inside in ("10.0.0.7", "127.0.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.7", "64:ff9b::a00:7"):
+        fake_dns(monkeypatch, inside)
+        with pytest.raises(ValueError, match="non-public"):
+            await store.create("acme", CrmKind.BITRIX24, endpoint, secrets)
+
+
+async def test_a_cloud_portal_is_saved_without_a_look_at_its_name(
+    store: ConnectionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name is the vendor's: a name server that fails for a moment refuses nobody."""
+    monkeypatch.setattr(bitrix24, "resolve_public", None)
+    assert (await store.create("acme", CrmKind.BITRIX24, "acme.bitrix24.kz", APP_KEYS)).status == "active"
+
+
 def fake_dns(monkeypatch: pytest.MonkeyPatch, ip: str) -> None:
-    """Odoo hosts of the test resolve to ``ip``; everything else (the database) as usual."""
+    """Hosts of the test (Odoo, a self-hosted Bitrix24) resolve to ``ip``; everything else (the database) as
+    usual."""
     loop = asyncio.get_running_loop()
     real = loop.getaddrinfo
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
-        if str(host).startswith("odoo."):
+        if str(host).startswith(("odoo.", "b24.")):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
         return await real(host, port, *a, **kw)
 

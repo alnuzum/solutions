@@ -351,7 +351,8 @@ async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing
     url = f"/hooks/bitrix24/events?DOMAIN={A}"
     good = {"REFRESH_ID": net.issue(A), "member_id": MEMBER[A]}
     for query, form, headers in (
-        ("DOMAIN=evil.example.com", good, {}),
+        ("DOMAIN=b24.internal", good, {}),
+        ("DOMAIN=10.0.0.1", good, {}),
         (f"DOMAIN={A}", good, {"origin": "https://evil.example.com"}),
     ):
         refused = await frame(app).post(f"/hooks/bitrix24/events?{query}", data=form, headers=headers)
@@ -370,7 +371,10 @@ async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing
             and "installFinish" not in step.text
             and "script-src" not in (step.headers["content-security-policy"])
         )
-    assert net.bound == []
+    # a good token shown under the address of somebody else's server
+    foreign = await frame(app).post("/hooks/bitrix24/events?DOMAIN=evil.example.com", data=good)
+    assert foreign.status_code == 403 and "installFinish" not in foreign.text
+    assert net.bound == [] and {r.url.host for r in net.requests} == {"oauth.bitrix24.tech"}
 
 
 async def test_removal_deletes_all_the_portal_keeps_and_only_with_its_token(

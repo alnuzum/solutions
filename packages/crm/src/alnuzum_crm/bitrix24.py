@@ -1,4 +1,5 @@
-"""Bitrix24 (cloud) through an inbound webhook or the OAuth tokens of our Market application.
+"""Bitrix24, in the cloud or self-hosted, through an inbound webhook or the OAuth tokens of our Market
+application. A self-hosted portal is reached at its public name over https on port 443, like a cloud one.
 
 What differs from other CRMs, checked live:
 - the INN lives in a requisite (``crm.requisite``, preset "Organisation") of the company; in Kazakhstan the
@@ -64,7 +65,7 @@ from alnuzum_crm.errors import (
     CrmValidationError,
 )
 from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, shared_limiter
-from alnuzum_crm.netguard import BlockedAddress, guarded_transport
+from alnuzum_crm.netguard import BlockedAddress, guarded_transport, resolve_public
 from alnuzum_crm.tokens import TokenSource
 from alnuzum_crm.types import (
     AccountInfo,
@@ -91,7 +92,7 @@ from alnuzum_crm.types import (
     User,
 )
 
-#: cloud portals only: the webhook host is where the server sends requests
+#: the zones of cloud portals; a name anywhere else is a self-hosted one
 CLOUD_SUFFIXES = (
     ".bitrix24.ru",
     ".bitrix24.by",
@@ -114,8 +115,18 @@ CLOUD_SUFFIXES = (
     ".bitrix24.com.tr",
     ".bitrix24.uz",
 )
-_PORTAL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-_PATH = re.compile(r"^/rest/(\d{1,10})/([A-Za-z0-9]{8,64})/?$")
+_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+#: the last label is a word: no way of writing an IP address (``127.1``, ``0x7f.1``) ends so
+_ZONE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9]")
+#: zones that never lead to a public server: reserved ones (RFC 2606, 6761, 6762, 7686, 8375) and the
+#: usual names of a company's own network
+INTERNAL_ZONES = frozenset(
+    {"localhost", "local", "internal", "intranet", "private", "corp", "home", "lan", "localdomain", "domain",
+     "workgroup", "arpa", "test", "example", "invalid", "onion", "alt"}
+)  # fmt: skip
+#: the longest name taken: it is a connection's label too
+HOST_LIMIT = 200
+_PATH = re.compile(r"/rest/(\d{1,10})/([A-Za-z0-9]{8,64})/?")
 AUTH_CODES = frozenset(
     {"INVALID_CREDENTIALS", "NO_AUTH_FOUND", "invalid_token", "expired_token", "WRONG_AUTH_TYPE"}
 )
@@ -146,29 +157,68 @@ class RestRequest:
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}|[0-9]{1,5}")
 
 
+def _cloud_zone(host: str) -> str | None:
+    return next((z for z in CLOUD_SUFFIXES if host.endswith(z) or host == z[1:]), None)
+
+
+def is_cloud(host: str) -> bool:
+    """Whether a name that passed ``portal_host`` is of a cloud portal: the vendor answers for it. Never a
+    proof of which portal it is: that is its ``member_id``."""
+    return _cloud_zone(host) is not None
+
+
 def portal_host(raw: str) -> str:
-    """The host of a cloud portal ("acme.bitrix24.kz"), lower case; ValueError for anything else. A portal
-    name (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server
-    sends anything to it."""
+    """The host of a portal, lower case, ASCII: a cloud one ("acme.bitrix24.kz") or the public name of a
+    self-hosted one ("b24.acme.com", an IDN as punycode); ValueError for anything else. A portal name
+    (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server sends
+    anything to it, and what passes is safe in a header, a cookie or an address: letters, digits, dots and
+    dashes."""
     host = raw.strip().lower().rstrip(".")
-    suffix = next((s for s in CLOUD_SUFFIXES if host.endswith(s)), None)
+    if not host.isascii():
+        if re.search(r"[\s/\\@?#:%\[\]]", host):  # a name alone, not a piece of an address
+            raise ValueError("not a Bitrix24 portal")
+        try:
+            host = httpx.URL(f"https://{host}").raw_host.decode("ascii")
+        except (httpx.InvalidURL, UnicodeError):
+            raise ValueError("not a Bitrix24 portal") from None
+    labels = host.split(".")
     # fullmatch: "$" of a pattern also matches before a final newline
-    if suffix is None or not _PORTAL.fullmatch(host[: -len(suffix)]):
-        raise ValueError("not a Bitrix24 cloud portal")
+    if len(host) > HOST_LIMIT or len(labels) < 2 or not all(_LABEL.fullmatch(x) for x in labels):
+        raise ValueError("not a Bitrix24 portal")
+    zone = _cloud_zone(host)
+    if zone is not None:
+        if len(labels) != zone.count(".") + 1:
+            raise ValueError("not a Bitrix24 cloud portal")
+    elif not _ZONE.fullmatch(labels[-1]) or labels[-1] in INTERNAL_ZONES:
+        raise ValueError("not a public name of a Bitrix24 portal")
     return host
+
+
+async def check_portal(host: str) -> None:
+    """When a portal is saved: a self-hosted name must lead to public addresses only (``BlockedAddress``).
+    A cloud name is the vendor's; it is looked at on every connection like all the rest."""
+    if not is_cloud(host):
+        await resolve_public(host, 443)
+
+
+def endpoint_host(url: str) -> str:
+    """The portal of an https address on the default port (``client_endpoint`` of the token server); any
+    other scheme or port is a ValueError, never read as if it were the right one."""
+    parts = urlsplit(url.strip())
+    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
+        raise ValueError("a Bitrix24 portal has an https address on port 443")
+    return portal_host(parts.hostname or "")
 
 
 def parse_webhook(url: str) -> tuple[str, str]:
     """ "https://portal.bitrix24.ru/rest/1/token/" → (host, base URL without the trailing slash).
 
-    Only https on the default port, a cloud Bitrix24 host and the inbound-webhook path pass."""
+    Only https on the default port, the public name of a portal and the inbound-webhook path pass."""
+    host = endpoint_host(url)
     parts = urlsplit(url.strip())
-    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
-        raise ValueError("a Bitrix24 webhook is an https address")
     if parts.query or parts.fragment:
         raise ValueError("a Bitrix24 webhook has no query")
-    host = portal_host(parts.hostname or "")
-    m = _PATH.match(parts.path)
+    m = _PATH.fullmatch(parts.path)
     if not m:
         raise ValueError("not an inbound webhook address (/rest/<user>/<token>/)")
     return host, f"https://{host}/rest/{m.group(1)}/{m.group(2)}"
@@ -354,7 +404,7 @@ class Bitrix24(CRM):
         transport: httpx.AsyncBaseTransport | None = None,
         on_request: Callable[[RestRequest], None] | None = None,
     ) -> None:
-        """Either an inbound ``webhook_url``, or a cloud ``portal`` host and the ``tokens`` of our
+        """Either an inbound ``webhook_url``, or a ``portal`` host and the ``tokens`` of our
         application installed there. ``on_request`` must return at once: the call waits for it."""
         self._on_request = on_request
         self._tokens: TokenSource | None = None

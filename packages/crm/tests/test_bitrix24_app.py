@@ -7,10 +7,10 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from alnuzum_crm.bitrix24 import Bitrix24, portal_host
+from alnuzum_crm.bitrix24 import Bitrix24, is_cloud, portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmUnavailable
 from alnuzum_crm.http import RetryPolicy
-from alnuzum_crm.oauth import BITRIX24_OAUTH, bitrix24_refresh
+from alnuzum_crm.oauth import BAD_PORTAL_ADDRESS, BITRIX24_OAUTH, bitrix24_refresh
 from alnuzum_crm.tokens import MemoryOAuthToken, StaticToken, TokenSet
 from alnuzum_crm.types import DealIn
 
@@ -37,12 +37,31 @@ def test_cloud_portals_pass(host: str) -> None:
     assert portal_host(host) == host.lower().rstrip(".")
 
 
+def test_a_self_hosted_portal_passes_and_is_not_a_cloud_one() -> None:
+    assert portal_host("B24.Example.com.") == "b24.example.com"
+    assert portal_host("битрикс.пример.рф") == "xn--90aoai2aid.xn--e1afmkfd.xn--p1ai"
+    assert not is_cloud("b24.example.com") and not is_cloud("evilbitrix24.ru")
+    assert not is_cloud("acme.bitrix24.kz.example.com")
+    assert is_cloud("acme.bitrix24.kz")
+
+
 @pytest.mark.parametrize(
     "host",
     [
         "acme\n.bitrix24.kz",
-        "evil.example.com",
-        "acme.bitrix24.kz.evil.com",
+        "b24.example.com\r\nset-cookie: a=b",
+        "b24.example.com 'unsafe-inline'",
+        "b24.example.com; script-src *",
+        "b24.example.com!x",
+        "*.example.com",
+        "b24.example.com:443",
+        "https://b24.example.com",
+        "пример.рф/x",
+        "пример.рф:8443",
+        "localhost",
+        "b24.internal",
+        "10.0.0.1",
+        "::1",
         "bitrix24.kz",
         "a.b.bitrix24.kz",
         "127.0.0.1",
@@ -138,8 +157,6 @@ async def test_the_token_server_names_the_portal_and_the_user() -> None:
     [
         (200, {"error": "wrong_client"}),  # what the server answers a foreign client (live, 29.11.2026)
         (400, {"error": "invalid_grant", "error_description": "Invalid refresh token"}),
-        (200, grant_json(client_endpoint="https://evil.example.com/rest/")),
-        (200, grant_json(client_endpoint="")),
         (200, grant_json(member_id="../x")),
         (200, grant_json(refresh_token="")),
         (200, "not json"),
@@ -154,6 +171,39 @@ async def test_what_does_not_prove_a_portal_is_refused(status: int, body: object
     with pytest.raises(CrmAuthError) as caught:
         await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=httpx.MockTransport(handler))
     assert "secret-x" not in str(caught.value) and "RT-old" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "http://b24.example.com/rest/",
+        "https://b24.example.com:8443/rest/",
+        "https://10.0.0.5/rest/",
+        "https://[::1]/rest/",
+        "https://b24.local/rest/",
+        "https://bitrix/rest/",
+        "https://u:p@b24.example.com/rest/",
+        "https://b24.example.com:x/rest/",
+        "//b24.example.com/rest/",
+    ],
+)
+async def test_an_address_we_cannot_send_to_is_refused_by_name(endpoint: str) -> None:
+    """The owner of a self-hosted portal decides what the token server says here."""
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=grant_json(client_endpoint=endpoint)))
+    with pytest.raises(CrmAuthError) as caught:
+        await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=transport)
+    assert caught.value.code == BAD_PORTAL_ADDRESS
+    assert "RT-" not in str(caught.value)
+
+
+async def test_the_token_server_names_a_self_hosted_portal() -> None:
+    for endpoint in ("https://B24.example.com/rest/", "https://b24.example.com:443/rest/"):
+        transport = httpx.MockTransport(
+            lambda r, e=endpoint: httpx.Response(200, json=grant_json(client_endpoint=e))
+        )
+        grant = await bitrix24_refresh("app.x", "secret-x", "RT-old", transport=transport)
+        assert grant.portal == "b24.example.com"
 
 
 async def test_no_token_sends_nothing_and_a_dead_server_is_unavailable() -> None:

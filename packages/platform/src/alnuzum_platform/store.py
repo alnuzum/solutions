@@ -12,9 +12,9 @@ Secrets of a connection (one JSON object, encrypted as a whole):
 | odoo | ``database``, ``login``, ``api_key`` |
 
 Every address that came from a user is checked before it is stored: the amoCRM/Kommo domain and
-the Zoho hosts against the CRM's own domains, the Bitrix24 webhook against the cloud portals, and
-the Odoo address for https and public IPs (and again on every connect, see ``netguard``), the portal of
-the Bitrix24 application against the cloud portals.
+the Zoho hosts against the CRM's own domains, the Odoo address and a self-hosted Bitrix24 portal (of a
+webhook or of the application) for https, a public name and public IPs. The addresses of Odoo and of every
+Bitrix24 are looked at again on every connect, see ``netguard``.
 
 A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the application's
 removal from the portal erases exactly those, and leaves webhook connections of the same portal (``account``
@@ -39,7 +39,7 @@ from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from alnuzum_crm.bitrix24 import parse_webhook, portal_host
+from alnuzum_crm.bitrix24 import check_portal, parse_webhook, portal_host
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.netguard import check_public_url
 from alnuzum_crm.oauth import ZOHO_ACCOUNTS_HOSTS, ZOHO_API_HOSTS, normalize_amo_domain, zoho_host
@@ -271,10 +271,9 @@ async def validate(crm: CrmKind, endpoint: str, secrets: dict[str, str]) -> str:
             raise ValueError("expires_at is an ISO 8601 time") from None
     if crm in (CrmKind.AMOCRM, CrmKind.KOMMO):
         return normalize_amo_domain(endpoint, crm)
-    if app:
-        return portal_host(endpoint)
     if crm is CrmKind.BITRIX24:
-        host, _ = parse_webhook(secrets["webhook_url"])
+        host = portal_host(endpoint) if app else parse_webhook(secrets["webhook_url"])[0]
+        await check_portal(host)
         return host
     if crm is CrmKind.ZOHO:
         zoho_host(secrets["accounts_server"], ZOHO_ACCOUNTS_HOSTS)
