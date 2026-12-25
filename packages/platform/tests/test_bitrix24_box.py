@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from alnuzum_crm import netguard
 from alnuzum_crm.http import BAD_CERTIFICATE
 from alnuzum_crm.testing import NO_METHOD
 from alnuzum_crm.types import CrmKind
@@ -55,8 +56,7 @@ def boxes(net: B24Net, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:  # no
 
 @pytest.fixture(autouse=True)
 async def names(boxes: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    loop = asyncio.get_running_loop()
-    real = loop.getaddrinfo
+    real = netguard.look_up
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
         if not str(host).endswith(".example.com"):
@@ -66,7 +66,7 @@ async def names(boxes: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[
             raise socket.gaierror(socket.EAI_NONAME, "no such name")
         return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
     return boxes
 
 
@@ -307,8 +307,8 @@ async def test_a_round_that_finds_the_portal_moved_keeps_its_data_and_its_key(
     old: bool,
     spent: bool,
 ) -> None:
-    """The exchange of a round itself learns the new address: the key it has spent must not leave the old
-    address as the only one to ask."""
+    """The exchange of a round itself learns the new address: the key it has used, single-use or not, must not
+    leave the old address as the only one to ask."""
     await install(app, net, BOX)
     await open_app(frame(app), net, BOX)
     grants = {t: (NEW if portal == BOX else portal, user) for t, (portal, user) in net.grants.items()}
@@ -335,7 +335,7 @@ async def test_a_portal_at_an_address_we_cannot_ask_is_not_erased(
     net: B24Net,  # noqa: F811
     engine: AsyncEngine,
 ) -> None:
-    """It moved to http://: every exchange spends a key, and the old name says the application is gone."""
+    """It moved to http://. The strict case: every exchange spends a key. The old name says "gone"."""
     await install(app, net, BOX)
     await open_app(frame(app), net, BOX)
     alive = {t for t, (portal, _) in net.grants.items() if portal == BOX}

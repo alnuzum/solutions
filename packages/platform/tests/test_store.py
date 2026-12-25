@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from alnuzum_crm import bitrix24
+from alnuzum_crm import bitrix24, netguard
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -167,15 +167,14 @@ async def test_a_cloud_portal_is_saved_without_a_look_at_its_name(
 def fake_dns(monkeypatch: pytest.MonkeyPatch, ip: str) -> None:
     """Hosts of the test (Odoo, a self-hosted Bitrix24) resolve to ``ip``; everything else (the database) as
     usual."""
-    loop = asyncio.get_running_loop()
-    real = loop.getaddrinfo
+    real = netguard.look_up
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
         if str(host).startswith(("odoo.", "b24.")):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
         return await real(host, port, *a, **kw)
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
 
 
 class CountingRefresher:

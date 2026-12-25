@@ -325,8 +325,9 @@ class Connectors:
 
         In the cloud the vendor answers for every name. The name of a self-hosted portal may lapse and be
         bought by anybody, so there the token server is asked first: it names the present address, and the
-        question goes there. Its answer spends the key, so every exchange keeps the new one in the store: a
-        key we have spent ourselves must not look like a dead one, whose old address would be believed."""
+        question goes there. A refresh token may be single-use, so every exchange keeps the new one in the
+        store: a key we have used up ourselves must not look like a dead one, whose old address would be
+        believed."""
         old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
         member = secrets["member_id"]
         answer = None

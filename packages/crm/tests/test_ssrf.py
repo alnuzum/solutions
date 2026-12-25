@@ -2,12 +2,12 @@
 public name of a Bitrix24 portal, an Odoo address must be https and resolve only to public addresses, on
 every connect (DNS rebinding included)."""
 
-import asyncio
 import socket
 from typing import Any
 
 import pytest
 
+from alnuzum_crm import netguard
 from alnuzum_crm.bitrix24 import Bitrix24, parse_webhook
 from alnuzum_crm.http import RetryPolicy
 from alnuzum_crm.odoo import Odoo
@@ -115,7 +115,6 @@ def test_odoo_address_must_be_plain_https(url: str) -> None:
 def _resolve_to(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[str]:
     """Every getaddrinfo answers the next address of ``answers`` (the last one repeats)."""
     asked: list[str] = []
-    loop = asyncio.get_running_loop()
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
         asked.append(str(host))
@@ -123,7 +122,7 @@ def _resolve_to(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> list[str
         fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
         return [(fam, socket.SOCK_STREAM, 6, "", (ip, port))]
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
     return asked
 
 

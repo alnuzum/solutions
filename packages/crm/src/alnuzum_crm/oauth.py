@@ -266,8 +266,8 @@ class Bitrix24Grant:
 
 class PortalMoved(CrmAuthError):
     """An exchange that went through, for tokens of a portal at another address than was thought: ``portal``,
-    or None for one we cannot ask (``BAD_PORTAL_ADDRESS``). The token sent is spent, so ``tokens`` are the
-    only key left: keep them, and send them to no other address."""
+    or None for one we cannot ask (``BAD_PORTAL_ADDRESS``). The token sent may be spent, so ``tokens``
+    may be the only key left: keep them, and send them to no other address."""
 
     def __init__(self, tokens: TokenSet, member_id: str, portal: str | None) -> None:
         text = "the portal is at another address" if portal else "the portal has no public https address"

@@ -8,10 +8,12 @@ import gzip
 import json
 import socket
 import ssl
+import threading
 import time
 import tracemalloc
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,11 +37,12 @@ from alnuzum_crm.http import (
     RateLimiter,
     RetryPolicy,
 )
-from alnuzum_crm.netguard import GuardedTransport
+from alnuzum_crm.netguard import GuardedTransport, Unresolved, resolve_public
 from alnuzum_crm.odoo import Odoo
 from alnuzum_crm.types import CompanyIn
 
 KEY = "whsecrettoken123456"
+HOOK = f"https://b24.example.com/rest/1/{KEY}/"
 CLOUD = f"https://acme.bitrix24.ru/rest/1/{KEY}/"
 NO_RETRY = RetryPolicy(max_retries=0)
 
@@ -55,7 +58,7 @@ def answers(monkeypatch: pytest.MonkeyPatch, *ips: str) -> list[str]:
             raise socket.gaierror(socket.EAI_NONAME, "no such name")
         return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
 
-    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
     return asked
 
 
@@ -179,7 +182,7 @@ async def test_an_ordinary_answer_is_unpacked_as_before(encoding: str, packed: b
     assert resp.json() == {"result": "ok"}
 
 
-@pytest.mark.parametrize("headers", [{"content-encoding": "br"}, {"content-encoding": "gzip"}])
+@pytest.mark.parametrize("headers", [{"content-encoding": "deflate"}, {"content-encoding": "gzip"}])
 async def test_a_body_that_does_not_unpack_is_an_error_of_the_portal(headers: dict[str, str]) -> None:
     async with core_of(core(lambda: Once(b"not packed"), headers, max_bytes=1000)) as c:
         with pytest.raises(CrmUnavailable, match="BadEncoding"):
@@ -527,3 +530,56 @@ async def test_an_odoo_gives_no_more_rows_than_asked_and_no_long_texts() -> None
     assert len(items) == 200
     x = items[0]
     assert [len(t or "") for t in (x.name, x.sku, x.unit, x.currency, x.category)] == [500, 0, 500, 500, 500]
+
+
+# --- names ---
+
+
+async def test_silent_name_servers_do_not_hold_the_look_ups_of_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The system waits for a silent name server in a thread: in threads of the guard, one for a name."""
+    release = threading.Event()
+    asked: list[str] = []
+
+    def system(host: str, port: int, *_a: Any, **_k: Any) -> list[Any]:
+        asked.append(host)
+        if host.startswith("silent"):
+            release.wait(10)
+            raise socket.gaierror(socket.EAI_AGAIN, "again")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", system)
+    monkeypatch.setattr(netguard, "RESOLVE_TIME", 0.2)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(2))
+    names = [f"silent{i}.example.com" for i in range(8)]
+    try:
+        for _ in range(3):  # a check tries again: the same name takes no second thread
+            got = await asyncio.gather(*(resolve_public(n, 443) for n in names), return_exceptions=True)
+            assert all(isinstance(x, Unresolved) for x in got)
+        assert sorted(asked) == names
+        async with asyncio.timeout(1):
+            assert await resolve_public("acme.example.com", 443) == ["93.184.215.14"]
+            await loop.getaddrinfo("other.example.com", 443)  # the database, the model, the token servers
+    finally:
+        release.set()
+
+
+async def test_a_name_server_out_of_time_is_a_network_error_and_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked = 0
+
+    async def slow(host: str, port: int) -> list[Any]:
+        nonlocal asked
+        asked += 1
+        await asyncio.sleep(5)
+        return []
+
+    monkeypatch.setattr(netguard, "look_up", slow)
+    monkeypatch.setattr(netguard, "RESOLVE_TIME", 0.02)
+    async with Bitrix24(HOOK, rate=1000, retry=RetryPolicy(max_retries=2, backoff=0.01)) as crm:
+        with pytest.raises(CrmUnavailable):
+            await crm.account()
+    assert asked == 3

@@ -12,6 +12,7 @@ import asyncio
 import ipaddress
 import socket
 from collections.abc import Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -61,10 +62,32 @@ def is_public(ip: str) -> bool:
     )
 
 
+#: names are looked up in threads of their own: a name server that is silent keeps one for as long as the
+#: system waits for it, and the threads everything else resolves in are few (processors + 4)
+_THREADS = ThreadPoolExecutor(16, thread_name_prefix="names")
+#: the look-ups under way: a name asked about again waits for the same thread
+_asked: dict[tuple[str, int], Future[list[Any]]] = {}
+#: seconds for a name server to answer; later is a network error, and is tried again like one
+RESOLVE_TIME = 5.0
+
+
+async def look_up(host: str, port: int) -> list[Any]:
+    """``getaddrinfo`` of the system. A caller that leaves does not stop it."""
+    key = (host, port)
+    found = _asked.get(key)
+    if found is None:
+        found = _asked[key] = _THREADS.submit(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+        found.add_done_callback(lambda _: _asked.pop(key, None))
+    answer = asyncio.wrap_future(found)
+    answer.add_done_callback(lambda f: f.cancelled() or f.exception())  # taken: there may be nobody left
+    return await asyncio.shield(answer)
+
+
 async def resolve_public(host: str, port: int) -> list[str]:
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
+        async with asyncio.timeout(RESOLVE_TIME):
+            infos = await look_up(host, port)
+    except OSError as exc:  # TimeoutError is one
         raise Unresolved(f"{host} does not resolve") from exc
     # IPv4 first: containers often have no IPv6 route, and the DNS order is not a preference
     ips = sorted({str(info[4][0]) for info in infos}, key=lambda ip: (":" in ip, ip))
