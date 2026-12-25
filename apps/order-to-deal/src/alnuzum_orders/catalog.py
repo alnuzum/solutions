@@ -17,8 +17,10 @@ from collections.abc import Iterable
 from dataclasses import InitVar, dataclass, field
 from decimal import Decimal
 from itertools import islice
+from sys import getsizeof
 
 from alnuzum_crm.base import CRM, cut
+from alnuzum_crm.errors import CrmValidationError
 from alnuzum_crm.types import Product
 from alnuzum_orders.text import norm, sku_key, unit_of, weight, words_of
 
@@ -33,8 +35,19 @@ MAX_PACKS = 20
 #: 80 ms (2026-12, a laptop), an ordinary line in an ordinary catalog 4 ms. The words after them are not
 #: compared, only counted into the weight of their name: such a product scores lower, never higher
 MAX_WORDS = 200
+#: what one catalog may take in memory, in bytes. 5000 products with four synonyms take 12 MiB, with twenty
+#: synonyms 26 MiB; 5000 products with every text at its limit took 113 MiB. A heavier catalog is refused
+MAX_WEIGHT = 32 * 2**20
+#: ``code`` of that refusal, for whoever tells a person about it
+TOO_LARGE = "catalog_too_large"
+#: what one cache may keep; the process has two (orders and voice) and 512 MB for everything
+MAX_KEPT_WEIGHT = 48 * 2**20
+MAX_KEPT = 200
 #: in ``Index.names``: more than one product has this name
 SEVERAL = -1
+#: bytes of one entry of a dict, and of one more word with its first name: the count comes out 1 to 35 %
+#: above what tracemalloc sees
+_ENTRY, _WORD = 60, 160
 _KEYS = {
     "категория": "category", "category": "category",
     "единица": "unit", "unit": "unit",
@@ -130,9 +143,10 @@ def item_of(product: Product) -> CatalogItem:
 
 class Index:
     """What the matching asks of a catalog, worked out once for all lines of all orders: which names have a
-    word, how much each name weighs, whose a whole name or an article is."""
+    word, how much each name weighs, whose a whole name or an article is. ``weight`` is what the products and
+    all of this take in memory, in bytes."""
 
-    __slots__ = ("full", "items", "names", "owner", "skus", "words")
+    __slots__ = ("full", "items", "names", "owner", "skus", "weight", "words")
 
     def __init__(self, items: Iterable[CatalogItem] = ()) -> None:
         self.items: list[CatalogItem] = []
@@ -144,18 +158,22 @@ class Index:
         #: a name -> the number of its product; the weight of all its words
         self.owner = array("I")
         self.full = array("f")
+        self.weight = 0
         for item in items:
             self.add(item)
 
     def add(self, item: CatalogItem) -> None:
         n, room = len(self.items), MAX_WORDS
         self.items.append(item)
+        self.weight += _bytes_of(item)
         if len(key := sku_key(item.sku)) >= 4:
             self.skus[key] = n
+            self.weight += getsizeof(key) + _ENTRY
         for phrase in item.phrases:
             text = norm(phrase)
             if text not in self.names:
                 self.names[text] = n
+                self.weight += getsizeof(text) + _ENTRY
             elif self.names[text] != n:
                 self.names[text] = SEVERAL
             if not room or not (found := dict.fromkeys(words_of(text))):
@@ -166,8 +184,17 @@ class Index:
             for word in islice(found, room):
                 if (having := self.words.get(word)) is None:
                     having = self.words[word] = array("I")
+                    self.weight += getsizeof(word) + _WORD
                 having.append(name)
-            room -= min(len(found), room)
+            taken = min(len(found), room)
+            room -= taken
+            self.weight += 10 + 5 * taken  # numbers of four bytes, and the room arrays keep to grow
+
+
+def _bytes_of(item: CatalogItem) -> int:
+    own = (item, item.id, item.name, item.sku, item.price, item.currency, item.category, item.stock)
+    held = (item.synonyms, *item.synonyms, item.packs, *item.packs, *item.packs.values())
+    return sum(map(getsizeof, (*own, *held)))
 
 
 @dataclass(frozen=True)
@@ -190,7 +217,7 @@ class Catalog:
 
 async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
     """Every saleable product of the CRM (``prefix``: only articles starting with it, for the demo
-    accounts that also hold test records)."""
+    accounts that also hold test records). A catalog above ``MAX_WEIGHT`` is refused, never cut."""
     index = Index()
 
     def take(products: Iterable[Product]) -> None:
@@ -199,6 +226,12 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
                 continue
             if product.name.strip() and len(index.items) < MAX_ITEMS:
                 index.add(item_of(product))
+                if index.weight > MAX_WEIGHT:
+                    raise CrmValidationError(
+                        f"the product catalog takes more than {MAX_WEIGHT // 2**20} MiB in memory",
+                        crm=crm.kind.value,
+                        code=TOO_LARGE,
+                    )
 
     cursor: str | None = None
     for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
@@ -218,11 +251,16 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
 
 
 class CatalogCache:
-    """Catalogs read in the last ``ttl`` seconds, per connection: an order does not re-read 200 products."""
+    """Catalogs read in the last ``ttl`` seconds, per connection: an order does not re-read 200 products.
+    Together they weigh at most ``MAX_KEPT_WEIGHT``: the ones read first leave first."""
 
     def __init__(self, ttl: float = 600) -> None:
         self.ttl = ttl
         self._kept: dict[str, tuple[float, Catalog]] = {}
+
+    @property
+    def weight(self) -> int:
+        return sum(kept.index.weight for _, kept in self._kept.values())
 
     def get(self, key: str) -> Catalog | None:
         hit = self._kept.get(key)
@@ -231,9 +269,11 @@ class CatalogCache:
         return None
 
     def put(self, key: str, catalog: Catalog) -> None:
-        if len(self._kept) > 200:
-            self._kept.clear()
-        self._kept[key] = (time.monotonic(), catalog)
+        now = time.monotonic()
+        self._kept = {k: v for k, v in self._kept.items() if k != key and now - v[0] < self.ttl}
+        self._kept[key] = (now, catalog)
+        while len(self._kept) > MAX_KEPT or self.weight > MAX_KEPT_WEIGHT:
+            self.drop(next(iter(self._kept)))
 
     def drop(self, key: str) -> None:
         self._kept.pop(key, None)

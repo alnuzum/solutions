@@ -12,9 +12,10 @@ import pytest
 
 from alnuzum_crm.base import host, norm_name, search_text
 from alnuzum_crm.bitrix24 import Bitrix24
+from alnuzum_crm.errors import CrmValidationError
 from alnuzum_crm.types import Product
 from alnuzum_orders import catalog
-from alnuzum_orders.catalog import MAX_ITEMS, Catalog, item_of, parse_description, read_catalog
+from alnuzum_orders.catalog import MAX_ITEMS, Catalog, CatalogCache, item_of, parse_description, read_catalog
 from alnuzum_orders.demo_catalog import DEMO_CATALOG
 from alnuzum_orders.match import decide, rank
 from alnuzum_orders.text import is_spec, norm, sku_key, tokens, unit_of
@@ -118,7 +119,7 @@ def test_json_of_the_page_above_is_within_the_limit_of_one_answer() -> None:
     assert len(json.dumps("x" * 57_000)) * 50 < 4 * 2**20
 
 
-# --- what matching costs and that it stayed the same ---
+# --- what a catalog weighs ---
 
 
 def product(i: int, name: str, synonyms: list[str] | None = None, sku: str | None = None) -> Product:
@@ -142,6 +143,75 @@ def ordinary(n: int) -> list[Product]:
         )
         for i in range(n)
     ]
+
+
+async def test_a_catalog_too_heavy_for_the_memory_is_refused_by_name_and_not_read_to_the_end() -> None:
+    asked: list[int] = []
+    heavy = portal(
+        lambda i: {"ID": str(i), "NAME": "😀" * 490 + str(i), "XML_ID": "😀" * 480 + str(i),
+                   "DESCRIPTION": "Synonyms: " + ";".join("😀" * 195 + f"{k:02}" for k in range(20))},
+        asked,
+    )  # fmt: skip
+    async with Bitrix24(HOOK, transport=heavy, rate=100_000) as crm:
+        with pytest.raises(CrmValidationError) as refused:
+            await read_catalog(crm)
+    assert refused.value.code == catalog.TOO_LARGE and "32 MiB" in str(refused.value)
+    assert len(asked) < 40  # of a hundred pages
+
+
+async def test_an_ordinary_catalog_of_five_thousand_products_is_read_and_kept() -> None:
+    products = ordinary(MAX_ITEMS)
+    rows = [
+        {"ID": p.id, "NAME": p.name, "XML_ID": p.sku, "PRICE": "1", "CURRENCY_ID": "KZT",
+         "DESCRIPTION": f"{p.description}\n{'A reliable product for a house and a factory. ' * 20}"}
+        for p in products
+    ]  # fmt: skip
+    asked: list[int] = []
+    async with Bitrix24(HOOK, transport=portal(lambda i: rows[i - 50], asked), rate=100_000) as crm:
+        found = await read_catalog(crm)
+    cache = CatalogCache()
+    cache.put("own", found)
+    assert len(found.items) == MAX_ITEMS and cache.get("own") is found
+    assert found.index.weight < catalog.MAX_WEIGHT / 2
+
+
+def test_kept_catalogs_stay_within_their_weight_and_the_first_read_leaves_first() -> None:
+    texts = ["😀" * 195 + f"{k:02}" for k in range(20)]
+    large = made_of([product(i, f"{i}", texts) for i in range(1700)])
+    small, tiny, cache = made_of(ordinary(200)), made_of(ordinary(3)), CatalogCache()
+    assert catalog.MAX_KEPT_WEIGHT / 2 < large.index.weight < catalog.MAX_WEIGHT
+    cache.put("small", small)
+    cache.put("large", large)
+    assert cache.get("small") is small and cache.get("large") is large
+    cache.put("one more", large)
+    assert cache.get("large") is None and cache.get("one more") is large
+    # orders and voice keep one such cache each, in one process
+    assert cache.weight <= catalog.MAX_KEPT_WEIGHT < 50 * 2**20
+    for n in range(catalog.MAX_KEPT + 5):
+        cache.put(f"{n}", tiny)
+    assert cache.get("4") is None and cache.get("5") is tiny and len(cache._kept) == catalog.MAX_KEPT
+
+
+def test_a_catalog_whose_time_is_over_does_not_stay_and_a_newer_reading_takes_its_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    small, cache = made_of(ordinary(3)), CatalogCache()
+    cache.put("a", small)
+    now[0] += 400
+    cache.put("b", small)
+    cache.put("a", newer := made_of(ordinary(2)))
+    assert cache.get("a") is newer and cache.get("b") is small
+    now[0] += 599
+    assert cache.get("a") is newer
+    now[0] += 1
+    assert cache.get("a") is None
+    cache.put("c", small)
+    assert list(cache._kept) == ["c"]
+
+
+# --- what matching costs and that it stayed the same ---
 
 
 def plainly(text: str, found: Catalog) -> list[tuple[str, float]]:
