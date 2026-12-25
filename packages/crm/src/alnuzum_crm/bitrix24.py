@@ -274,7 +274,13 @@ def application_gone(exc: CrmError) -> bool:
     )
 
 
-def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
+def _machine_code(code: str, secrets: Iterable[str]) -> str:
+    """The error code of a portal, or "other" for what is not one: it goes to the log and into an address, and
+    a portal may answer with our own key there."""
+    return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
+
+
+def _error_code(resp: httpx.Response, secrets: Iterable[str]) -> str | None:
     """The error of an answer for the journal: the code alone, never ``error_description`` (it may quote a
     value). Of a ``batch`` that failed in part, the code of its first failed method."""
     data = _json(resp)
@@ -290,7 +296,7 @@ def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
     code = _said(found)
     if not code:
         return "empty" if found == "" else "other"
-    return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
+    return _machine_code(code, secrets)
 
 
 def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
@@ -428,8 +434,11 @@ class Bitrix24(CRM):
         application installed there. ``on_request`` must return at once: the call waits for it."""
         self._on_request = on_request
         self._tokens: TokenSource | None = None
+        # every key this adapter has sent: the portal knows them and may quote them in an error
+        self._spent: set[str] = set()
         if webhook_url is not None and portal is None and tokens is None:
             self.host, self._base = parse_webhook(webhook_url)
+            self._spent.add(self._base.rsplit("/", 1)[1])
         elif webhook_url is None and portal is not None and tokens is not None:
             self.host = portal_host(portal)
             self._base = f"https://{self.host}/rest"
@@ -473,26 +482,24 @@ class Bitrix24(CRM):
         if not re.fullmatch(r"[a-z0-9_.]+", method):
             raise ValueError("not a REST method name")
         if self._tokens is None:
-            return self._parse(method, await self._post(method, params or {}, self._base.rsplit("/", 1)[1]))
+            return self._parse(method, await self._post(method, params or {}))
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
         if _token_refused(resp):
-            # the portal has seen the old token too and may quote it
-            resp = await self._send_with(method, params, await self._tokens.refresh(token), token)
+            resp = await self._send_with(method, params, await self._tokens.refresh(token))
         return self._parse(method, resp)
 
-    async def _send_with(
-        self, method: str, params: dict[str, Any] | None, token: str, *spent: str
-    ) -> httpx.Response:
+    async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
-        return await self._post(method, {**(params or {}), "auth": token}, token, *spent)
+        self._spent.add(token)
+        return await self._post(method, {**(params or {}), "auth": token})
 
-    async def _post(self, method: str, body: dict[str, Any], *secrets: str) -> httpx.Response:
+    async def _post(self, method: str, body: dict[str, Any]) -> httpx.Response:
         def journal(at: datetime, ms: int, got: httpx.Response | str) -> None:
             if self._on_request is None:
                 return
             status = None if isinstance(got, str) else got.status_code
-            error = got if isinstance(got, str) else _error_code(got, secrets)
+            error = got if isinstance(got, str) else _error_code(got, self._spent)
             self._on_request(RestRequest(at, self.host, method, status, error, ms, _nested(method, body)))
 
         try:
@@ -516,7 +523,11 @@ class Bitrix24(CRM):
         if status < 400 and "error" not in data:
             return data
         code = _said(data.get("error"))
-        text = f"{method}: {_said(data.get('error_description')).strip() or code or status}"
+        code = _machine_code(code, self._spent) if code else ""
+        said = _said(data.get("error_description")).strip()
+        for secret in self._spent:
+            said = said.replace(secret, "***")
+        text = f"{method}: {said or code or status}"
         # a missing scope comes as 401 too: it is a right to add, not a webhook to replace
         if code in SCOPE_CODES or (status == 403 and code not in AUTH_CODES):
             raise CrmPermissionError(text, crm=crm, status=status, code=code)

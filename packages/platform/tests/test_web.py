@@ -468,7 +468,7 @@ async def test_bitrix24_bad_webhooks_are_refused_without_echo(app: FastAPI, net:
         resp = await b.post("/ru/connect/bitrix24", {"webhook_url": hook})
         assert resp.status_code == 400
         assert "whsecrettoken" not in resp.text
-        assert "облачного Битрикс24" in resp.text
+        assert "Это не адрес входящего вебхука Битрикс24" in resp.text
     assert net.requests == []
     assert (await b.post("/ru/connect/bitrix24", {"webhook_url": ""})).status_code == 400
 

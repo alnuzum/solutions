@@ -1,0 +1,371 @@
+"""The application on a self-hosted Bitrix24. Its owner writes every answer of the portal and decides which
+address the token server names for it, so nothing here may depend on either beyond the portal's own data."""
+
+import asyncio
+import json
+import logging
+import socket
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from alnuzum_crm.http import BAD_CERTIFICATE
+from alnuzum_crm.types import CrmKind
+from alnuzum_platform import api
+from alnuzum_platform.api import sweep
+from alnuzum_platform.web import bitrix24_app
+
+from .test_bitrix24_app import (  # noqa: F401  (fixtures)
+    APP_TOKEN,
+    MEMBER,
+    A,
+    B24Net,
+    app,
+    frame,
+    hook,
+    install,
+    net,
+    open_app,
+    quick_portals,
+    removed,
+    short_install_wait,
+    uninstall,
+)
+from .test_web import Browser, make, rows  # noqa: F401  (fixture)
+
+BOX, NEW, EVIL = "b24.example.com", "portal.example.com", "b24.evil.example.com"
+KEY = "whsecrettoken123456"
+
+
+@pytest.fixture(autouse=True)
+def boxes(net: B24Net, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:  # noqa: F811
+    """Three self-hosted portals and what their names resolve to."""
+    for host, sign in ((BOX, "c"), (NEW, "c"), (EVIL, "e")):  # BOX moves to NEW: one portal
+        monkeypatch.setitem(MEMBER, host, sign * 32)
+        monkeypatch.setitem(APP_TOKEN, host, f"apptoken-{sign}-0123456789")
+        net.portals.add(host)
+    return {}
+
+
+@pytest.fixture(autouse=True)
+async def names(boxes: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    loop = asyncio.get_running_loop()
+    real = loop.getaddrinfo
+
+    async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
+        if not str(host).endswith(".example.com"):
+            return await real(host, port, *a, **kw)
+        ip = boxes.get(str(host), "93.184.215.14")
+        if not ip:
+            raise socket.gaierror(socket.EAI_NONAME, "no such name")
+        return [(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    return boxes
+
+
+def sent_to(net: B24Net, host: str) -> list[httpx.Request]:  # noqa: F811
+    return [r for r in net.requests if r.url.host == host]
+
+
+async def connections(engine: AsyncEngine) -> list[tuple[Any, ...]]:
+    return await rows(engine, "SELECT endpoint, account, status FROM crm_connections ORDER BY created_at")
+
+
+# --- the life of the application ---
+
+
+async def test_installation_opening_update_and_removal_on_a_self_hosted_portal(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    step = await frame(app).post(
+        f"/hooks/bitrix24/events?DOMAIN={BOX}&LANG=ru",
+        data={"REFRESH_ID": net.issue(BOX), "member_id": MEMBER[BOX]},
+        headers={"origin": f"https://{BOX}"},
+    )
+    assert "b24_install" in step.text or "installFinish" in step.text or step.status_code == 200
+    assert f"frame-ancestors https://{BOX};" in step.headers["content-security-policy"]
+    await install(app, net, BOX)
+    client = frame(app)
+    page = await open_app(client, net, BOX)
+    assert page.status_code == 200 and BOX in page.text
+    assert f"frame-ancestors https://{BOX};" in page.headers["content-security-policy"]
+    assert f"!{BOX}!" in page.headers["set-cookie"]
+    await install(app, net, BOX, token="apptoken-updated-0123456789", event="ONAPPUPDATE")
+    assert await connections(engine) == [(BOX, MEMBER[BOX], "active")]
+    assert await sweep(app.state.store, app.state.connectors) == (1, 0)
+    await removed(app, net, BOX, token="apptoken-updated-0123456789")
+    assert await connections(engine) == []
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+
+
+async def test_a_removal_of_one_portal_leaves_the_webhook_and_the_neighbours(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    for portal in (A, BOX):
+        await install(app, net, portal)
+        await open_app(frame(app), net, portal)
+    b = Browser(app)
+    hook_of_box = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    assert hook_of_box.status_code == 303
+    await removed(app, net, BOX)
+    left = {(e, a) for e, a, _ in await connections(engine)}
+    assert left == {(A, MEMBER[A]), (BOX, BOX)}
+
+
+# --- somebody else's address ---
+
+
+async def test_a_portal_that_names_anothers_address_sees_and_erases_nothing_of_it(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """Installed at its own address, then the token server is told A's."""
+    await install(app, net, A)
+    theirs = frame(app)
+    await open_app(theirs, net, A)
+    await install(app, net, EVIL)
+    net.endpoint[EVIL] = f"https://{A}/rest/"
+    client = frame(app)
+    page = await open_app(client, net, EVIL, domain=A, headers={"origin": f"https://{A}"})
+    assert page.status_code == 200  # its own connection, with a token A does not take
+    found = await rows(engine, "SELECT owner, account FROM crm_connections ORDER BY created_at")
+    assert [a for _, a in found] == [MEMBER[A], MEMBER[EVIL]] and found[0][0] != found[1][0]
+    # its application token cannot remove A's installation, and its own removal takes only its own
+    await uninstall(app, A, token=APP_TOKEN[EVIL])
+    net.portal_says = lambda r: httpx.Response(401, json={"error": "APPLICATION_NOT_FOUND"})
+    await uninstall(app, EVIL)
+    net.portal_says = None
+    assert [a for _, a, _ in await connections(engine)] == [MEMBER[A]]
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == [(MEMBER[A],)]
+
+
+async def test_a_token_shown_under_anothers_address_opens_nothing(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await install(app, net, A)
+    await install(app, net, EVIL)
+    before = len(net.requests)
+    page = await open_app(frame(app), net, EVIL, domain=A, headers={"origin": f"https://{A}"})
+    assert page.status_code == 403 and EVIL in page.text  # where its own portal is
+    assert {r.url.host for r in net.requests[before:]} == {"oauth.bitrix24.tech"}
+    assert await connections(engine) == []
+
+
+@pytest.mark.parametrize("ip", ["127.0.0.1", "10.0.0.7", "169.254.169.254", "::1", "::ffff:10.0.0.7", ""])
+async def test_a_portal_whose_name_leads_inside_gets_no_connection(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    names: dict[str, str],
+    ip: str,
+) -> None:
+    """No such name and a name of an internal address read the same."""
+    await install(app, net, BOX)
+    names[BOX] = ip
+    page = await open_app(frame(app), net, BOX)
+    assert page.status_code == 403 and "не отвечает из интернета" in page.text
+    assert (ip or "example") not in page.text.replace(BOX, "") and "resolve" not in page.text
+    b = Browser(app)
+    form = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    assert form.status_code == 400 and "не отвечает из интернета" in form.text and KEY not in form.text
+    assert await connections(engine) == []
+
+
+@pytest.mark.parametrize(
+    "endpoint", [f"http://{BOX}/rest/", f"https://{BOX}:8443/rest/", "https://10.0.0.7/rest/"]
+)
+async def test_an_address_we_cannot_use_is_said_in_the_portals_frame(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    endpoint: str,
+) -> None:
+    net.endpoint[BOX] = endpoint
+    await install(app, net, BOX)
+    page = await open_app(frame(app), net, BOX)
+    assert page.status_code == 403 and "публичное имя" in page.text
+    assert f"frame-ancestors https://{BOX};" in page.headers["content-security-policy"]
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert sent_to(net, BOX) == [] and sent_to(net, "10.0.0.7") == []
+
+
+@pytest.mark.parametrize(
+    "origin", [f"http://{BOX}", f"https://{BOX}:8443", "http://10.0.0.7", "https://b24.local"]
+)
+async def test_a_portal_open_over_http_or_on_a_port_reads_why(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    origin: str,
+) -> None:
+    for path in ("/b24/app", "/hooks/bitrix24/events"):
+        page = await frame(app).post(
+            f"{path}?DOMAIN={origin.split('//')[1]}&LANG=en",
+            data={"REFRESH_ID": net.issue(BOX)},
+            headers={"origin": origin},
+        )
+        assert page.status_code == 403 and "public name" in page.text
+        assert f"frame-ancestors {origin};" in page.headers["content-security-policy"]
+        assert "x-frame-options" not in page.headers and "set-cookie" not in page.headers
+    assert net.requests == []
+
+
+async def test_an_origin_that_is_no_address_never_reaches_a_header(app: FastAPI) -> None:  # noqa: F811
+    for origin in ("https://x; script-src *", "https://a.example.com 'self'", "null", "*"):
+        page = await frame(app).post(
+            "/b24/app", params={"DOMAIN": origin.removeprefix("https://")}, headers={"origin": origin}
+        )
+        assert page.status_code == 403
+        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+
+
+# --- a portal that moved ---
+
+
+async def test_a_moved_portal_goes_on_at_its_new_address(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    page = await open_app(frame(app), net, NEW)  # the same member_id, no new installation
+    assert page.status_code == 200
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(NEW,)]
+    assert await connections(engine) == [
+        (BOX, MEMBER[BOX], "reauth_required"),
+        (NEW, MEMBER[BOX], "active"),
+    ]
+    before = len(sent_to(net, BOX))
+    await sweep(app.state.store, app.state.connectors)
+    assert len(sent_to(net, BOX)) == before  # nothing of the portal goes to the address it has left
+    assert len(await connections(engine)) == 2
+
+
+async def test_the_address_a_portal_has_left_cannot_have_its_data_erased(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """Nobody has opened the application at the new address yet, and the old name belongs to somebody else,
+    who says that the application is not there. The token server says where the portal is."""
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    for token, (portal, user) in list(net.grants.items()):
+        if portal == BOX:
+            net.grants[token] = (NEW, user)
+
+    def stranger(request: httpx.Request) -> httpx.Response:
+        if request.url.host == BOX:
+            return httpx.Response(401, json={"error": "APPLICATION_NOT_FOUND"})
+        return httpx.Response(200, json={"result": {"INSTALLED": True}})
+
+    net.portal_says = stranger
+    await uninstall(app, BOX)
+    assert await rows(engine, "SELECT member_id, portal FROM bitrix24_installs") == [(MEMBER[BOX], NEW)]
+    assert len(await connections(engine)) == 1
+    await sweep(app.state.store, app.state.connectors)
+    assert len(await connections(engine)) == 1
+
+
+# --- what a portal may say and how long ---
+
+
+async def test_a_key_the_portal_quotes_stays_out_of_logs_errors_and_the_journal(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    b = Browser(app)
+    made = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    page = made.headers["location"]
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    said: list[str] = []
+
+    def quoting(request: httpx.Request) -> httpx.Response:
+        auth = json.loads(request.content).get("auth") or KEY
+        said.append(auth)
+        return httpx.Response(400, json={"error": auth, "error_description": f"no {auth}"})
+
+    net.portal_says = quoting
+    refused = await b.post(f"{page}/check", {})
+    await sweep(app.state.store, app.state.connectors)
+    await app.state.rest_journal.flush()
+    kept = await rows(engine, "SELECT error FROM crm_writes UNION ALL SELECT last_error FROM crm_connections")
+    kept += await rows(engine, "SELECT error FROM bitrix24_requests")
+    everything = caplog.text + str(kept) + refused.headers["location"] + (await b.http.get(page)).text
+    assert KEY in said and any(s.startswith("AT-") for s in said)
+    assert not [s for s in set(said) if s in everything]
+    assert ("other",) in kept
+
+
+async def test_a_slow_portal_does_not_hold_the_round_of_the_others(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(api, "CHECK_TIME", 0.4)
+    monkeypatch.setattr(bitrix24_app, "ASK_TIME", 0.4)
+    store = app.state.store
+    for i in range(6):
+        await store.create(
+            f"s{i}",
+            CrmKind.BITRIX24,
+            "",
+            {"webhook_url": f"https://{BOX}/rest/{i + 1}/{KEY}/"},
+            account=f"x{i}",
+        )
+
+    async def never(*a: Any, **kw: Any) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr("alnuzum_crm.bitrix24.Bitrix24.account", never)
+    started = asyncio.get_running_loop().time()
+    assert await sweep(store, app.state.connectors) == (6, 0)
+    assert asyncio.get_running_loop().time() - started < 2
+    assert set(await rows(engine, "SELECT status, last_error FROM crm_connections")) == {
+        ("active", "unavailable")
+    }
+
+
+@pytest.mark.parametrize(
+    ("raised", "words"),
+    [
+        (httpx.ConnectError("refused"), "не отвечает из интернета"),
+        (httpx.ReadTimeout("slow"), "не отвечает из интернета"),
+        (BAD_CERTIFICATE, "Сертификат портала"),
+    ],
+)
+async def test_the_webhook_form_says_what_the_owner_can_fix(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    raised: Any,
+    words: str,
+) -> None:
+    import ssl
+
+    def broken(request: httpx.Request) -> httpx.Response:
+        if raised == BAD_CERTIFICATE:
+            raise httpx.ConnectError("tls") from ssl.SSLCertVerificationError(1, "self-signed certificate")
+        raise raised
+
+    net.portal_says = broken
+    b = Browser(app)
+    form = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    assert form.status_code == 400 and words in form.text and KEY not in form.text
+    cloud = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{A}/rest/1/{KEY}/"})
+    assert "Не удалось связаться с CRM" in cloud.text

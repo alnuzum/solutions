@@ -13,10 +13,12 @@
 - Odoo: address, database, login and API key. Stored: database, login, key.
 
 Every address that came from the browser (amoCRM ``referer``, Zoho ``accounts-server``, the Bitrix24
-webhook, the Odoo address) is checked against the CRM's own domains or for a public https address
+webhook, the Odoo address) is checked against the CRM's own domains or for a public https address, and so is
+the portal's address from the token server (the owner of a self-hosted Bitrix24 decides what it says),
 before anything secret is sent to it.
 """
 
+import contextlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,7 +29,14 @@ import httpx
 
 from alnuzum_crm.amocrm import AmoCRM, Kommo
 from alnuzum_crm.base import CRM
-from alnuzum_crm.bitrix24 import Bitrix24, RestRequest, application_gone, parse_webhook
+from alnuzum_crm.bitrix24 import (
+    Bitrix24,
+    RestRequest,
+    application_gone,
+    check_portal,
+    is_cloud,
+    parse_webhook,
+)
 from alnuzum_crm.errors import (
     CrmAuthError,
     CrmError,
@@ -36,9 +45,10 @@ from alnuzum_crm.errors import (
     CrmUnavailable,
     CrmValidationError,
 )
-from alnuzum_crm.http import RetryPolicy
-from alnuzum_crm.netguard import check_public_url
+from alnuzum_crm.http import ANSWER_TOO_LARGE, BAD_CERTIFICATE, RetryPolicy
+from alnuzum_crm.netguard import BlockedAddress, check_public_url
 from alnuzum_crm.oauth import (
+    BAD_PORTAL_ADDRESS,
     ZOHO_ACCOUNTS_HOSTS,
     ZOHO_DEVELOPER_API,
     ZOHO_US_API,
@@ -57,6 +67,7 @@ from alnuzum_crm.tokens import StaticToken, TokenSet, TokenSource
 from alnuzum_crm.types import AccountInfo, CrmKind
 from alnuzum_crm.zoho import ZohoCRM
 from alnuzum_platform.config import Settings
+from alnuzum_platform.store import ConnectionDisabled
 
 if TYPE_CHECKING:
     from alnuzum_platform.store import ConnectionInfo, ConnectionStore
@@ -79,6 +90,15 @@ class LinkError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def portal_trouble(portal: str, exc: CrmError) -> str:
+    """The message (``i18n`` key) about a portal that could not be asked. A self-hosted one has an owner who
+    can do something about it. A name without an address and one that leads inside a network read the same."""
+    busy = isinstance(exc, CrmRateLimited) or (exc.status or 0) >= 500 or exc.code == ANSWER_TOO_LARGE
+    if is_cloud(portal) or busy:
+        return "e_unreachable"
+    return "e_b24_cert" if exc.code == BAD_CERTIFICATE else "e_b24_closed"
 
 
 @dataclass(frozen=True)
@@ -289,28 +309,43 @@ class Connectors:
                     raise
 
     async def bitrix24_installed(
-        self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore"
+        self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore", portal: str
     ) -> bool | None:
-        """Whether our application is installed on the portal of this connection, in the portal's own words;
-        None: they say neither. ``app.info`` answers every user of an installed application. When the key does
-        not work and cannot be refreshed, the portal is asked with the old one: it tells a key of a removed
-        application from a dead one (see ``application_gone``), and so may the token server. CrmUnavailable
-        and CrmRateLimited are raised: there is no point in asking with another key."""
+        """Whether our application is installed on the portal of this connection, in the words of the portal
+        at its present address (``portal``); None: they say neither. ``app.info`` answers every user of an
+        installed application. When the key does not work and cannot be refreshed, the portal is asked with
+        the old one: it tells a key of a removed application from a dead one (see ``application_gone``),
+        and so may the token server. CrmUnavailable and CrmRateLimited are raised: there is no point in
+        asking with another key.
+
+        In the cloud the vendor answers for every name. The name of a self-hosted portal may lapse and be
+        bought by anybody, so its "not installed" counts only when the token server does not name another
+        address for the same key: then that one is asked."""
         old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
-        if info.status == "active":
-            answer = await self._bitrix24_ask(info.endpoint, self._bitrix24_tokens(info, secrets, store))
-            return answer if answer is not None else await self._bitrix24_ask(info.endpoint, old)
-        answer = await self._bitrix24_ask(info.endpoint, old)
-        if answer is not None:
+        active = info.status == "active" and info.endpoint == portal
+        answer = await self._bitrix24_ask(
+            portal, self._bitrix24_tokens(info, secrets, store) if active else old
+        )
+        if answer is None and active:
+            answer = await self._bitrix24_ask(portal, old)
+        if answer or (answer is None and active) or (answer is False and is_cloud(portal)):
             return answer
+        with contextlib.suppress(ConnectionDisabled):  # the question above may have refreshed the key
+            secrets = await store.secrets(info.id)
         try:
             grant = await self.bitrix24_grant(secrets["refresh_token"])
         except (CrmUnavailable, CrmRateLimited):
             raise
         except CrmError as exc:
-            return False if application_gone(exc) else None
+            if exc.code == BAD_PORTAL_ADDRESS:
+                return None  # the key lives, the portal is where we cannot ask
+            return False if application_gone(exc) else answer
+        if grant.member_id != secrets["member_id"]:
+            return None
+        if grant.portal != portal:
+            await store.portal_moved(grant.member_id, grant.portal)
         return await self._bitrix24_ask(
-            info.endpoint, StaticToken(grant.tokens.access_token, crm=CrmKind.BITRIX24.value)
+            grant.portal, StaticToken(grant.tokens.access_token, crm=CrmKind.BITRIX24.value)
         )
 
     async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
@@ -335,12 +370,16 @@ class Connectors:
         except ValueError:
             raise LinkError("e_webhook") from None
         try:
+            await check_portal(host)
+        except BlockedAddress:
+            raise LinkError("e_b24_closed") from None
+        try:
             async with self._bitrix24(url, retry=QUICK) as adapter:
                 account = await adapter.account()
         except (CrmAuthError, CrmPermissionError, CrmValidationError):
             raise LinkError("e_webhook_refused") from None
-        except CrmError:
-            raise LinkError("e_unreachable") from None
+        except CrmError as exc:
+            raise LinkError(portal_trouble(host, exc)) from None
         return Linked(CrmKind.BITRIX24, host, account.id, host, {"webhook_url": url}, {"web": account.web})
 
     async def link_odoo(self, url: str, database: str, login: str, api_key: str) -> Linked:

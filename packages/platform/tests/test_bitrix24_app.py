@@ -47,6 +47,8 @@ class B24Net(Net):
         self.grants: dict[str, tuple[str, str]] = {}
         self.bound: list[dict[str, Any]] = []
         self.n = 0
+        self.portals = {A, B}
+        self.endpoint: dict[str, str] = {}  # what the token server names instead of https://<portal>/rest/
         self.access: list[str] = []  # access tokens handed out
         self.expired: set[str] = set()  # ones the portals call expired
         self.bind_fails = False  # event.bind refused by the portal
@@ -100,17 +102,17 @@ class B24Net(Net):
                     "expires_in": 3600,
                     "member_id": MEMBER[portal],
                     "user_id": int(user),
-                    "client_endpoint": f"https://{portal}/rest/",
+                    "client_endpoint": self.endpoint.get(portal, f"https://{portal}/rest/"),
                     "scope": "crm,catalog,user_brief",
                 },
             )
-        if host in (A, B) and self.portal_says is not None:
+        if host in self.portals and self.portal_says is not None:
             self.requests.append(request)
             return self.portal_says(request)
         if host in self.away and path.startswith("/rest/") and "auth" in json.loads(request.content or b"{}"):
             self.requests.append(request)
             return self.portal_away
-        if host in (A, B) and path == "/rest/event.bind.json":
+        if host in self.portals and path == "/rest/event.bind.json":
             self.requests.append(request)
             if self.bind_fails:
                 return httpx.Response(400, json={"error": "ERROR_EVENT", "error_description": "cannot bind"})
@@ -125,12 +127,12 @@ class B24Net(Net):
                 raise httpx.ReadTimeout("no answer")
             self.bound.append(body)
             return httpx.Response(200, json={"result": True})
-        if host in (A, B) and request.url.path.startswith("/rest/") and path.endswith(".json"):
+        if host in self.portals and request.url.path.startswith("/rest/") and path.endswith(".json"):
             auth = json.loads(request.content or b"{}").get("auth")
             if auth is not None and auth in self.expired:
                 self.requests.append(request)
                 return httpx.Response(401, json={"error": "expired_token", "error_description": "expired"})
-        if host in (A, B) and path == "/rest/event.get.json":
+        if host in self.portals and path == "/rest/event.get.json":
             self.requests.append(request)
             subscriptions = [
                 {"event": e, "handler": h, "auth_type": "0", "offline": 0}
@@ -138,20 +140,20 @@ class B24Net(Net):
                 if at == host
             ]
             return httpx.Response(200, json={"result": subscriptions, "total": len(subscriptions)})
-        if host in (A, B) and path == "/rest/app.info.json":
+        if host in self.portals and path == "/rest/app.info.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": {"INSTALLED": True, "VERSION": 1}})
-        if host in (A, B) and path == "/rest/user.admin.json":
+        if host in self.portals and path == "/rest/user.admin.json":
             self.requests.append(request)
             auth = json.loads(request.content or b"{}").get("auth", "")
             return httpx.Response(200, json={"result": self.user_of.get(auth) == "1"})
-        if host in (A, B) and path.endswith("/crm.deal.list.json"):
+        if host in self.portals and path.endswith("/crm.deal.list.json"):
             self.requests.append(request)
             return httpx.Response(200, json={"result": [], "total": 0})
-        if host in (A, B) and path == "/rest/crm.deal.add.json":
+        if host in self.portals and path == "/rest/crm.deal.add.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": 501})
-        if host in (A, B) and path == "/rest/crm.currency.base.get.json":
+        if host in self.portals and path == "/rest/crm.currency.base.get.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": "KZT"})
         return super().handler(request)

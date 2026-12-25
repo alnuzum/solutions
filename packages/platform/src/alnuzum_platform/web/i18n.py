@@ -190,8 +190,11 @@ _T: dict[str, tuple[str, str]] = {
     ),
     "e_fill": ("Заполните все поля.", "Fill in every field."),
     "e_webhook": (
-        "Это не адрес входящего вебхука облачного Битрикс24.",
-        "This is not an inbound webhook address of a cloud Bitrix24.",
+        "Это не адрес входящего вебхука Битрикс24. Он выглядит так: https://портал/rest/1/ключ/. Нужны "
+        "https:// и публичное имя портала: http://, другой порт, IP-адрес и имя внутри сети не подойдут.",
+        "This is not an inbound webhook address of Bitrix24. It looks like https://portal/rest/1/key/. It "
+        "needs https:// and the public name of the portal: http://, another port, an IP address or a name "
+        "inside a network will not do.",
     ),
     "e_webhook_refused": (
         "Битрикс24 не принял вебхук: проверьте адрес и права «CRM (crm)».",
@@ -216,6 +219,30 @@ _T: dict[str, tuple[str, str]] = {
     "e_b24_open": (
         "Откройте приложение из меню своего Битрикс24: портал не подтвердил этот вход.",
         "Open the application from the menu of your Bitrix24: the portal did not confirm this visit.",
+    ),
+    "e_b24_closed": (
+        "Портал не отвечает из интернета. Коробочный Битрикс24 должен открываться снаружи по https:// на "
+        "порту 443, без перенаправления на другой адрес; адрес внутри сети не подойдёт.",
+        "The portal does not answer from the internet. A self-hosted Bitrix24 must open from outside "
+        "over https:// on port 443, without a redirect to another address; an address inside a network will "
+        "not do.",
+    ),
+    "e_b24_cert": (
+        "Сертификат портала не прошёл проверку: самоподписанный, просроченный или выданный на другое имя не "
+        "подойдёт. Установите сертификат доверенного центра с полной цепочкой и повторите.",
+        "The portal's certificate did not verify: a self-signed or expired one, or one for another name, "
+        "will not do. Install a certificate of a trusted authority with its full chain and try again.",
+    ),
+    "e_b24_address": (
+        "По этому адресу приложение не может работать с порталом. Коробочному Битрикс24 нужны https:// на "
+        "порту 443 и публичное имя: http://, другой порт, IP-адрес и имя внутри сети не подойдут.",
+        "The application cannot work with the portal at this address. A self-hosted Bitrix24 needs https:// "
+        "on port 443 and a public name: http://, another port, an IP address or a name inside a network "
+        "will not do.",
+    ),
+    "e_b24_other": (
+        "Портал открыт не по тому адресу, под которым он зарегистрирован. Откройте приложение на {portal}.",
+        "The portal is open at another address than it is registered with. Open the application at {portal}.",
     ),
     "e_b24_not_installed": (
         "Установка приложения на этом портале не завершена. Удалите приложение и установите его снова.",

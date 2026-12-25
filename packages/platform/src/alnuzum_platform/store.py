@@ -635,9 +635,36 @@ class ConnectionStore:
                 or (sent is None and not hmac.compare_digest(row.app_token_hash, digest))
             ):
                 return None
-            row.portal, row.app_token_hash, row.installed_at = portal, digest, at
+            await self._moved(session, row, portal)
+            row.app_token_hash, row.installed_at = digest, at
             row.removed_at = None
             return await self._purge_portal(session, member_id, refs, at) if new else 0
+
+    @staticmethod
+    async def _moved(session: AsyncSession, row: Bitrix24Install, portal: str) -> None:
+        """The portal is at this address now. Connections of its earlier address wait for a reconnect: a name
+        the portal has left may be somebody else's, and no live token goes there."""
+        if row.portal == portal:
+            return
+        row.portal = portal
+        await session.execute(
+            update(CrmConnection)
+            .where(
+                CrmConnection.crm == CrmKind.BITRIX24.value,
+                CrmConnection.account == row.member_id,
+                CrmConnection.endpoint != portal,
+                CrmConnection.status == "active",
+            )
+            .values(status="reauth_required", last_error="auth")
+        )
+
+    async def portal_moved(self, member_id: str, portal: str) -> None:
+        """The token server named another address of an installed portal: a portal is its ``member_id``, which
+        stays when the address changes, so the installation goes on at the new one."""
+        async with self._sessions.begin() as session:
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is not None:
+                await self._moved(session, row, portal)
 
     async def installation(self, member_id: str) -> Installation | None:
         async with self._sessions() as session:
