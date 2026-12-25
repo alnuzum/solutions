@@ -1,5 +1,5 @@
 """Pages of the solution: a letter in, the letter beside what was read out of it and what the CRM holds, the
-lead, the note and the task by a button; the routing rules of a CRM. The pages run no script; hovering a field
+deal, the note and the task by a button; the routing rules of a CRM. The pages run no script; hovering a field
 lights its place in the letter through CSS only."""
 
 import json

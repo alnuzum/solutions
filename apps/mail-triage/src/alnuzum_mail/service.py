@@ -1,5 +1,5 @@
 """The work behind the page: a letter becomes a stored reading bound to the CRM, a person's choice becomes a
-lead with its company and contact, or a note and a task in a deal, or nothing."""
+deal with its company and contact, or a note and a task in a deal, or nothing."""
 
 import asyncio
 import json

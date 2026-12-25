@@ -80,6 +80,28 @@ async def test_a_new_request_binds_to_the_company_by_its_inn_and_makes_one_deal(
     assert "Записано" in done or "записан" in done.lower()
 
 
+@pytest.mark.parametrize(
+    ("lang", "crm", "button"),
+    [
+        ("ru", "bitrix24", "Создать сделку в Битрикс24"),
+        ("ru", "kommo", "Создать сделку в Kommo"),
+        ("en", "bitrix24", "Create the deal in Bitrix24"),
+        ("en", "kommo", "Create the lead in Kommo"),  # a deal is called a lead there
+    ],
+)
+async def test_the_button_names_the_record_it_makes(
+    make: Any, engine: Any, lang: str, crm: str, button: str
+) -> None:
+    h: Harness = await make()
+    b = Browser(h.app)
+    run = run_id(await b.send())
+    await sql(engine, "UPDATE mail_runs SET crm = :crm", crm=crm)
+    page = (await b.http.get(f"/{lang}/mail/{run}")).text
+    assert f'<span class="for-new">{button}</span>' in page
+    start = (await b.http.get(f"/{lang}/mail")).text
+    assert "лид" not in start.lower() and "a lead with" not in start
+
+
 async def test_a_reply_goes_into_the_demo_deal_and_creates_nothing(make: Any, engine: Any) -> None:
     h: Harness = await make(answer("reply"))
     b = Browser(h.app)
