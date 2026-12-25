@@ -34,10 +34,13 @@ How a request proves where it came from:
   browser's ``Origin``, when it sends one, must be that portal, and nothing is sent to an address a request
   named: only to the one the token server did.
 
-A portal may be self-hosted: then its owner writes every answer of it and decides which address the token
-server gives. Its address only says where to send requests (a public one, see ``netguard``), its answers
-decide about its own data alone, and an address it has moved from has no say
-(``ConnectionStore.portal_moved``).
+A portal may be self-hosted: then its owner writes every answer of it, and the address the token server gives
+is the ``Host`` of the last request to the portal with a token of our application (seen live): any employee
+may name another one, and a key sent there is theirs. So the application is closed to such portals
+(``bitrix24_app_self_hosted``) until no key goes to an address its own user did not open the application at;
+an inbound webhook has an address of its own. With it open, the address only says where to send requests (a
+public one, see ``netguard``), its answers decide about its own data alone, and an address it has moved from
+has no say (``ConnectionStore.portal_moved``).
 
 The page then gives the frame a session of its own (``security``) that holds this portal's connection with
 the user's tokens, so the solutions write with the user's own rights in the portal.
@@ -312,6 +315,8 @@ def build_bitrix24_router(
             return "refused"
         member = grant.member_id
         note_other(p["auth[member_id]"], member)
+        if not connectors.bitrix24_takes(grant.portal):
+            return "refused: a self-hosted portal"
         try:
             admin = await connectors.bitrix24_admin(grant)
         except (CrmUnavailable, CrmRateLimited):
@@ -377,6 +382,8 @@ def build_bitrix24_router(
     async def proven(refresh: str, portal: str, member: str, lang: str) -> Bitrix24Grant:
         """Whose the token of a page's request is, by the token server; it must be of the portal the page is
         shown in, at an address we can send to."""
+        if not connectors.bitrix24_takes(portal):
+            raise PageError(403, "e_b24_t", "e_b24_box", lang)
         try:
             grant = await connectors.bitrix24_grant(refresh)
         except CrmAuthError as exc:
@@ -402,7 +409,8 @@ def build_bitrix24_router(
         own = origin in (f"http://{domain}", f"https://{domain}") and ANCESTOR.fullmatch(origin)
         if framed and own and origin != f"https://{_host_or_none(domain)}":
             request.state.refused_in = origin
-            raise PageError(403, "e_b24_t", "e_b24_address", lang)
+            why = "e_b24_address" if connectors.bitrix24_takes(domain) else "e_b24_box"
+            raise PageError(403, "e_b24_t", why, lang)
 
     async def install_step(request: Request, form: Mapping[str, str]) -> Response | None:
         """The portal also opens this address in its frame once, as the installation step of the Market

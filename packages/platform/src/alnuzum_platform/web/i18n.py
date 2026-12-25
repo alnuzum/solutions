@@ -266,6 +266,12 @@ _T: dict[str, tuple[str, str]] = {
         "on port 443 and a public name: http://, another port, an IP address or a name inside a network "
         "will not do.",
     ),
+    "e_b24_box": (
+        "Приложение работает только в облачном Битрикс24. Коробочный подключается входящим вебхуком: "
+        "откройте решения в отдельной вкладке браузера и подключите Битрикс24 на главной странице.",
+        "The application works in the cloud Bitrix24 only. A self-hosted one connects by an inbound webhook: "
+        "open the solutions in a browser tab of their own and connect Bitrix24 on the home page.",
+    ),
     "e_b24_other": (
         "Портал открыт не по тому адресу, под которым он зарегистрирован. Откройте приложение на {portal}.",
         "The portal is open at another address than it is registered with. Open the application at {portal}.",

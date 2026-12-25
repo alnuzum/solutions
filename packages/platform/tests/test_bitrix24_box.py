@@ -1,10 +1,12 @@
-"""The application on a self-hosted Bitrix24. Its owner writes every answer of the portal and decides which
-address the token server names for it, so nothing here may depend on either beyond the portal's own data."""
+"""The application on a self-hosted Bitrix24. Its owner writes every answer of the portal, and anybody with a token
+of it decides which address the token server names for it, so nothing here may depend on either beyond the portal's
+own data. It is off by default (``bitrix24_app_self_hosted``); all but the first tests are with it on."""
 
 import asyncio
 import json
 import logging
 import socket
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -25,6 +27,8 @@ from alnuzum_platform.web import bitrix24_app
 
 from .test_bitrix24_app import (  # noqa: F401  (fixtures)
     APP_TOKEN,
+    CLIENT_ID,
+    CLIENT_SECRET,
     MEMBER,
     A,
     B24Net,
@@ -48,6 +52,7 @@ KEY = "whsecrettoken123456"
 @pytest.fixture(autouse=True)
 def boxes(net: B24Net, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:  # noqa: F811
     """Three self-hosted portals and what their names resolve to."""
+    monkeypatch.setenv("BITRIX24_APP_SELF_HOSTED", "true")
     for host, sign in ((BOX, "c"), (NEW, "c"), (EVIL, "e")):  # BOX moves to NEW: one portal
         monkeypatch.setitem(MEMBER, host, sign * 32)
         monkeypatch.setitem(APP_TOKEN, host, f"apptoken-{sign}-0123456789")
@@ -77,6 +82,64 @@ def sent_to(net: B24Net, host: str) -> list[httpx.Request]:  # noqa: F811
 
 async def connections(engine: AsyncEngine) -> list[tuple[Any, ...]]:
     return await rows(engine, "SELECT endpoint, account, status FROM crm_connections ORDER BY created_at")
+
+
+# --- off by default ---
+
+
+@pytest.fixture
+async def by_default(
+    make: Any,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[FastAPI]:
+    monkeypatch.delenv("BITRIX24_APP_SELF_HOSTED")
+    built: FastAPI = make(bitrix24_client_id=CLIENT_ID, bitrix24_client_secret=CLIENT_SECRET)
+    await make.start(built)
+    yield built
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM bitrix24_installs"))
+
+
+@pytest.mark.parametrize("named", [None, EVIL])
+async def test_the_application_is_closed_to_a_self_hosted_portal_by_default(
+    by_default: FastAPI,
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    named: str | None,
+) -> None:
+    """Whoever holds a token of the portal decides which address the token server names (seen live: it takes the
+    ``Host`` of any request to the portal), so a key sent there may be sent to them."""
+    if named:
+        net.endpoint[BOX] = f"https://{named}/rest/"
+    step = await frame(by_default).post(
+        f"/hooks/bitrix24/events?DOMAIN={BOX}&LANG=ru",
+        data={"REFRESH_ID": net.issue(BOX), "member_id": MEMBER[BOX]},
+        headers={"origin": f"https://{BOX}"},
+    )
+    page = await open_app(frame(by_default), net, BOX)
+    for answer in (step, page):
+        assert answer.status_code == 403 and "только в облачном" in answer.text and "вебхук" in answer.text
+        assert f"frame-ancestors https://{BOX};" in answer.headers["content-security-policy"]
+        assert "set-cookie" not in answer.headers
+    assert net.requests == []  # not even an exchange of the token
+    assert (await install(by_default, net, BOX)).status_code == 200
+    assert not sent_to(net, BOX) and not sent_to(net, EVIL)
+    assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
+    assert await connections(engine) == []
+
+
+async def test_closed_to_self_hosted_portals_the_application_opens_in_the_cloud_and_the_webhook_works(
+    by_default: FastAPI,
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    await install(by_default, net, A)
+    assert (await open_app(frame(by_default), net, A)).status_code == 200
+    b = Browser(by_default)
+    linked = await b.post("/ru/connect/bitrix24", {"webhook_url": f"https://{BOX}/rest/1/{KEY}/"})
+    assert linked.status_code == 303
+    assert {(e, s) for e, _, s in await connections(engine)} == {(A, "active"), (BOX, "active")}
 
 
 # --- the life of the application ---

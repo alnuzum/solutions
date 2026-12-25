@@ -254,6 +254,10 @@ class Connectors:
         s = self.settings
         return bool(s.bitrix24_client_id and s.bitrix24_client_secret.get_secret_value())
 
+    def bitrix24_takes(self, portal: str) -> bool:
+        """Whether the application works on this portal; a self-hosted one always connects by a webhook."""
+        return is_cloud(portal) or self.settings.bitrix24_app_self_hosted
+
     async def bitrix24_grant(self, refresh_token: str) -> Bitrix24Grant:
         """New tokens for a refresh token a portal sent, and whose they are (CrmAuthError when it is not a
         token of our application)."""

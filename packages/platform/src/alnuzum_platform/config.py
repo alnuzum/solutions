@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # our Bitrix24 Market application (its card in the vendor cabinet); unset keeps the application off
     bitrix24_client_id: str = ""
     bitrix24_client_secret: SecretStr = SecretStr("")
+    # whether the application works on self-hosted portals too (an inbound webhook always does). Off: the
+    # token server names the address of the last request to such a portal, so any employee decides where
+    # keys go
+    bitrix24_app_self_hosted: bool = False
 
     # records written into one connected CRM per 24 hours
     quota_writes_per_day: int = 20

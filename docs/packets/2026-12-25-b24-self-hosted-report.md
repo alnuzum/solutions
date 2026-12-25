@@ -1,8 +1,9 @@
 # Packet "b24-self-hosted": report
 
 Status: every task and every finding of the narrow check are committed, but for M4, left as a known limit. A second
-check, of access and erasing alone, found two ways to lose the data of a living portal: closed, see "Second check". Pull
-request #58.
+check, of access and erasing alone, found two ways to lose the data of a living portal: closed, see "Second check". A
+self-hosted portal connects by an inbound webhook; the application is closed to it by a setting that is off, see "Seen
+live, last". Pull request #58.
 Branch: `b24-self-hosted`, written on 809f097, rebased on 23e80b5.
 
 What the owner waits for: the Bitrix24 Market takes the card of the application, which needs it to work on a
@@ -213,6 +214,34 @@ application before the employee, so a removed application is told by the key of 
 `test_an_installation_survives_a_portal_that_could_not_check_our_token_at_once`,
 `test_a_portal_that_cannot_check_our_token_keeps_its_connection`. An inbound webhook is not touched by this.
 
+## Seen live, last: the address of a self-hosted portal is named by whoever asks it
+
+A self-hosted portal tells the token server its address with each request that carries a token of our application, and
+takes it from the `Host` of that request. Seen live, a request and then an exchange of the token:
+
+| the request came to | `client_endpoint` after it |
+|---|---|
+| an address of the inner network, https or http | that address, with its scheme |
+| a name of the inner network | that name |
+| a public name that is not the portal's, with the token of an employee who is no administrator | that name |
+| the portal's own address again | the portal's own address |
+
+The code above believes that address. What follows, the first seen, the rest read in the code at a792ad9:
+1. somebody opens the portal by its inner address, and at the next exchange every connection of the application, others'
+   too, asks to sign in again;
+2. an employee names a server of their own, and the round sends it the fresh key of somebody else's connection;
+3. that server says "not installed" or "yes, an administrator", and the portal's data is erased or its installation
+   replaced.
+
+Ruling: the application is closed to self-hosted portals by `bitrix24_app_self_hosted`, off by default: the frame and the
+installation step say to connect by a webhook, before any exchange; an installation event is refused before anything is
+sent to the portal. The cost: no application on such a portal until the setting is on, which the pages do not promise and
+the Market does not deliver yet (`SUBSCRIPTION_REQUIRED`). Refused: taking the token server's address less often, since one
+request is enough. To do before it is on: a key goes only to the address its own user opened the application at, a
+self-hosted portal is its `member_id` together with its address, and the word of one address decides about that address
+alone. A webhook has an address of its own that nothing of this changes, and in the cloud the vendor answers for every
+name. Probes, red on a792ad9: `test_the_application_is_closed_to_a_self_hosted_portal_by_default`.
+
 ## Memory
 
 Measured with tracemalloc, Python 3.12, reading and parsing together.
@@ -332,12 +361,15 @@ is asked before the data is erased, nor that the address of a moved portal is re
 
 ## Only a live portal can prove, in this order
 
+Proven on a live self-hosted portal, by a792ad9: the whole way of an inbound webhook, refusals, products, stock and
+purchases included. The list is of the application, with `bitrix24_app_self_hosted` on.
+
 1. Installation from the Market: the step opens in the frame, `ONAPPINSTALL` comes, the installation counts.
 2. What `DOMAIN`, `PROTOCOL` and `Origin` are, and that `client_endpoint` has the same name as `DOMAIN`.
 3. The page opens in the frame with a session, and a solution writes a deal with a file, a note and a task.
 4. A refresh of the token after an hour.
 5. Products, units, sections, stock; `batch` of `crm.deal.productrows.get`.
-6. An inbound webhook of the same portal connects.
+6. An inbound webhook of the same portal connects: proven.
 7. The words of task d on a portal that lacks a method: the live one has them all.
 8. An update of the application, then its removal: `ONAPPUNINSTALL` comes and the data goes.
 9. What the portal answers to a token of a removed application (`APPLICATION_NOT_FOUND` is from the
