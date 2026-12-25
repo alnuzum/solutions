@@ -1,7 +1,8 @@
 # Packet "b24-self-hosted": report
 
-Status: every task and the findings of the narrow check are committed, but for C2 and C3 of it (the catalog and the
-matching of lines), done in a branch of their own. Pull request #58, a draft, not merged.
+Status: every task and every finding of the narrow check are committed, but for M4, left as a known limit. A second
+check, of access and erasing alone, found two ways to lose the data of a living portal: closed, see "Second check". Pull
+request #58.
 Branch: `b24-self-hosted`, written on 809f097, rebased on 23e80b5.
 
 What the owner waits for: the Bitrix24 Market takes the card of the application, which needs it to work on a
@@ -113,6 +114,8 @@ that answer is `[]`, `result.result` too when all commands failed; a missing sco
 | check I2 | names are looked up in threads of their own, 5 s at most | 251869e |
 | check C1 | stages: 100 pipelines, one count of memory for readings of several answers | 91b7d5b |
 | check M2, M3, M5, M6 | small faults said in words, ours logged | fd5b7cb |
+| check C3 | words of a catalog worked out once, matching outside the event loop | e18186b |
+| check C2 | a limit in bytes for a catalog, for a cache and for all catalogs alive; the words of a refusal | cd34754, db7673b, c989f1c, 55c2b43 |
 | live | a portal is the `member_id` of the token server alone | 3e0f5f6 |
 | live | without the Market subscription a self-hosted portal reads what is missing | a733f00 |
 
@@ -147,6 +150,9 @@ Red on e6ae806. Where the old code lacks a name the probe asks for (`look_up`, `
 | M5 | `test_an_encoding_that_packs_nothing_is_read_as_it_is` (3 cases) | `BadEncoding` |
 | M6 | `test_a_fault_while_reading_an_answer_leaves_its_class_in_the_log` | nothing in the log |
 | `member_id` | `test_a_portal_that_names_another_member_id_works_as_itself_and_touches_nothing_of_the_named` | 403 |
+| C2 | `test_a_catalog_too_heavy_for_the_memory_is_refused_by_name_and_not_read_to_the_end`, `test_kept_catalogs_stay_within_their_weight_and_the_first_read_leaves_first`, `test_catalogs_together_meet_a_ceiling_the_large_first_and_the_small_too`, `test_a_slow_crm_does_not_hold_its_catalog_longer_than_its_time` | no limit; the last two are red on the first cut of the fix, which had none for all catalogs together |
+| C2 | `test_a_catalog_too_large_is_refused_in_words_that_say_what_to_do`, `test_a_note_goes_without_a_catalog_that_is_too_large` | red before db7673b: "could not be read" |
+| C3 | `test_the_longest_line_over_a_catalog_of_words_is_quick`, `test_every_look_into_the_catalog_is_outside_the_event_loop`, `test_the_catalog_is_searched_outside_the_event_loop` | a line cuts every name into words, on the event loop |
 | subscription | `test_an_opening_without_an_installation_names_the_subscription_to_a_self_hosted_portal` | the words for the cloud |
 | d1, d2 | `test_missing_method.py` of order-to-deal, `*_without_the_method_*` of the other four, `test_a_check_that_meets_a_missing_method_says_what_to_update` | `ERROR_METHOD_NOT_FOUND`, no words |
 | d3 | `test_products_are_read_without_units_or_categories`, `test_the_currency_is_the_portals_or_left_to_it` | reading and writing stop |
@@ -170,6 +176,26 @@ Earlier in the packet:
   (10 tests) and with that of Odoo (1).
 - No migration, no new table or column.
 
+## Second check: access and erasing
+
+A fresh reader went through installation, opening, update, removal and the round for a way to read, change or erase
+without the right to, and for a way to lose a living key. Nobody without a right gets at another portal's data, nothing
+waits for ever (1135 exchanges in a storm of moves and removals), nothing is weaker for the cloud and the other CRMs.
+Found and closed, each probe red on 55c2b43:
+
+| finding | probe |
+|---|---|
+| the dead key of one employee was believed before the living key of another was asked: after a move the old address could have the whole portal erased | `test_a_dead_key_does_not_speak_for_a_portal_another_key_of_which_lives`, `test_a_living_key_of_a_portal_we_cannot_ask_outweighs_the_dead_ones`, `test_more_dead_keys_than_are_tried_prove_nothing` |
+| any refusal of the token server passed for a dead key: 429, 403, a page of maintenance, our own secret refused | `test_a_refusal_that_is_not_of_the_key_does_not_make_it_a_dead_one` |
+| the answer of an old address counted even when the portal had been opened at the new one meanwhile | `test_the_word_of_an_address_the_portal_left_meanwhile_does_not_count` |
+| a key the server names another `member_id` for was used up, thrown away and then called dead | `test_a_key_of_a_portal_registered_anew_is_kept_and_not_called_dead` |
+
+Now the token server is asked with every key first, a hundred at most. The address is believed only when all of them are
+dead, and dead is `invalid_grant` alone. Seen live on the token server, 400 each: `invalid_grant` for a refresh token
+that works no more, `invalid_client` for a wrong secret, `wrong_client` for a wrong id; the last two do not spend the
+token. A real removal with every key dead is found as before
+(`test_a_removal_is_found_when_every_key_of_a_self_hosted_portal_is_dead`).
+
 ## Memory
 
 Measured with tracemalloc, Python 3.12, reading and parsing together.
@@ -186,7 +212,22 @@ rows as recorded from a portal) is 2.2 MB with 99 thousand marks; it is made up 
 from a large portal. Beyond it: products of deals are asked in halves; products and to-dos come without
 descriptions. `MAX_READING` 64 MiB is for what one reading keeps, estimated from above. `win-back/scan.py` holds
 no pages, only purchases up to its own ceiling, now with bounded texts: not changed. Parsing never overlaps (one
-event loop), kept readings of several hostile sessions at once do: there is no limit for the whole process.
+event loop), kept readings of several hostile sessions at once do: only catalogs have a limit for the whole process.
+
+Catalogs (C2, C3). A catalog keeps its products and an index of their words, 32 MiB at most by our own count, which
+comes out 1 to 35 % above tracemalloc; a cache keeps 48 MiB, all catalogs alive 224 MiB, and above 160 MiB one being
+read is refused past 16 MiB. A laptop under load, Python 3.12:
+
+| catalog | before | now |
+|---|---|---|
+| 5000 products, 4 synonyms: memory | not measured | 11 MiB (counted 12) |
+| 5000 products, 20 synonyms: memory | not measured | 24 MiB (counted 26) |
+| four catalogs of texts at their limits | 458 MiB | refused; two full caches held 67 MiB |
+| 5000 products, 4 synonyms: one line of an order | 1.6 s | 0.01 s |
+| 4900 products of 200 words: the longest line there is | 57 s | 0.08 to 0.10 s |
+
+The matching gives what it gave: 120 made-up catalogs, the demo one and one like a customer's, 3450 lines, no
+difference to the last digit of a score. Different on purpose: words of a product after its 200th are not compared.
 
 ## Ruling
 
@@ -196,8 +237,10 @@ event loop), kept readings of several hostile sessions at once do: there is no l
   look on every connection stays.
 - Ruling: a moved portal takes its installation along, not its connections. Price: people open the application
   once more.
-- Ruling: "not installed" of a self-hosted address needs the token server. If the key is dead there as well, the
+- Ruling: "not installed" of a self-hosted address needs the token server. If every key is dead there as well, the
   address is believed. Price: a bought name plus keys dead for good can erase that portal's data.
+- Ruling: whatever else the token server answers leaves the data where it is, until the next round. Price: data of a
+  portal with a key we cannot open, or with a hundred dead ones, stays until the keys expire.
 - Ruling: a name without an address and one leading inside read the same. Price: a less exact message.
 - Ruling: the bounds apply to Odoo too: the same core, the same hole.
 - Ruling: the sweep checks 4 connections at once, 45 s each: a check that refreshes tokens holds a database
@@ -235,6 +278,11 @@ event loop), kept readings of several hostile sessions at once do: there is no l
   messages of the errors stay. Reverting 86bbd9a brings the promise back. `b24_about` invites to install from the
   Market without naming a kind of portal, as on main: not changed.
 - Ruling: `str(r["id"])` stays in `odoo.py`: the entrance has made it an integer already.
+- Ruling: a catalog above its limit is refused, not cut and not read without being kept: a cut one would give wrong
+  answers, one not kept would take the same memory. A voice note goes on without products and says why.
+- Ruling: the ceiling of all catalogs is not divided among customers. A session costs nothing, so a share for each
+  protects nobody. Price: whoever fills it keeps the others from reading a catalog for as long as theirs is read,
+  five minutes at most a time; the process stays up.
 
 ## Methods, their modules and what is missing without them
 
@@ -288,10 +336,13 @@ is asked before the data is erased, nor that the address of a moved portal is re
   other portals and Odoo wait, 5 s, then a repeat; the database, the model and the token servers do not.
 - Descriptions of a whole page of products vanish without a word when the page has over 150 thousand marks (50
   products with 3000 commas each): products come, their synonyms and packs do not. Known, not fixed (M4).
+- A catalog above its limit is read up to that limit again for every voice note, with or without products in it.
 - A portal registered anew at the same address may be another portal to the token server too: the old connection
   stops at its first refresh, the new one sees nothing of it (a probe). The installation of the old one, an address
   and a hash, stays: nobody can remove it, and an address alone must not.
 - An exchange whose answer is lost on the way, or a process killed in it, may still leave a dead key; then the old
   address is believed, as with any dead key.
+- An exchange whose new key the database would not take is a lost key, and a refusal of an old key marks a connection
+  "sign in again" even if the person has just done so. Both as on main; the data stays, one more sign-in heals it.
 - A portal with its own authorisation provider (an isolated network) does not work: its tokens are not from
   the token server.
