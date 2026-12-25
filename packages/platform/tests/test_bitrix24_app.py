@@ -1286,6 +1286,29 @@ async def test_the_policy_says_what_the_removal_and_the_rules_really_do(app: Fas
     assert "letter routing rules you set for your CRM are kept without a time limit" not in en
 
 
+async def test_the_pages_promise_no_more_encryption_than_there_is(app: FastAPI, engine: AsyncEngine) -> None:
+    """What is sealed is what the solutions declare; orders and voice notes are plain JSON, the nightly copy is a
+    plain dump. The texts must not say otherwise."""
+    sealed = {c.table for s in discover() for c in s.sealed}
+    assert sealed == {"contract_runs", "contract_standards", "mail_runs", "winback_scans"}
+    plain = await rows(
+        engine,
+        "SELECT table_name FROM information_schema.columns WHERE column_name = 'result' AND data_type = 'jsonb'",
+    )
+    assert {"orders_runs", "voice_runs"} <= {t for (t,) in plain}
+    ru = (await hook(app).get("/ru/legal/privacy")).text
+    en = (await hook(app).get("/en/legal/privacy")).text
+    assert "тексты документов" not in ru and "texts of documents" not in en
+    assert "разборы заявок и голосовых заметок" in ru and "without encryption of their own" in en
+    for path in ("contracts", "mail"):
+        for lang, wrong, right in (
+            ("ru", "ашифрованная копия базы", "Ночная копия базы хранится до 14 дней"),
+            ("en", "ncrypted copy of the database", "nightly copy of the database is kept for up to 14 days"),
+        ):
+            page = (await hook(app).get(f"/{lang}/{path}")).text
+            assert wrong not in page and right in page, (lang, path)
+
+
 # --- the page inside the portal ---
 
 

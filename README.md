@@ -187,8 +187,11 @@ forge it: an antidetect browser changes it on every request, and the device limi
 
 - CRM secrets (tokens, webhook URLs, API keys) are stored only encrypted: AES-256-GCM under one master key
   from `SECRET_KEYS`, a fresh nonce for every value, and the row's id as associated data, so a ciphertext
-  copied to another row does not decrypt. The solutions seal what they keep of a document (contract runs and
-  standard contracts, mail runs, win-back scans) the same way.
+  copied to another row does not decrypt. The solutions seal the same way contract runs and standard contracts,
+  mail runs and win-back scans. The readings of orders and voice notes are plain JSON for the 24 hours they
+  live. The nightly dump is a plain `pg_dump`: in it the same columns are encrypted, and the rest is readable.
+- Every request to the REST of a Bitrix24 portal leaves its outline for 7 days (`bitrix24_requests`: time, portal,
+  method, status, error code, duration), as the Bitrix24 Market asks; never a token, a parameter or a value.
 - A refresh token is spent once even with many workers: a process lock plus a row lock in Postgres.
 - Addresses typed in by users: a Bitrix24 webhook must be https on a cloud Bitrix24 portal; an Odoo
   address must be https on port 443 and resolve only to public addresses, checked again on every
