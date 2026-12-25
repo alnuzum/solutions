@@ -400,6 +400,7 @@ async def test_a_large_catalog_does_not_stop_everybody_else() -> None:
             last = now
 
     watching = asyncio.create_task(others())
+    await asyncio.sleep(0)  # it is on its way before the order is: a run that never lets go is seen too
     started = time.perf_counter()
     result = await run(src, large, Silent(), gate)  # type: ignore[arg-type]
     took = time.perf_counter() - started
