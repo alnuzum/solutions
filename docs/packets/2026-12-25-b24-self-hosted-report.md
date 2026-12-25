@@ -117,6 +117,7 @@ that answer is `[]`, `result.result` too when all commands failed; a missing sco
 | check C3 | words of a catalog worked out once, matching outside the event loop | e18186b |
 | check C2 | a limit in bytes for a catalog, for a cache and for all catalogs alive; the words of a refusal | cd34754, db7673b, c989f1c, 55c2b43 |
 | live | a portal is the `member_id` of the token server alone | 3e0f5f6 |
+| live | a portal that could not check our token is tried again, not taken for a lost access | see "Seen live" |
 | live | without the Market subscription a self-hosted portal reads what is missing | a733f00 |
 
 ## Gate
@@ -199,6 +200,18 @@ token. The key of a deactivated employee is renewed as if nothing had happened, 
 and the portal 401 `APPLICATION_NOT_FOUND`, both known to `application_gone`; the removal was made by hand, step by step
 as the portal does it for an application of the Market. A real removal with every key dead is found as before
 (`test_a_removal_is_found_when_no_key_of_a_self_hosted_portal_works`).
+
+## Seen live, late: a portal that cannot reach the token server
+
+A self-hosted portal asks the token server about every token it has not seen, waits 15 seconds and answers us 401
+`CONNECTION_ERROR`. Any unknown 401 was a lost access for us: an installation was refused, its only event gone, and a
+living connection asked to sign in again, after each hourly exchange. Now such a request, which has run nothing, is
+sent twice more, and then the CRM is "unavailable". The same goes for `OVERLOAD_LIMIT` of an application the portal
+holds back, a 401 too by the portal's own code (`rest/lib/oauth/auth.php`), not seen live. That code checks the
+application before the employee, so a removed application is told by the key of a dismissed employee as well. Probes:
+`test_a_token_the_portal_could_not_check_is_not_a_refused_one`,
+`test_an_installation_survives_a_portal_that_could_not_check_our_token_at_once`,
+`test_a_portal_that_cannot_check_our_token_keeps_its_connection`. An inbound webhook is not touched by this.
 
 ## Memory
 
