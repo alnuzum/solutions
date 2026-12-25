@@ -59,15 +59,36 @@ Decisions, each with the price of a mistake:
 6. **What the portal writes is not trusted**: the error code and text of an answer can quote our key. The
    journal filters it (C: bitrix24.py:205), the exceptions do not (C: bitrix24.py:441), and their code goes to
    the log, to `crm_writes` and into an address. Filtered at the one place that makes the exceptions.
-7. **Missing methods**: one `batch` of `method.get` when a self-hosted portal is connected or opened, once per
-   connection, kept in `meta`, never a refusal. In the cloud nothing is asked (D: on-premise/index.md: all
-   published methods are there). A write that meets a missing method says which one and which module to update;
-   the steps already written are kept, a retry goes on from there.
+7. **Missing methods**: nobody asks beforehand (see "Task d"). A call that meets a missing method says which
+   one and which module to update; the steps already written are kept, a retry goes on from there.
 8. **Messages do not tell our network apart**: a name that does not resolve and one that leads to a non-public
    address fail at the same check with the same words, before any connection. Only a public address gets as far
    as the certificate, which anybody can look at.
 
 No migration: the address is in `bitrix24_installs.portal` already, the rest fits into `meta`.
+
+### Task d: a method the portal does not have
+
+Seen on a live self-hosted portal (rest 26.0.0): a direct call of a missing method is a 404 with
+`ERROR_METHOD_NOT_FOUND`; inside `batch` it is a 200 with the same code in `result_error`, and every empty part of
+that answer is `[]`, `result.result` too when all commands failed; a missing scope is a 401
+`insufficient_scope`, another error whose words stay.
+
+- d1. `Bitrix24._parse` gives `CrmUnsupported` the code `lacks:<method>`: the name we called, never a word of the
+  portal. `_batch` passes the inner method to the same place, so both ways give one code. 37 characters at most for
+  the methods of the adapter, the columns and `crm_error` hold 40: no change on the way to the run, to
+  `crm_writes` and to the page. `win-back` alone has a closed list of codes: it lets this one through.
+- d2. `lacked(code)` beside the adapter turns the code back into a method and its module (`crm.*`, `catalog.*`, the
+  rest is rest); a macro of the platform (`lacks.html`) says it in the words of `i18n.py`: what is missing, what to
+  update, and one line with the method for the administrator. Every run page puts it next to its own text of the
+  failure while the run is `failed`; so do the connection page, the Telegram bot and the two start pages that read
+  the CRM first (orders, voice). Shown for the code alone, whatever the portal: no guess about cloud or not.
+- d3. Without `crm.measure.list` products have no units, without `crm.productsection.list` no categories (and a new
+  product gets none: a section made blindly would be a second one). Without `crm.currency.base.get` the currency
+  is the one `crm.currency.list` marks as base; without that too the field is left out and the portal decides.
+- d4. A probe of `_batch` with the live shapes: all commands failed, some failed, none.
+- d5. Pages promise a self-hosted portal by webhook only, until the application has been seen working on one: one
+  commit of words and their probe, so that a revert brings the promise back.
 
 ## Tasks and commits
 
