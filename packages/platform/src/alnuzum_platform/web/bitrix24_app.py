@@ -442,9 +442,8 @@ def build_bitrix24_router(
         )
         request.state.sid, request.state.frame, request.state.issue_frame = sid, portal, sid
         log.info("bitrix24 app opened: connection %s", info.id)
-        return page(
-            request, "b24_app.html", lang, portal=portal, conn=info, solutions=portal_solutions(templates)
-        )
+        solutions = portal_solutions(templates)
+        return page(request, "b24_app.html", lang, portal=portal, conn=info, solutions=solutions)
 
     @router.get("/b24/go/{lang}/{slug}")
     async def go(request: Request, lang: str, slug: str) -> Response:
