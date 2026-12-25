@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import wave
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from importlib import resources
@@ -26,6 +27,7 @@ from alnuzum_voice.store import chat_owner
 from alnuzum_voice.telegram import Bot
 from sqlalchemy import text
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind, DealHit, DealStatus
 
 from .conftest import (
@@ -1080,3 +1082,38 @@ async def test_a_closed_deal_of_another_company_is_not_dropped_for_an_open_one()
         found = await find_candidates(Found(deals), queries, demo=False)  # type: ignore[arg-type]
         assert {c["id"] for c in found} == {d.id for d in deals}
         assert pick(found, queries) is None
+
+
+# --- a self-hosted portal without a method ---
+
+
+async def test_without_the_method_of_product_rows_the_lines_are_named_as_missing(
+    make: Any, engine: Any
+) -> None:
+    h: Harness = await make(_two_products_stage_task())
+    await _pick_demo(h, 611)
+    await h.update(
+        message(611, 1, text="По Ромашке на переговоры, 20 автоматов C16 и 50 метров NYM, позвонить.")
+    )
+    button = next(d for _, d in h.tg.buttons() if d.startswith("w:"))
+    lines = h.crm.add_lines
+
+    async def second_line_meets_an_old_portal(deal_id: str, got: Any) -> None:
+        if got[0].name == NYM:
+            got = tuple(replace(x, product_id="7") for x in got)
+            await bare_portal().add_lines(deal_id, got)
+        await lines(deal_id, got)
+
+    h.crm.add_lines = second_line_meets_an_old_portal  # type: ignore[method-assign]
+    await h.update(callback(611, 2, button))
+    assert await rows(engine, "SELECT steps, status, error FROM voice_runs") == [
+        (["line:0"], "failed", "lacks:crm.item.productrow.add")
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [
+        (False, "lacks:crm.item.productrow.add")
+    ]
+    h.crm.add_lines = lines  # type: ignore[method-assign]
+    await h.update(callback(611, 3, button))  # the portal is updated
+    assert "Записано" in h.tg.texts()[-1]
+    written = [v[1][0].name for k, v in h.crm.writes if k == "lines"]
+    assert written == [AV16, NYM]

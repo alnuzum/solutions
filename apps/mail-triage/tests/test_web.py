@@ -15,6 +15,7 @@ from alnuzum_mail.service import sample_bytes, samples
 from alnuzum_mail.store import Limits, MailStore
 from sqlalchemy import text
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.web.security import Sessions
@@ -854,3 +855,26 @@ def test_the_routing_rules_of_a_connection_go_with_a_bitrix24_removal() -> None:
     (ref,) = web.solution.connection_refs
     assert (ref.table, ref.column) == ("mail_rules", "target")
     assert ref.template.format(id=info.id) == target_key(info, demo=False)
+
+
+async def test_without_the_method_of_tasks_one_deal_is_made_and_the_method_is_named(
+    make: Any, engine: Any
+) -> None:
+    """A self-hosted Bitrix24 whose crm module is older than the to-dos."""
+    h: Harness = await make()
+    b = Browser(h.app)
+    run = run_id(await b.send())
+    add_task = h.crm.add_task
+
+    async def old_portal(_deal_id: str, task: Any) -> str:
+        return await bare_portal().add_task("1", task)
+
+    h.crm.add_task = old_portal  # type: ignore[method-assign]
+    assert await b.write(run, cls="new", company="1") == "failed"
+    assert await rows(engine, "SELECT status, error FROM mail_runs") == [
+        ("failed", "lacks:crm.activity.todo.add")
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    h.crm.add_task = add_task  # type: ignore[method-assign]
+    assert await b.write(run) == "written"
+    assert kinds(h) == ["link", "deal", "note", "task"]

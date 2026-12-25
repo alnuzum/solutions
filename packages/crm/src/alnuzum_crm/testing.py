@@ -20,6 +20,7 @@ import httpx
 
 from alnuzum_crm.amocrm import AmoCRM
 from alnuzum_crm.base import CRM
+from alnuzum_crm.bitrix24 import Bitrix24
 from alnuzum_crm.errors import CrmNotFound
 from alnuzum_crm.types import (
     CompanyIn,
@@ -38,6 +39,18 @@ from alnuzum_crm.types import (
 )
 
 Describe = Callable[[httpx.Request], str]
+
+#: what a portal answers about a method it does not have (a live self-hosted one, rest 26.0.0)
+NO_METHOD = {"error": "ERROR_METHOD_NOT_FOUND", "error_description": "Method not found!"}
+
+
+def bare_portal() -> Bitrix24:
+    """An adapter to a self-hosted portal that has none of the methods: each call of it fails as there."""
+    return Bitrix24(
+        "https://b24.example.com/rest/1/key0123456789/",
+        rate=1000,
+        transport=httpx.MockTransport(lambda request: httpx.Response(404, json=NO_METHOD)),
+    )
 
 
 def describe_jsonrpc(request: httpx.Request) -> str:

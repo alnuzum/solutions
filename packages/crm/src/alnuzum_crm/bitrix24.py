@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -171,6 +171,28 @@ class RestRequest:
 # a machine code of an error (``ERROR_CORE``, ``expired_token``, ``100``). A portal decides what it writes
 # there, so nothing else is taken for a code: a phone or a tax number is longer than five digits
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}|[0-9]{1,5}")
+
+
+#: the code of an error about a method the portal does not have: this and the name we called it by, never a
+#: word of the portal. A self-hosted portal gets a method with an update of the module it belongs to
+#: (settings/cloud-and-on-premise/on-premise/versions.md)
+LACKS = "lacks:"
+_LACKS = re.compile(LACKS + r"([a-z0-9_.]{1,60})")
+
+
+class Lacked(NamedTuple):
+    method: str
+    #: crm, catalog or rest (the platform itself)
+    module: str
+
+
+def lacked(code: str | None) -> Lacked | None:
+    """The method a portal does not have and its module, by the code of an error; None for another code."""
+    found = _LACKS.fullmatch(code or "")
+    if found is None:
+        return None
+    module = found[1].partition(".")[0]
+    return Lacked(found[1], module if module in ("crm", "catalog") else "rest")
 
 
 def _cloud_zone(host: str) -> str | None:
@@ -599,7 +621,7 @@ class Bitrix24(CRM):
         if code == "QUERY_LIMIT_EXCEEDED":
             raise CrmRateLimited(text, crm=crm, status=status, code=code)
         if code == "ERROR_METHOD_NOT_FOUND":
-            raise CrmUnsupported(text, crm=crm, status=status, code=code)
+            raise CrmUnsupported(text, crm=crm, status=status, code=LACKS + method)
         if "not found" in text.lower():
             raise CrmNotFound(text, crm=crm, status=status, code=code)
         if status >= 500:
