@@ -417,6 +417,8 @@ TAX_FIELDS = {"inn": "RQ_INN", "bin": "RQ_BIN", "iin": "RQ_IIN"}
 KZ_DIGITS = 12
 #: rows of one page of a list
 PAGE = 50
+#: pipelines whose stages are read, a request for each
+MAX_PIPELINES = 100
 #: a method inside a batch did not run now and may run later; any other error is a refusal
 BUSY_CODES = frozenset(
     {"INTERNAL_SERVER_ERROR", "ERROR_UNEXPECTED_ANSWER", "OPERATION_TIME_LIMIT", "OVERLOAD_LIMIT"}
@@ -689,19 +691,24 @@ class Bitrix24(CRM):
             found = {k: got for k, got in found.items() if k not in late} | again
         return found
 
+    def _keep(self, kept: list[int], weight: int) -> None:
+        """Count what one reading of several answers leaves in memory: how many answers there are is the
+        portal's word, so a reading over ``MAX_READING`` is refused."""
+        kept[0] += weight
+        if kept[0] > MAX_READING:
+            raise self._core.too_large()
+
     async def _list(self, method: str, params: dict[str, Any], limit: int) -> list[dict[str, Any]]:
         """The rows of a list, page by page: ``limit`` of them, as many pages as those take (a portal may name
         a next page for ever) and no more than one reading may leave in memory."""
         rows: list[dict[str, Any]] = []
         start: Any = 0
-        kept = 0
+        kept = [0]
         for _ in range(limit // PAGE + 2):
             if start is None or len(rows) >= limit:
                 break
             data, weight = await self._weighed(method, {**params, "start": start})
-            kept += weight
-            if kept > MAX_READING:
-                raise self._core.too_large()
+            self._keep(kept, weight)
             result = data.get("result")
             if isinstance(result, dict):
                 result = next((v for v in result.values() if isinstance(v, list)), [])
@@ -1226,14 +1233,16 @@ class Bitrix24(CRM):
         except CrmUnsupported:  # a portal without pipelines of deals: the one default pipeline
             categories = [(0, "")]
         out: list[Stage] = []
-        for cat, name in categories or [(0, "")]:
+        kept = [0]
+        for cat, name in categories[:MAX_PIPELINES] or [(0, "")]:
             entity = "DEAL_STAGE" if cat == 0 else f"DEAL_STAGE_{cat}"
-            rows = await self._result(
+            data, weight = await self._weighed(
                 "crm.status.list", {"filter": {"ENTITY_ID": entity}, "order": {"SORT": "ASC"}}
             )
+            self._keep(kept, weight)
             out += [
                 Stage(cut(r["STATUS_ID"]), cut(r.get("NAME")), _semantic(r.get("SEMANTICS")), name or None)
-                for r in _items(rows)
+                for r in _items(data.get("result"))
             ]
         return out
 
@@ -1428,9 +1437,7 @@ class Bitrix24(CRM):
         out: dict[str, tuple[DealLine, ...]] = {}
         for i in deals:
             rows = _rows(found, f"d{i}")
-            kept[0] += sum(LINE_WEIGHT + 4 * len(cut(x.get("PRODUCT_NAME"))) for x in rows)
-            if kept[0] > MAX_READING:
-                raise self._core.too_large()
+            self._keep(kept, sum(LINE_WEIGHT + 4 * len(cut(x.get("PRODUCT_NAME"))) for x in rows))
             out[i] = tuple(self._line(x) for x in rows)
         return out
 

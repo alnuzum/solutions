@@ -532,6 +532,35 @@ async def test_an_odoo_gives_no_more_rows_than_asked_and_no_long_texts() -> None
     assert [len(t or "") for t in (x.name, x.sku, x.unit, x.currency, x.category)] == [500, 0, 500, 500, 500]
 
 
+# --- how many answers there are is the server's word ---
+
+
+def pipelines(count: int, rows: list[dict[str, Any]], asked: list[str]) -> httpx.MockTransport:
+    listed = json.dumps({"result": {"categories": [{"id": i} for i in range(1, count + 1)]}}).encode()
+    stages = json.dumps({"result": rows}).encode()
+
+    def portal(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path.rsplit("/", 1)[1])
+        return httpx.Response(200, content=listed if "category" in asked[-1] else stages)
+
+    return httpx.MockTransport(portal)
+
+
+async def test_stages_of_a_portal_with_pipelines_without_end_are_bounded() -> None:
+    few = [{"ID": "1", "STATUS_ID": "NEW", "NAME": "New"}]
+    asked: list[str] = []
+    async with Bitrix24(HOOK, rate=10**6, transport=pipelines(70_000, few, asked)) as crm:
+        assert len(await crm.stages()) == 100
+    assert len(asked) == 101
+    # and each of them with as many stages as an answer holds
+    many = [{"ID": str(i), "STATUS_ID": f"C{i}:" + "N" * 200, "NAME": "n" * 300} for i in range(4500)]
+    asked.clear()
+    async with Bitrix24(HOOK, rate=10**6, transport=pipelines(70_000, many, asked)) as crm:
+        with pytest.raises(CrmUnavailable) as err:
+            await crm.stages()
+    assert err.value.code == ANSWER_TOO_LARGE and len(asked) < 12
+
+
 # --- names ---
 
 
