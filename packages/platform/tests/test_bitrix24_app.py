@@ -1526,8 +1526,22 @@ async def test_the_portal_offers_only_the_solutions_that_work_with_a_crm(app: Fa
     for anybody in (client, frame(app), hook(app)):
         hidden = await anybody.get("/b24/go/ru/otp")
         assert hidden.status_code == 404 and "location" not in hidden.headers
+    # the logo of every page in the frame leads home: there the list is the same, and otp does not open
+    for lang in ("ru", "en"):
+        home = await client.get(f"/{lang}")
+        inside = re.findall(rf'<li><a href="/{lang}/([a-z]+)"', home.text)
+        assert home.status_code == 200 and inside == offered
+        for path in (f"/{lang}/otp", f"/{lang}/otp/challenge"):
+            closed = await client.get(path)
+            assert closed.status_code == 404, path
+            assert f"frame-ancestors https://{A};" in closed.headers["content-security-policy"]
+        for path in ("send", "verify"):
+            assert (await client.post(f"/{lang}/otp/{path}", data={"csrf": "x"})).status_code == 404
+        assert (await client.get(f"/{lang}/orders")).status_code == 200
+    # outside a frame nothing changed
     home = await hook(app).get("/ru")
     assert all(f'href="/ru/{slug}"' in home.text for slug in solutions)
+    assert (await hook(app).get("/ru/otp")).status_code == 200
 
 
 def chosen(page: str) -> list[str]:

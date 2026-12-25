@@ -44,7 +44,13 @@ from alnuzum_platform.store import (
 from alnuzum_platform.web.bitrix24_app import build_bitrix24_router, sweep_portals
 from alnuzum_platform.web.connectors import Connectors
 from alnuzum_platform.web.i18n import percent
-from alnuzum_platform.web.routes import HookRefused, PageError, build_router, render_error
+from alnuzum_platform.web.routes import (
+    HookRefused,
+    PageError,
+    build_router,
+    outside_portals,
+    render_error,
+)
 from alnuzum_platform.web.security import SESSION_DAYS, RateLimiter, Sessions, make_middleware
 from alnuzum_platform.web.seo import build_seo_router
 
@@ -311,7 +317,8 @@ def create_app(
             kit = Kit(
                 settings, sessions, connectors, templates, settings.quota_writes_per_day, solution.texts
             )
-            app.include_router(solution.router(kit))
+            guard = [] if solution.crm else [Depends(outside_portals)]
+            app.include_router(solution.router(kit), dependencies=guard)
         app.include_router(build_seo_router(settings, templates))
         app.include_router(build_bitrix24_router(sessions, connectors, templates, refs))
         app.include_router(build_router(settings.quota_writes_per_day, sessions, connectors, templates))

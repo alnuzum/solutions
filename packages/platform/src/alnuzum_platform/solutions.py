@@ -130,7 +130,7 @@ class Solution:
     sealed: tuple[SealedColumn, ...] = ()
     #: its columns naming a connection otherwise than ``connection_id``: a Bitrix24 removal deletes them too
     connection_refs: tuple[ConnectionRef, ...] = ()
-    #: whether it works with a CRM: one that does not is not offered inside a Bitrix24 portal
+    #: whether it works with a CRM: one that does not is neither offered inside a Bitrix24 portal nor opens there
     crm: bool = True
     #: language -> a sentence or two about its start page for search engines; empty: the page is not indexed
     about: dict[str, str] = field(default_factory=dict)

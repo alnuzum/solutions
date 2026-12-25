@@ -15,7 +15,7 @@ import logging
 import re
 import uuid
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from fastapi import APIRouter, Request
@@ -41,6 +41,9 @@ from alnuzum_platform.web.connectors import FORM_CRMS, OAUTH_CRMS, Connectors, L
 from alnuzum_platform.web.i18n import LANGS, pick_lang, texts
 from alnuzum_platform.web.security import Sessions
 from alnuzum_platform.web.seo import seo_of
+
+if TYPE_CHECKING:
+    from alnuzum_platform.solutions import Solution
 
 log = logging.getLogger("alnuzum_platform.web")
 
@@ -199,6 +202,8 @@ def build_router(
         sid = ensure_session(request)
         await store_of(request).touch(Sessions.owner(sid))
         conns = [c for c in await store_of(request).list(Sessions.owner(sid)) if c.status != "disabled"]
+        if request.state.frame is not None:
+            ctx["solutions"] = portal_solutions(templates)
         return page(
             request,
             "home.html",
@@ -408,6 +413,19 @@ def build_router(
         return redirect(f"/{lang}/connections/{info.id}")
 
     return router
+
+
+def portal_solutions(templates: Jinja2Templates) -> list["Solution"]:
+    """What is offered inside a Bitrix24 portal: the solutions that work with a CRM."""
+    found: list[Solution] = list(templates.env.globals.get("solutions") or [])  # type: ignore[call-overload]
+    return [x for x in found if x.crm]
+
+
+async def outside_portals(request: Request) -> None:
+    """For the pages of a solution that works with no CRM: a portal's window has none of them."""
+    if request.state.frame is not None:
+        lang = "en" if request.path_params.get("lang") == "en" else "ru"
+        raise PageError(404, "e_404_t", "e_404", lang)
 
 
 def render_error(templates: Jinja2Templates, request: Request, exc: PageError, env: str) -> HTMLResponse:
