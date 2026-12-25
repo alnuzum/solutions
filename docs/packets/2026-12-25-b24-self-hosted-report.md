@@ -188,6 +188,7 @@ Found and closed, each probe red on 55c2b43:
 | the dead key of one employee was believed before the living key of another was asked: after a move the old address could have the whole portal erased | `test_a_dead_key_does_not_speak_for_a_portal_another_key_of_which_lives`, `test_a_living_key_of_a_portal_we_cannot_ask_outweighs_the_dead_ones`, `test_more_dead_keys_than_are_tried_prove_nothing` |
 | any refusal of the token server passed for a dead key: 429, 403, a page of maintenance, our own secret refused | `test_a_refusal_that_is_not_of_the_key_does_not_make_it_a_dead_one` |
 | the answer of an old address counted even when the portal had been opened at the new one meanwhile | `test_the_word_of_an_address_the_portal_left_meanwhile_does_not_count` |
+| "removed" from an old copy of the portal, which has the same `member_id`, erased the portal that goes on (as before the packet for any second address; whether the token server keeps copies apart is not known) | `test_a_removal_from_an_old_copy_leaves_the_portal_that_goes_on` |
 | a key the server names another `member_id` for was used up, thrown away and then called dead | `test_a_key_of_a_portal_registered_anew_is_kept_and_not_called_dead` |
 
 Now the token server is asked with every key first, a hundred at most. The address is believed only when all of them are
@@ -197,7 +198,7 @@ token. The key of a deactivated employee is renewed as if nothing had happened, 
 `authorization_error`: unclear, the next key is asked. Of a removed application the token server says 401 `NOT_INSTALLED`
 and the portal 401 `APPLICATION_NOT_FOUND`, both known to `application_gone`; the removal was made by hand, step by step
 as the portal does it for an application of the Market. A real removal with every key dead is found as before
-(`test_a_removal_is_found_when_every_key_of_a_self_hosted_portal_is_dead`).
+(`test_a_removal_is_found_when_no_key_of_a_self_hosted_portal_works`).
 
 ## Memory
 
@@ -350,5 +351,8 @@ is asked before the data is erased, nor that the address of a moved portal is re
   address is believed, as with any dead key.
 - An exchange whose new key the database would not take is a lost key, and a refusal of an old key marks a connection
   "sign in again" even if the person has just done so. Both as on main; the data stays, one more sign-in heals it.
+- Of a self-hosted portal with a hundred connections or more, or with one key we cannot open, whose other keys are all
+  `invalid_grant`, a removal is not found until the keys expire, 30 days. A removal the token server knows of
+  (`NOT_INSTALLED`, seen live) is found with any number of keys.
 - A portal with its own authorisation provider (an isolated network) does not work: its tokens are not from
   the token server.
