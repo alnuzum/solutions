@@ -4,6 +4,7 @@ may do what. The token server and the portals are an ``httpx.MockTransport``; th
 import asyncio
 import contextlib
 import json
+import logging
 import re
 import time
 import uuid
@@ -47,6 +48,8 @@ class B24Net(Net):
         self.grants: dict[str, tuple[str, str]] = {}
         self.bound: list[dict[str, Any]] = []
         self.n = 0
+        self.portals = {A, B}
+        self.endpoint: dict[str, str] = {}  # what the token server names instead of https://<portal>/rest/
         self.access: list[str] = []  # access tokens handed out
         self.expired: set[str] = set()  # ones the portals call expired
         self.bind_fails = False  # event.bind refused by the portal
@@ -85,9 +88,11 @@ class B24Net(Net):
             q = request.url.params
             if any(q.get("refresh_token", "").endswith(portal) for portal in self.away):
                 return self.server_away
+            if q.get("client_id") != CLIENT_ID or q.get("client_secret") != CLIENT_SECRET:
+                return httpx.Response(400, json={"error": "wrong_client"})
             found = self.grants.pop(q.get("refresh_token", ""), None)
-            if q.get("client_id") != CLIENT_ID or q.get("client_secret") != CLIENT_SECRET or found is None:
-                return httpx.Response(200, json={"error": "wrong_client"})
+            if found is None:
+                return httpx.Response(400, json={"error": "invalid_grant"})
             portal, user = found
             nxt = self.issue(portal, user)
             self.access.append(f"AT-{nxt}")
@@ -100,17 +105,17 @@ class B24Net(Net):
                     "expires_in": 3600,
                     "member_id": MEMBER[portal],
                     "user_id": int(user),
-                    "client_endpoint": f"https://{portal}/rest/",
+                    "client_endpoint": self.endpoint.get(portal, f"https://{portal}/rest/"),
                     "scope": "crm,catalog,user_brief",
                 },
             )
-        if host in (A, B) and self.portal_says is not None:
+        if host in self.portals and self.portal_says is not None:
             self.requests.append(request)
             return self.portal_says(request)
         if host in self.away and path.startswith("/rest/") and "auth" in json.loads(request.content or b"{}"):
             self.requests.append(request)
             return self.portal_away
-        if host in (A, B) and path == "/rest/event.bind.json":
+        if host in self.portals and path == "/rest/event.bind.json":
             self.requests.append(request)
             if self.bind_fails:
                 return httpx.Response(400, json={"error": "ERROR_EVENT", "error_description": "cannot bind"})
@@ -125,12 +130,12 @@ class B24Net(Net):
                 raise httpx.ReadTimeout("no answer")
             self.bound.append(body)
             return httpx.Response(200, json={"result": True})
-        if host in (A, B) and request.url.path.startswith("/rest/") and path.endswith(".json"):
+        if host in self.portals and request.url.path.startswith("/rest/") and path.endswith(".json"):
             auth = json.loads(request.content or b"{}").get("auth")
             if auth is not None and auth in self.expired:
                 self.requests.append(request)
                 return httpx.Response(401, json={"error": "expired_token", "error_description": "expired"})
-        if host in (A, B) and path == "/rest/event.get.json":
+        if host in self.portals and path == "/rest/event.get.json":
             self.requests.append(request)
             subscriptions = [
                 {"event": e, "handler": h, "auth_type": "0", "offline": 0}
@@ -138,20 +143,20 @@ class B24Net(Net):
                 if at == host
             ]
             return httpx.Response(200, json={"result": subscriptions, "total": len(subscriptions)})
-        if host in (A, B) and path == "/rest/app.info.json":
+        if host in self.portals and path == "/rest/app.info.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": {"INSTALLED": True, "VERSION": 1}})
-        if host in (A, B) and path == "/rest/user.admin.json":
+        if host in self.portals and path == "/rest/user.admin.json":
             self.requests.append(request)
             auth = json.loads(request.content or b"{}").get("auth", "")
             return httpx.Response(200, json={"result": self.user_of.get(auth) == "1"})
-        if host in (A, B) and path.endswith("/crm.deal.list.json"):
+        if host in self.portals and path.endswith("/crm.deal.list.json"):
             self.requests.append(request)
             return httpx.Response(200, json={"result": [], "total": 0})
-        if host in (A, B) and path == "/rest/crm.deal.add.json":
+        if host in self.portals and path == "/rest/crm.deal.add.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": 501})
-        if host in (A, B) and path == "/rest/crm.currency.base.get.json":
+        if host in self.portals and path == "/rest/crm.currency.base.get.json":
             self.requests.append(request)
             return httpx.Response(200, json={"result": "KZT"})
         return super().handler(request)
@@ -286,14 +291,14 @@ async def test_installation_keeps_a_hash_and_binds_the_removal(
     assert await rows(engine, "SELECT id FROM crm_connections") == []
 
 
-@pytest.mark.parametrize("case", ["foreign client", "other member", "no app token"])
+@pytest.mark.parametrize("case", ["foreign client", "no app token"])
 async def test_an_installation_that_does_not_prove_its_portal_is_ignored(
     app: FastAPI, net: B24Net, engine: AsyncEngine, case: str
 ) -> None:
     form = {
         "event": "ONAPPINSTALL",
         "auth[refresh_token]": "RT-made-up" if case == "foreign client" else net.issue(A),
-        "auth[member_id]": MEMBER[B] if case == "other member" else MEMBER[A],
+        "auth[member_id]": MEMBER[A],
         "auth[application_token]": "" if case == "no app token" else APP_TOKEN[A],
     }
     assert (await hook(app).post("/hooks/bitrix24/events", data=form)).status_code == 200
@@ -351,7 +356,8 @@ async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing
     url = f"/hooks/bitrix24/events?DOMAIN={A}"
     good = {"REFRESH_ID": net.issue(A), "member_id": MEMBER[A]}
     for query, form, headers in (
-        ("DOMAIN=evil.example.com", good, {}),
+        ("DOMAIN=b24.internal", good, {}),
+        ("DOMAIN=10.0.0.1", good, {}),
         (f"DOMAIN={A}", good, {"origin": "https://evil.example.com"}),
     ):
         refused = await frame(app).post(f"/hooks/bitrix24/events?{query}", data=form, headers=headers)
@@ -362,7 +368,6 @@ async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing
         {"member_id": MEMBER[A]},  # no token
         {"REFRESH_ID": "RT-forged", "member_id": MEMBER[A]},  # the token server does not know it
         {"REFRESH_ID": net.issue(B), "member_id": MEMBER[B]},  # another portal's token
-        {"REFRESH_ID": net.issue(A), "member_id": MEMBER[B]},  # another portal's member
     ):
         step = await frame(app).post(url, data=form)
         assert (
@@ -370,7 +375,10 @@ async def test_an_installation_step_that_does_not_prove_its_portal_binds_nothing
             and "installFinish" not in step.text
             and "script-src" not in (step.headers["content-security-policy"])
         )
-    assert net.bound == []
+    # a good token shown under the address of somebody else's server
+    foreign = await frame(app).post("/hooks/bitrix24/events?DOMAIN=evil.example.com", data=good)
+    assert foreign.status_code == 403 and "installFinish" not in foreign.text
+    assert net.bound == [] and {r.url.host for r in net.requests} == {"oauth.bitrix24.tech"}
 
 
 async def test_removal_deletes_all_the_portal_keeps_and_only_with_its_token(
@@ -497,7 +505,7 @@ async def test_an_update_of_the_application_changes_its_token_and_keeps_the_port
     assert await rows(engine, "SELECT member_id FROM bitrix24_installs") == []
 
 
-@pytest.mark.parametrize("who", ["not an administrator", "dead token", "other portal"])
+@pytest.mark.parametrize("who", ["not an administrator", "dead token"])
 async def test_an_update_event_that_does_not_prove_its_portal_changes_no_token(
     app: FastAPI, net: B24Net, engine: AsyncEngine, who: str
 ) -> None:
@@ -506,7 +514,6 @@ async def test_an_update_event_that_does_not_prove_its_portal_changes_no_token(
     refresh = {
         "not an administrator": net.issue(A, "2"),
         "dead token": "RT-dead",
-        "other portal": net.issue(B),
     }[who]
     form = {
         "event": "ONAPPUPDATE",
@@ -1388,7 +1395,6 @@ async def test_a_forged_frame_cookie_is_no_session(app: FastAPI, net: B24Net) ->
         ({"domain": "evil.example.com"}, 403),
         ({"domain": "127.0.0.1"}, 403),
         ({"domain": B}, 403),  # a token of A named as B
-        ({"member": MEMBER[B]}, 403),
         ({"headers": {"origin": "https://evil.example.com"}}, 403),
         ({"headers": {"sec-fetch-dest": "document"}}, 403),
     ],
@@ -1690,3 +1696,100 @@ async def test_documents_answer_head_as_the_market_checks_them(app: FastAPI, pat
 async def test_unknown_document_is_404(app: FastAPI) -> None:
     assert (await hook(app).get("/ru/legal/cookies")).status_code == 404
     assert (await hook(app).get("/de/support")).status_code == 404
+
+
+# --- a request that names another portal than its token is of ---
+
+
+async def of_portal(engine: AsyncEngine, member: str) -> tuple[Any, ...]:
+    """Every row of a portal, and what the solutions keep."""
+    return (
+        await rows(engine, f"SELECT * FROM bitrix24_installs WHERE member_id = '{member}'"),  # noqa: S608
+        await rows(engine, f"SELECT * FROM crm_connections WHERE account = '{member}' ORDER BY id"),  # noqa: S608
+        await kept_rows(engine),
+    )
+
+
+async def event_naming(
+    app: FastAPI, net: B24Net, named: str, event: str, token: str, portal: str = B, ts: int | None = None
+) -> None:
+    """An event of ``portal`` with its own keys and somebody else's ``member_id``."""
+    form = {
+        "event": event,
+        "ts": str(ts or int(time.time())),
+        "auth[member_id]": named,
+        "auth[application_token]": token,
+    }
+    if event != "ONAPPUNINSTALL":
+        form["auth[refresh_token]"] = net.issue(portal)
+    assert (await hook(app).post("/hooks/bitrix24/events", data=form)).status_code == 200
+
+
+@pytest.mark.usefixtures("no_rules")
+async def test_a_portal_that_names_another_member_id_works_as_itself_and_touches_nothing_of_the_named(
+    app: FastAPI, net: B24Net, engine: AsyncEngine, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The owner of portal B writes the ``member_id`` of portal A into every request it can send: the
+    installation, the step before it, an opening, an update and the removal."""
+    caplog.set_level(logging.INFO, logger="alnuzum_platform.web.bitrix24")
+    now = int(time.time())
+    await two_people(app, net, engine, now - 3600)
+    victim = await of_portal(engine, MEMBER[A])
+    assert len(victim[1]) == 2
+    asked = len(net.requests)
+    ids = [str(row[0]) for row in victim[1]]
+
+    step = await frame(app).post(
+        f"/hooks/bitrix24/events?DOMAIN={B}", data={"REFRESH_ID": net.issue(B), "member_id": MEMBER[A]}
+    )
+    assert step.status_code == 200 and "b24-install.js" in step.text
+    await event_naming(app, net, MEMBER[A], "ONAPPINSTALL", APP_TOKEN[B], ts=now)
+    assert [r[0] for r in await rows(engine, "SELECT portal FROM bitrix24_installs ORDER BY portal")] == [
+        A,
+        B,
+    ]
+    assert await of_portal(engine, MEMBER[A]) == victim
+
+    page = await open_app(frame(app), net, B, member=MEMBER[A])
+    assert page.status_code == 200 and B in page.text and A not in page.text
+    assert not any(i in page.text for i in ids)
+    ((_, mine, _),) = [await of_portal(engine, MEMBER[B])]
+    assert len(mine) == 1 and str(mine[0][0]) in page.text
+    assert await of_portal(engine, MEMBER[A]) == victim
+
+    await event_naming(app, net, MEMBER[A], "ONAPPUPDATE", NEW_TOKEN, ts=now + 1)
+    assert await of_portal(engine, MEMBER[A]) == victim
+
+    # the removal: B has the application still, then it has not
+    await event_naming(app, net, MEMBER[A], "ONAPPUNINSTALL", NEW_TOKEN, ts=now + 2)
+    assert len((await of_portal(engine, MEMBER[B]))[1]) == 1
+    net.remove(B)
+    await event_naming(app, net, MEMBER[A], "ONAPPUNINSTALL", NEW_TOKEN, ts=now + 3)
+    assert (await of_portal(engine, MEMBER[B]))[:2] == ([], [])
+    assert await of_portal(engine, MEMBER[A]) == victim
+    assert not [r for r in net.requests[asked:] if r.url.host == A]  # nor was it asked anything
+    said = [r.getMessage() for r in caplog.records if "names another portal" in r.getMessage()]
+    assert len(said) == 6 and not any(MEMBER[A][:6] in x or MEMBER[B] in x for x in said)
+
+
+@pytest.mark.usefixtures("no_rules")
+async def test_a_removal_that_matches_two_installations_removes_neither(
+    app: FastAPI, net: B24Net, engine: AsyncEngine
+) -> None:
+    """A self-hosted portal chooses its application token: the same one as another portal's proves nothing."""
+    await install(app, net, A, token=NEW_TOKEN)
+    await install(app, net, B, token=NEW_TOKEN)
+    await open_app(frame(app), net, A)
+    await open_app(frame(app), net, B)
+    before = await everything(engine)
+    net.remove(A)
+    net.remove(B)
+    await event_naming(app, net, "f" * 32, "ONAPPUNINSTALL", NEW_TOKEN, ts=int(time.time()) + 5)
+    assert await everything(engine) == before
+    await event_naming(
+        app, net, "f" * 32, "ONAPPUNINSTALL", "apptoken-of-nobody-0123", ts=int(time.time()) + 5
+    )
+    assert await everything(engine) == before
+    # named rightly, it is that one's
+    await event_naming(app, net, MEMBER[A], "ONAPPUNINSTALL", NEW_TOKEN, ts=int(time.time()) + 5)
+    assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(B,)]

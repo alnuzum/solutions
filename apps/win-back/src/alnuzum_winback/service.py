@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alnuzum_crm.amocrm import ACCOUNT_LIMIT
 from alnuzum_crm.base import CRM
+from alnuzum_crm.bitrix24 import lacked
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable, CrmUnsupported
 from alnuzum_crm.types import ClientTask, TaskIn
 from alnuzum_orders.store import DEMO_OWNER
@@ -68,7 +69,7 @@ def crm_error(exc: CrmError) -> str:
     if isinstance(exc, CrmUnavailable | CrmRateLimited):
         return "unavailable"
     if isinstance(exc, CrmUnsupported):
-        return "unsupported"
+        return exc.code if exc.code and lacked(exc.code) else "unsupported"
     if exc.code == ACCOUNT_LIMIT:
         return "down"
     return "failed"

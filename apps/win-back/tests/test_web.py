@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.web.security import Sessions
 from alnuzum_winback.store import DEMO_TASK_TTL
@@ -432,3 +433,45 @@ async def test_an_open_task_of_an_own_crm_stands_with_its_text_and_a_date_only_d
     page = (await b.http.get(f"/ru/winback/{scan}/1")).text
     assert "Задача: «Позвонить &lt;срочно&gt;»" in page and "срок 12.11.2026<" in page
     assert 'name="text"' not in page
+
+
+async def test_without_the_method_of_tasks_the_client_task_names_it(make: Any, engine: AsyncEngine) -> None:
+    """A self-hosted Bitrix24 whose crm module is older than the to-dos."""
+    h = await make()
+    b = Browser(h.app)
+    scan = await b.scan_id()
+    n = number_of((await b.http.get(f"/ru/winback/{scan}")).text, "Ромашка")
+    add_client_task = h.demo.add_client_task
+
+    async def old_portal(task: Any, **_: Any) -> str:
+        return await bare_portal().add_client_task(task, company_id="1")
+
+    h.demo.add_client_task = old_portal
+    assert notice(await b.task(scan, n)) == "failed"
+    assert [(r.status, r.error) for r in await rows(engine, "SELECT status, error FROM winback_tasks")] == [
+        ("failed", "lacks:crm.activity.todo.add")
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    page = (await b.http.get(f"/ru/winback/{scan}/{n}?n=failed")).text
+    assert 'data-lacks="crm.activity.todo.add"' in page
+    assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
+    assert "lacks:" not in page and "CrmUnsupported" not in page
+    h.demo.add_client_task = add_client_task
+    h.clock.later(1)  # the screen shows the last task: two at one moment have no last
+    assert notice(await b.task(scan, n)) == "task_set"
+    assert "data-lacks" not in (await b.http.get(f"/ru/winback/{scan}/{n}")).text
+
+
+async def test_a_scan_of_a_portal_without_a_method_names_it(make: Any, engine: AsyncEngine) -> None:
+    h = await make()
+
+    async def old_portal(**_: Any) -> Any:
+        return await bare_portal().purchases()
+
+    h.demo.recent_purchases = old_portal
+    resp = await Browser(h.app).scan()
+    assert resp.status_code == 422 and 'data-lacks="crm.deal.list"' in resp.text
+    assert "Обновите на портале платформу и модуль CRM" in resp.text
+    assert [(r.status, r.error) for r in await rows(engine, "SELECT status, error FROM winback_scans")] == [
+        ("rejected", "lacks:crm.deal.list")
+    ]

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gc
 import socket
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,7 @@ import pytest
 from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from alnuzum_crm import bitrix24, netguard
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -81,7 +83,7 @@ async def test_disable_erases_the_secret(store: ConnectionStore, engine: AsyncEn
     [
         (CrmKind.AMOCRM, "evil.example.com", {"access_token": "t"}, "account domain"),
         (CrmKind.KOMMO, "acme.amocrm.ru", {"access_token": "t"}, "account domain"),
-        (CrmKind.BITRIX24, "", {"webhook_url": "https://evil.example.com/rest/1/abcdef123456/"}, "Bitrix24"),
+        (CrmKind.BITRIX24, "", {"webhook_url": "https://b24.internal/rest/1/abcdef123456/"}, "Bitrix24"),
         (
             CrmKind.ZOHO,
             "https://evil.example.com",
@@ -130,17 +132,49 @@ async def test_odoo_on_a_public_address_is_stored(
     assert info.endpoint == "https://odoo.example.com"
 
 
+APP_KEYS = {
+    "access_token": "a",
+    "refresh_token": "r",
+    "expires_at": "2027-01-01T00:00:00+00:00",
+    "member_id": "a" * 32,
+}
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "secrets"),
+    [("", {"webhook_url": "https://B24.example.com/rest/1/abcdef123456/"}), ("b24.example.com", APP_KEYS)],
+)
+async def test_a_self_hosted_portal_is_looked_up_when_it_is_saved(
+    store: ConnectionStore, monkeypatch: pytest.MonkeyPatch, endpoint: str, secrets: dict[str, str]
+) -> None:
+    fake_dns(monkeypatch, "93.184.215.14")
+    info = await store.create("acme", CrmKind.BITRIX24, endpoint, secrets)
+    assert info.endpoint == "b24.example.com"
+    for inside in ("10.0.0.7", "127.0.0.1", "169.254.169.254", "::1", "::ffff:10.0.0.7", "64:ff9b::a00:7"):
+        fake_dns(monkeypatch, inside)
+        with pytest.raises(ValueError, match="non-public"):
+            await store.create("acme", CrmKind.BITRIX24, endpoint, secrets)
+
+
+async def test_a_cloud_portal_is_saved_without_a_look_at_its_name(
+    store: ConnectionStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name is the vendor's: a name server that fails for a moment refuses nobody."""
+    monkeypatch.setattr(bitrix24, "resolve_public", None)
+    assert (await store.create("acme", CrmKind.BITRIX24, "acme.bitrix24.kz", APP_KEYS)).status == "active"
+
+
 def fake_dns(monkeypatch: pytest.MonkeyPatch, ip: str) -> None:
-    """Odoo hosts of the test resolve to ``ip``; everything else (the database) as usual."""
-    loop = asyncio.get_running_loop()
-    real = loop.getaddrinfo
+    """Hosts of the test (Odoo, a self-hosted Bitrix24) resolve to ``ip``; everything else (the database) as
+    usual."""
+    real = netguard.look_up
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
-        if str(host).startswith("odoo."):
+        if str(host).startswith(("odoo.", "b24.")):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
         return await real(host, port, *a, **kw)
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
 
 
 class CountingRefresher:
@@ -376,3 +410,70 @@ async def test_adapter_on_a_stored_connection_refreshes_after_401(store: Connect
     assert seen[:2] == ["Bearer access-1", "Bearer access-2"]
     assert refresher.calls == 1
     assert (await store.secrets(info.id))["refresh_token"] == "refresh-2"
+
+
+# --- an exchange of tokens begun is finished ---
+
+
+async def test_a_caller_out_of_time_does_not_lose_the_new_token(store: ConnectionStore) -> None:
+    """The CRM has spent the old refresh token by then: without the write the connection would be dead."""
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.3)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await store.refresh_tokens(info.id, "access-1", refresher)
+    # the lock is still held: whoever comes now waits for the same exchange and takes its result
+    assert (await store.refresh_tokens(info.id, "access-1", refresher)).access_token == "access-2"
+    assert refresher.calls == 1
+    assert (await store.secrets(info.id))["refresh_token"] == "refresh-2"
+    assert (await store.get(info.id, "acme")).status == "active"
+    assert await store.exchanges_over(0)
+
+
+async def test_a_caller_that_gave_up_waiting_begins_no_exchange(store: ConnectionStore) -> None:
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.3)
+    first = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    second.cancel()
+    assert (await first).access_token == "access-2"
+    assert (await store.refresh_tokens(info.id, "access-2", refresher)).access_token == "access-3"
+
+
+async def test_an_exchange_nobody_waits_for_may_fail(
+    store: ConnectionStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+
+    async def refused(tokens: TokenSet) -> TokenSet:
+        await asyncio.sleep(0.2)
+        raise CrmAuthError("refresh token revoked", crm="amocrm", status=401)
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await store.refresh_tokens(info.id, "access-1", refused)
+    assert not await store.exchanges_over(0.01, info.id)
+    assert await store.exchanges_over(0, uuid.uuid4())  # of another connection: none
+    assert await store.exchanges_over(5)
+    assert (await store.get(info.id, "acme")).status == "reauth_required"
+    gc.collect()
+    assert not caplog.records  # nor "Task exception was never retrieved"
+
+
+async def test_two_exchanges_of_one_connection_both_let_their_locks_go(store: ConnectionStore) -> None:
+    """A lock dropped as the least recently used while somebody waits for it: two exchanges at once, which the
+    lock of the row puts in order."""
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.2)
+    first = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    store._locks.clear()
+    second = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    assert not await store.exchanges_over(0.01, info.id)
+    assert (await first).access_token == (await second).access_token == "access-2"
+    assert refresher.calls == 1 and await store.exchanges_over(0)
+    async with asyncio.timeout(5):
+        assert (await store.refresh_tokens(info.id, "access-2", refresher)).access_token == "access-3"

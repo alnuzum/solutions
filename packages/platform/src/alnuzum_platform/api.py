@@ -26,12 +26,12 @@ from jinja2 import ChoiceLoader, FileSystemLoader
 from pydantic import BaseModel, Field
 from starlette.requests import Request as StarletteRequest
 
-from alnuzum_crm.bitrix24 import application_gone
+from alnuzum_crm.bitrix24 import application_gone, lacked
 from alnuzum_crm.errors import CrmAuthError, CrmError
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.config import Settings, get_settings
 from alnuzum_platform.crypto import Keyring
-from alnuzum_platform.db import make_engine, make_sessionmaker, ping
+from alnuzum_platform.db import POOL_SHARE, make_engine, make_sessionmaker, ping
 from alnuzum_platform.rest_journal import RestJournal
 from alnuzum_platform.solutions import Kit, Solution, discover
 from alnuzum_platform.store import (
@@ -57,6 +57,15 @@ from alnuzum_platform.web.seo import build_seo_router
 WEB = Path(__file__).parent / "web"
 # a connection its session has not opened for this long is erased: the cookie is gone by then
 EXPIRE_DAYS = SESSION_DAYS
+# a round asks so many connections at once: a check that refreshes its tokens holds a database connection
+# until the token server has answered, so no more of them than the pool can spare
+AT_ONCE = POOL_SHARE
+# and each for so many seconds: 500 connections that answer in a second take two minutes, 500 that never
+# answer take an hour and a half
+CHECK_TIME = 45.0
+# at the end of the service: for the exchanges of tokens under way, whose new token would be lost. Docker
+# kills the process ten seconds after it was told to stop
+EXCHANGE_WAIT = 8.0
 
 log = logging.getLogger("alnuzum_platform")
 
@@ -121,8 +130,13 @@ async def _check(store: ConnectionStore, connectors: Connectors, info: Connectio
     """One connection of a round; whether its access is lost."""
     try:
         secrets = await store.secrets(info.id)
-        async with connectors.adapter(info, secrets, store) as crm:
+        async with asyncio.timeout(CHECK_TIME), connectors.adapter(info, secrets, store) as crm:
             await crm.account()
+    except TimeoutError:
+        # its exchange of tokens goes on and holds the row: to wait for it in the database takes a second
+        # connection
+        await store.exchanges_over(CHECK_TIME, info.id)
+        await store.mark(info.id, error="unavailable")
     except (CrmAuthError, ConnectionDisabled):
         await store.mark(info.id, status="reauth_required", error="auth")
         return True
@@ -149,12 +163,18 @@ async def sweep(
     integration, a deleted Bitrix24 webhook, a revoked Zoho or Odoo key) turns it to
     ``reauth_required``. A portal that removed our Bitrix24 application is erased whole, with the rows the
     solutions name its connections in (``refs``). Returns (checked, lost)."""
-    checked = lost = 0
-    for info in await store.list_active():
-        checked += 1
-        # erased meanwhile (a portal's removal event): nothing to mark
-        with contextlib.suppress(ConnectionNotFound):
-            lost += await _check(store, connectors, info)
+    active = await store.list_active()
+    several = asyncio.Semaphore(AT_ONCE)
+
+    async def check(info: ConnectionInfo) -> bool:
+        async with several:
+            # erased meanwhile (a portal's removal event): nothing to mark
+            with contextlib.suppress(ConnectionNotFound):
+                return await _check(store, connectors, info)
+        return False
+
+    # a server its customer runs may take as long as it likes to answer: the others do not wait for it
+    checked, lost = len(active), sum(await asyncio.gather(*(check(i) for i in active)))
     # before the keys nobody uses are erased: a portal is asked with them
     await sweep_portals(store, connectors, refs)
     for kind, held in await store.expire_unseen(EXPIRE_DAYS):
@@ -206,6 +226,7 @@ def create_app(
     )
     templates.env.globals["solutions"] = found
     templates.env.filters["pct"] = percent  # a share as a percent in the page's language
+    templates.env.filters["lacked"] = lacked  # the method a portal does not have, from a run's error
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -236,6 +257,8 @@ def create_app(
         with contextlib.suppress(asyncio.CancelledError):
             await writing
         await journal.close()
+        if app.state.store is not None and not await app.state.store.exchanges_over(EXCHANGE_WAIT):
+            log.warning("stopped in the middle of an exchange of tokens")
         await engine.dispose()
 
     app = FastAPI(

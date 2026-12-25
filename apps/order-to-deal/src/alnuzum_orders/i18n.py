@@ -156,6 +156,12 @@ _T: dict[str, tuple[str, str]] = {
         "Stock is not shown: the Bitrix24 webhook has no «Trade catalog (catalog)» scope. Add it in the "
         "inbound webhook's settings, and stock shows in the next order.",
     ),
+    "w_b24_no_catalog": (
+        "Остатков не видно: в этом Битрикс24 нет нужной функции модуля «Торговый каталог». Обновите на "
+        "портале платформу и этот модуль, и остатки появятся в следующей заявке.",
+        "Stock is not shown: this Bitrix24 lacks a function of the Trade catalog module. Update the platform "
+        "and this module on the portal, and stock shows in the next order.",
+    ),
     "n_failed": (
         "CRM не приняла запись. Попробуйте ещё раз или проверьте подключение.",
         "The CRM refused the write. Try again or check the connection.",
@@ -235,6 +241,16 @@ _T: dict[str, tuple[str, str]] = {
     "e_too_long": ("Документ слишком длинный для одной заявки.", "The document is too long for one order."),
     "e_no_lines": ("В документе не нашлось ни одной позиции.", "No order lines were found in the document."),
     "e_catalog": ("Не удалось прочитать каталог CRM.", "The CRM catalog could not be read."),
+    "e_catalog_too_large": (
+        "Каталог CRM слишком большой: читаем до 5000 товаров с названиями и синонимами обычной длины. Сократите "
+        "названия или строку «Синонимы» в описаниях товаров.",
+        "The CRM catalog is too large: up to 5000 products with names and synonyms of ordinary length are read. "
+        "Shorten the names or the «Synonyms» line in the descriptions of the products.",
+    ),
+    "e_catalog_busy": (
+        "Сейчас читается слишком много больших каталогов. Повторите через минуту.",
+        "Too many large catalogs are being read right now. Try again in a minute.",
+    ),
     "e_catalog_empty": ("В каталоге CRM нет товаров.", "The CRM catalog has no products."),
     "e_demo_off": ("Демо этой CRM сейчас недоступно.", "The demo of this CRM is not available now."),
     "e_reconnect": ("Подключение требует входа заново.", "The connection needs signing in again."),

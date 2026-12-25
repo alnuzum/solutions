@@ -5,6 +5,7 @@ is decided here, from that JSON only: catalog products that were among a line's 
 that passed the checks, prices from the CRM catalog and the company's rules.
 """
 
+import asyncio
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -200,7 +201,8 @@ async def run(source: Source, catalog: Catalog, reader: Reader, gate: Gate) -> R
             it.unit,
             it.sku,
         )
-        verdict = decide(it.name, it.sku, it.text, catalog)
+        # a line at a time in a thread: the event loop serves everybody else meanwhile
+        verdict = await asyncio.to_thread(decide, it.name, it.sku, it.text, catalog)
         line.candidates = [Cand.of(s) for s in verdict.candidates]
         if verdict.item is not None:
             line.choice, line.status, line.by, line.confidence = (
@@ -211,7 +213,7 @@ async def run(source: Source, catalog: Catalog, reader: Reader, gate: Gate) -> R
             )
         elif verdict.by == "none":
             line.status = "not_found"
-            line.analogs = [Cand.of(s) for s in analogues(it.name, catalog)]
+            line.analogs = [Cand.of(s) for s in await asyncio.to_thread(analogues, it.name, catalog)]
             line.candidates = []
         else:
             unsure.append(line)
@@ -230,11 +232,11 @@ async def run(source: Source, catalog: Catalog, reader: Reader, gate: Gate) -> R
                 line.status = "ok" if answer.confidence >= ASK_ABOVE else "disputed"
             elif answer.confidence >= ASK_ABOVE:
                 line.status = "not_found"
-                line.analogs = [Cand.of(s) for s in analogues(line.name, catalog)]
+                line.analogs = [Cand.of(s) for s in await asyncio.to_thread(analogues, line.name, catalog)]
     for line in lines:
         item = catalog.by_id(line.choice) if line.choice else None
         if item is not None:
-            _check_quantity(line, item, catalog)
+            await asyncio.to_thread(_check_quantity, line, item, catalog)
     return Result(
         source={"kind": source.kind, "name": source.name[:120], "lines": shown, "pages": source.pages},
         customer=asdict(extraction.customer),

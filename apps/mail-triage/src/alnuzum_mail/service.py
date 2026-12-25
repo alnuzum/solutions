@@ -291,6 +291,7 @@ class Mail:
         self, app: FastAPI, kit: Kit, info: ConnectionInfo, letter: Letter, reading: Reading, *, demo: bool
     ) -> dict[str, Any]:
         """``look`` within its time; a CRM failing or slow leaves the letter unbound, as the page says."""
+        why = None
         try:
             async with await self.adapter(app, kit, info) as crm:
                 return await asyncio.wait_for(
@@ -299,7 +300,8 @@ class Mail:
         except (ConnectionDisabled, ConnectionNotFound):
             error = "auth"
         except CrmError as exc:
-            error = "auth" if crm_error(exc) == "auth" else "unavailable"
+            why = crm_error(exc)
+            error = "auth" if why == "auth" else "unavailable"
         except TimeoutError:
             error = "slow"
         except Exception as exc:  # an answer the adapter could not read: the letter stays unbound, as said
@@ -308,6 +310,7 @@ class Mail:
         return {
             "checked": False,
             "error": error,
+            "why": why,  # the page looks here for a method the portal does not have
             "companies": [],
             "company": None,
             "contact": None,

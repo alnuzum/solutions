@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from alnuzum_crm.bitrix24 import portal_host
+from alnuzum_crm.bitrix24 import endpoint_host
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmUnavailable
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
@@ -244,6 +244,9 @@ async def zoho_refresh(
 #: the token server of Bitrix24 applications: a fixed host, so no address from a request decides where our
 #: client secret goes (``oauth.bitrix.info`` answers the same, 29.11.2026)
 BITRIX24_OAUTH = "https://oauth.bitrix24.tech/oauth/token/"
+#: the code of ``CrmAuthError`` when the token is good and the portal's own address is not: http, a port, an
+#: IP address, a name of an internal network
+BAD_PORTAL_ADDRESS = "BAD_PORTAL_ADDRESS"
 
 
 @dataclass(frozen=True)
@@ -259,6 +262,17 @@ class Bitrix24Grant:
 
     def __repr__(self) -> str:
         return f"Bitrix24Grant(portal={self.portal!r}, member_id={self.member_id!r}, user={self.user_id!r})"
+
+
+class PortalMoved(CrmAuthError):
+    """An exchange that went through, for tokens of a portal at another address than was thought: ``portal``,
+    or None for one we cannot ask (``BAD_PORTAL_ADDRESS``). The token sent may be spent, so ``tokens``
+    may be the only key left: keep them, and send them to no other address."""
+
+    def __init__(self, tokens: TokenSet, member_id: str, portal: str | None) -> None:
+        text = "the portal is at another address" if portal else "the portal has no public https address"
+        super().__init__(text, crm="bitrix24", status=401, code=None if portal else BAD_PORTAL_ADDRESS)
+        self.tokens, self.member_id, self.portal = tokens, member_id, portal
 
 
 async def bitrix24_refresh(
@@ -293,7 +307,8 @@ async def bitrix24_refresh(
         data = resp.json()
     except ValueError:
         data = None
-    # a foreign client or a dead token: 200 {"error": "wrong_client"}, 400 {"error": "invalid_grant"}
+    # seen live (2026-12), 400 each time: "invalid_grant" for a refresh token that works no more,
+    # "wrong_client" and "invalid_client" for our own id and secret, whatever the token
     if not isinstance(data, dict) or not data.get("access_token") or not data.get("refresh_token"):
         code = str(data.get("error", ""))[:40] if isinstance(data, dict) else ""
         raise CrmAuthError(
@@ -302,12 +317,12 @@ async def bitrix24_refresh(
             status=resp.status_code,
             code=code or None,
         )
-    try:
-        portal = portal_host(urlsplit(str(data.get("client_endpoint", ""))).hostname or "")
-    except ValueError:
-        raise CrmAuthError("the token server named no cloud portal", crm="bitrix24") from None
     member = str(data.get("member_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", member):
         raise CrmAuthError("the token server named no portal id", crm="bitrix24")
     tokens = TokenSet(str(data["access_token"]), str(data["refresh_token"]), _expires(data, 3600))
+    try:
+        portal = endpoint_host(str(data.get("client_endpoint", "")))
+    except ValueError:
+        raise PortalMoved(tokens, member, None) from None
     return Bitrix24Grant(tokens, member, portal, str(data.get("user_id", "")), str(data.get("scope", "")))

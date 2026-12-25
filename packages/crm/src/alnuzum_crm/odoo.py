@@ -17,10 +17,10 @@ moves to the JSON-2 API.
 import base64
 import contextlib
 import itertools
+import re
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any, ClassVar
 from urllib.parse import quote
 
@@ -28,16 +28,24 @@ import httpx
 
 from alnuzum_crm.base import (
     CRM,
+    DESCRIPTION_LIMIT,
     E2E_TAG,
+    TEXT_LIMIT,
+    answers_checked,
+    article,
     at_most_one,
     aware,
+    bad_answer,
     catalog_lines,
+    counted,
+    cut,
     dec,
     digits,
     hits_in_order,
     lookup_keys,
     positive,
     record_id,
+    ref,
     require_one,
     same_email,
     same_name,
@@ -53,7 +61,7 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, lighter, shared_limiter
 from alnuzum_crm.netguard import guarded_transport, split_https_url
 from alnuzum_crm.types import (
     AccountInfo,
@@ -101,11 +109,34 @@ def _odoo_time(moment: datetime) -> str:
 
 
 def _dt(value: Any) -> datetime | None:
-    if not value:
+    try:
+        return datetime.fromisoformat(cut(value, 64)).replace(tzinfo=UTC) if value else None
+    except ValueError:
         return None
-    return datetime.fromisoformat(str(value)).replace(tzinfo=UTC)
 
 
+def _field(key: str, value: Any) -> Any:
+    if key == "id":
+        number = ref(value)
+        return None if number is None else int(number)
+    if key == "default_code":
+        return article(value) or False
+    if isinstance(value, list):  # a record another one points at: [id, name]
+        number = ref(value[0]) if len(value) == 2 else None
+        return [int(number), cut(value[1])] if number else False
+    if isinstance(value, str):
+        return cut(value, DESCRIPTION_LIMIT if key == "description_sale" else TEXT_LIMIT)
+    return value if isinstance(value, int | float) else False
+
+
+def _items(rows: Any) -> list[dict[str, Any]]:
+    """The rows of an answer, the one way they come in: every value a number, a short text, a record another
+    one points at, or False. A row whose id is none is left out."""
+    found = [{k: _field(k, v) for k, v in r.items()} for r in rows or [] if isinstance(r, dict)]
+    return [r for r in found if r.get("id", 0) is not None]
+
+
+@answers_checked
 class Odoo(CRM):
     kind: ClassVar[CrmKind] = CrmKind.ODOO
     capabilities: ClassVar[frozenset[str]] = frozenset(
@@ -149,6 +180,8 @@ class Odoo(CRM):
             retry=retry,
             timeout=timeout,
             transport=transport,
+            max_bytes=MAX_ANSWER,
+            total=4 * timeout,
         )
         self._cache: dict[str, Any] = {}
 
@@ -177,13 +210,17 @@ class Odoo(CRM):
             raise CrmError(f"answered {status}", crm=crm, status=status)
         try:
             data = resp.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise CrmError("answered without JSON", crm=crm, status=status) from None
         error = data.get("error") if isinstance(data, dict) else None
         if error:
-            info = error.get("data") or {}
-            name = str(info.get("name", ""))
-            text = str(info.get("message") or error.get("message") or "error")[:300]
+            error = error if isinstance(error, dict) else {}
+            info = error.get("data")
+            info = info if isinstance(info, dict) else {}
+            # a server may quote our key: the name goes to the log, the text into an exception
+            name = cut(info.get("name"), 100)
+            name = name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name) and self._key not in name else ""
+            text = cut(info.get("message") or error.get("message") or "error").replace(self._key, "***")[:300]
             cls = _ERRORS.get(name.rsplit(".", 1)[-1], CrmError)
             raise cls(text, crm=crm, status=status, code=name or None)
         return data.get("result") if isinstance(data, dict) else None
@@ -203,7 +240,7 @@ class Odoo(CRM):
             uid = await self._rpc("common", "authenticate", self.database, self._login, self._key, {})
             if not uid:
                 raise CrmAuthError("login or API key refused", crm=self.kind.value, status=200)
-            self._uid = int(uid)
+            self._uid = int(self._made(uid))
         return self._uid
 
     async def kw(self, model: str, method: str, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
@@ -212,14 +249,23 @@ class Odoo(CRM):
             "object", "execute_kw", self.database, uid, self._key, model, method, args, kwargs or {}
         )
 
+    def _made(self, result: Any) -> str:
+        """The id of a record just made."""
+        made = ref(result)
+        if made is None:
+            raise bad_answer(self.kind.value)
+        return made
+
     async def _read(
         self, model: str, domain: list[Any], fields: list[str], **kw: Any
     ) -> list[dict[str, Any]]:
         rows = await self.kw(model, "search_read", [domain], {"fields": fields, **kw})
-        return list(rows or [])
+        # a server that does not keep to the limit gives no more rows than were asked for
+        return _items(rows[: kw.get("limit")]) if isinstance(rows, list) else []
 
     async def _search(self, model: str, domain: list[Any], **kw: Any) -> list[int]:
-        return [int(i) for i in await self.kw(model, "search", [domain], kw) or []]
+        found = await self.kw(model, "search", [domain], kw)
+        return [int(i) for x in found if (i := ref(x))] if isinstance(found, list) else []
 
     async def _xmlid(self, module: str, name: str) -> int:
         key = f"xmlid:{module}.{name}"
@@ -257,7 +303,7 @@ class Odoo(CRM):
         ids = [
             r["id"]
             for r in rows
-            if same_name(str(r.get("name") or ""), company.name)
+            if same_name(cut(r.get("name")), company.name)
             # a name match counts only when the company has no INN or the same one
             and (not company.inn or digits(r.get("vat") or "") in ("", digits(company.inn)))
         ]
@@ -271,7 +317,7 @@ class Odoo(CRM):
             vals["phone"] = company.phone
         if company.email:
             vals["email"] = company.email
-        return str(await self.kw("res.partner", "create", [vals]))
+        return self._made(await self.kw("res.partner", "create", [vals]))
 
     async def find_companies(
         self,
@@ -312,24 +358,24 @@ class Odoo(CRM):
         return [
             CompanyHit(
                 str(r["id"]),
-                str(r.get("name") or ""),
+                cut(r.get("name")),
                 inn=digits(r.get("vat") or "") or None,
-                phones=tuple(str(r["phone"]) for _ in (1,) if r.get("phone")),
-                emails=tuple(str(r["email"]) for _ in (1,) if r.get("email")),
-                web=tuple(str(r["website"]) for _ in (1,) if r.get("website")),
+                phones=tuple(cut(r["phone"]) for _ in (1,) if r.get("phone")),
+                emails=tuple(cut(r["email"]) for _ in (1,) if r.get("email")),
+                web=tuple(cut(r["website"]) for _ in (1,) if r.get("website")),
             )
             for r in rows
         ]
 
     async def users(self) -> list[User]:
         rows = await self._read("res.users", [["share", "=", False]], ["name"], order="id", limit=200)
-        return [User(str(r["id"]), str(r.get("name") or r["id"])) for r in rows]
+        return [User(str(r["id"]), cut(r.get("name") or r["id"])) for r in rows]
 
     async def find_contact(self, contact: ContactIn) -> str | None:
         if contact.email:
             domain = [["is_company", "=", False], ["email", "=ilike", like_literal(contact.email.strip())]]
             rows = await self._read("res.partner", domain, ["email"], order="id", limit=50)
-            ids = [r["id"] for r in rows if same_email(str(r.get("email") or ""), contact.email)]
+            ids = [r["id"] for r in rows if same_email(cut(r.get("email")), contact.email)]
             if ids:
                 return str(ids[0])
         phone = digits(contact.phone)
@@ -362,7 +408,7 @@ class Odoo(CRM):
     async def server_version(self) -> str:
         """Odoo version; needs no login (used to check that the address is an Odoo)."""
         info = await self._rpc("common", "version")
-        return str((info or {}).get("server_version", ""))
+        return cut((info or {}).get("server_version"))
 
     async def create_contact(self, contact: ContactIn, *, company_id: str | None = None) -> str:
         vals: dict[str, Any] = {"name": contact.name, "is_company": False}
@@ -372,7 +418,7 @@ class Odoo(CRM):
             vals["phone"] = contact.phone
         if company_id:
             vals["parent_id"] = int(company_id)
-        return str(await self.kw("res.partner", "create", [vals]))
+        return self._made(await self.kw("res.partner", "create", [vals]))
 
     # --- catalog ---
 
@@ -390,9 +436,11 @@ class Odoo(CRM):
             vals["categ_id"] = (
                 found[0]
                 if found
-                else int(await self.kw("product.category", "create", [{"name": product.category}]))
+                else int(
+                    self._made(await self.kw("product.category", "create", [{"name": product.category}]))
+                )
             )
-        return str(await self.kw("product.product", "create", [vals]))
+        return self._made(await self.kw("product.product", "create", [vals]))
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -414,16 +462,22 @@ class Odoo(CRM):
         stocked = await self._has_model_field("product.product", "qty_available")
         if stocked:
             fields.append("qty_available")
-        rows = await self._read("product.product", domain, fields, offset=offset, limit=limit, order="id")
+        rows = await lighter(
+            lambda names: self._read(
+                "product.product", domain, names, offset=offset, limit=limit, order="id"
+            ),
+            fields,
+            "description_sale",
+        )
         items = tuple(
             Product(
                 id=str(r["id"]),
-                name=str(r.get("name", "")),
-                sku=r.get("default_code") or None,
+                name=cut(r.get("name")),
+                sku=article(r.get("default_code")),
                 price=dec(r.get("list_price")),
-                currency=r["currency_id"][1] if r.get("currency_id") else None,
-                unit=r["uom_id"][1] if r.get("uom_id") else None,
-                category=r["categ_id"][1] if r.get("categ_id") else None,
+                currency=cut(r["currency_id"][1]) if r.get("currency_id") else None,
+                unit=cut(r["uom_id"][1]) if r.get("uom_id") else None,
+                category=cut(r["categ_id"][1]) if r.get("categ_id") else None,
                 description=r.get("description_sale") or None,
                 stock=dec(r.get("qty_available")) if stocked else None,
             )
@@ -437,7 +491,9 @@ class Odoo(CRM):
         ids: list[int] = []
         for name in names:
             found = await self._search("crm.tag", [["name", "=", name]], limit=1)
-            ids.append(found[0] if found else int(await self.kw("crm.tag", "create", [{"name": name}])))
+            ids.append(
+                found[0] if found else int(self._made(await self.kw("crm.tag", "create", [{"name": name}])))
+            )
         return ids
 
     async def _pricelist_for(self, currency: str | None) -> int | None:
@@ -489,7 +545,7 @@ class Odoo(CRM):
             vals["user_id"] = int(record_id(deal.responsible_id, self.kind.value))
         if deal.tags:
             vals["tag_ids"] = [[6, 0, await self._tag_ids(deal.tags)]]
-        lead_id = int(await self.kw("crm.lead", "create", [vals]))
+        lead_id = int(self._made(await self.kw("crm.lead", "create", [vals])))
         created: list[str] = []
         if deal.lines:
             order_lines = []
@@ -521,7 +577,7 @@ class Odoo(CRM):
             ws = row["won_status"]
             status = DealStatus.WON if ws == "won" else DealStatus.LOST if ws == "lost" else DealStatus.OPEN
         else:  # Odoo before 17 has no won_status
-            won = float(row.get("probability") or 0) >= 100 and row.get("active", True)
+            won = (dec(row.get("probability")) or 0) >= 100 and row.get("active", True)
             status = (
                 DealStatus.WON if won else DealStatus.OPEN if row.get("active", True) else DealStatus.LOST
             )
@@ -529,7 +585,7 @@ class Odoo(CRM):
         stage = row.get("stage_id")
         return Deal(
             id=str(row["id"]),
-            title=str(row.get("name", "")),
+            title=cut(row.get("name")),
             amount=dec(row.get("expected_revenue")),
             currency=currency[1] if isinstance(currency, list) else None,
             status=status,
@@ -569,9 +625,9 @@ class Odoo(CRM):
                 rows_l = await self._read("sale.order.line", [["order_id", "in", orders]], fields, order="id")
                 lines = tuple(
                     DealLine(
-                        name=str(r.get("name", "")),
-                        quantity=Decimal(str(r.get("product_uom_qty", 0))),
-                        unit_price=Decimal(str(r.get("price_unit", 0))),
+                        name=cut(r.get("name")),
+                        quantity=counted(r.get("product_uom_qty", 0), self.kind.value),
+                        unit_price=counted(r.get("price_unit", 0), self.kind.value),
                         product_id=str(r["product_id"][0]) if r.get("product_id") else None,
                     )
                     for r in rows_l
@@ -601,7 +657,7 @@ class Odoo(CRM):
         if attachment_ids:
             kwargs["attachment_ids"] = attachment_ids
         result = await self.kw("crm.lead", "message_post", [[int(deal_id)]], kwargs)
-        return str(result[0] if isinstance(result, list) else result)
+        return self._made(result[0] if isinstance(result, list) else result)
 
     async def attach_file(self, deal_id: str, file: FileIn) -> str:
         vals = {
@@ -611,7 +667,7 @@ class Odoo(CRM):
             "res_id": int(deal_id),
             "mimetype": file.mime_type,
         }
-        att = int(await self.kw("ir.attachment", "create", [vals]))
+        att = int(self._made(await self.kw("ir.attachment", "create", [vals])))
         await self._post(deal_id, file.name, [att])
         return str(att)
 
@@ -629,7 +685,7 @@ class Odoo(CRM):
             "date_deadline": task.due.date().isoformat(),
             "user_id": int(task.responsible_id) if task.responsible_id else await self._uid_(),
         }
-        return str(await self.kw("mail.activity", "create", [vals]))
+        return self._made(await self.kw("mail.activity", "create", [vals]))
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
@@ -637,9 +693,7 @@ class Odoo(CRM):
         """Odoo has no lost stage: a lost opportunity is archived with a reason, which is not offered."""
         rows = await self._read("crm.stage", [], ["id", "name", "is_won", "sequence"], order="sequence, id")
         return [
-            Stage(
-                str(r["id"]), str(r.get("name") or ""), DealStatus.WON if r.get("is_won") else DealStatus.OPEN
-            )
+            Stage(str(r["id"]), cut(r.get("name")), DealStatus.WON if r.get("is_won") else DealStatus.OPEN)
             for r in rows
         ]
 
@@ -819,7 +873,7 @@ class Odoo(CRM):
             out.append(
                 Purchase(
                     deal_id=deal.id,
-                    title=deal.title,
+                    title=cut(deal.title),
                     closed_at=deal.closed_at or datetime.min.replace(tzinfo=UTC),
                     amount=deal.amount,
                     currency=deal.currency,
@@ -849,9 +903,9 @@ class Odoo(CRM):
                 continue
             out.setdefault(lead_of[int(order[0])], []).append(
                 DealLine(
-                    name=str(r.get("name", "")),
-                    quantity=Decimal(str(r.get("product_uom_qty", 0))),
-                    unit_price=Decimal(str(r.get("price_unit", 0))),
+                    name=cut(r.get("name")),
+                    quantity=counted(r.get("product_uom_qty", 0), self.kind.value),
+                    unit_price=counted(r.get("price_unit", 0), self.kind.value),
                     product_id=str(r["product_id"][0]) if r.get("product_id") else None,
                 )
             )
@@ -888,7 +942,7 @@ class Odoo(CRM):
             if task.responsible_id
             else await self._uid_(),
         }
-        return str(await self.kw("mail.activity", "create", [vals]))
+        return self._made(await self.kw("mail.activity", "create", [vals]))
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None
@@ -900,9 +954,7 @@ class Odoo(CRM):
             [["res_model", "=", "res.partner"], ["res_id", "=", owner]],
             ["summary", "date_deadline"],
         )
-        return [
-            ClientTask(str(r["id"]), str(r.get("summary") or ""), _dt(r.get("date_deadline"))) for r in rows
-        ]
+        return [ClientTask(str(r["id"]), cut(r.get("summary")), _dt(r.get("date_deadline"))) for r in rows]
 
     async def discard_task(self, task_id: str) -> None:
         found = await self._search("mail.activity", [["id", "=", int(record_id(task_id, self.kind.value))]])
@@ -917,7 +969,7 @@ class Odoo(CRM):
         rows = await self._read(
             "res.partner", [["id", "in", wanted]], ["name"], context={"active_test": False}
         )
-        return {str(r["id"]): str(r.get("name") or "") for r in rows}
+        return {str(r["id"]): cut(r.get("name")) for r in rows}
 
     async def discard(self, leftovers: Leftovers) -> None:
         leads = [int(i) for i in leftovers.deal_ids]

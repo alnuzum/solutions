@@ -183,10 +183,21 @@ async def migrated() -> str:
 @pytest.fixture
 async def engine(migrated: str) -> AsyncIterator[AsyncEngine]:
     eng = create_async_engine(migrated)
+
+    async def clean() -> None:
+        async with eng.begin() as conn:
+            for table in (
+                "orders_runs",
+                "orders_rules",
+                "orders_model_calls",
+                "crm_writes",
+                "crm_connections",
+            ):
+                await conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608 - our own table names
+
+    await clean()  # the tests of another solution in the same database may leave rows
     yield eng
-    async with eng.begin() as conn:
-        for table in ("orders_runs", "orders_rules", "orders_model_calls", "crm_writes", "crm_connections"):
-            await conn.execute(text(f"DELETE FROM {table}"))  # noqa: S608 - our own table names
+    await clean()
     await eng.dispose()
 
 

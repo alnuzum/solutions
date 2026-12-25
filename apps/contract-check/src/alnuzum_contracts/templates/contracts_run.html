@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "lacks.html" import lacks %}
 {% block title %}{{ t.c_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/orders/orders.css"><link rel="stylesheet" href="/static/contracts/contracts.css"><link rel="stylesheet" href="/contracts/link.css">{% endblock %}
 {% block body %}
@@ -13,6 +14,7 @@
   </div>
 </div>
 {% if notice and t.get('n_' ~ notice) %}<p class="err{% if notice in ('written', 'found') %} good{% endif %}" role="status"><svg class="ic" aria-hidden="true"><use href="#{{ 'i-check' if notice in ('written', 'found') else 'i-warn' }}"/></svg>{{ t['n_' ~ notice] }}</p>{% endif %}
+{% if run.status == 'failed' %}{{ lacks(t, run.error) }}{% endif %}
 
 {% if run.status == 'written' %}
 <section class="card done">

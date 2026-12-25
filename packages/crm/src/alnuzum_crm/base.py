@@ -1,16 +1,20 @@
 """The interface every adapter implements, and the matching rules they share."""
 
+import functools
+import inspect
+import logging
 import re
 import unicodedata
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from types import TracebackType
-from typing import ClassVar, Self
+from typing import Any, ClassVar, Self
 
-from alnuzum_crm.errors import CrmUnsupported, CrmValidationError
+from alnuzum_crm.errors import CrmError, CrmUnsupported, CrmValidationError
+from alnuzum_crm.netguard import BlockedAddress
 from alnuzum_crm.types import (
     AccountInfo,
     ClientTask,
@@ -445,10 +449,91 @@ def record_id(value: str | None, crm: str) -> str:
     return value
 
 
+#: What a CRM its owner runs answers may be anything of any size. It comes in through ``cut`` (a text),
+#: ``dec`` (a number) and ``ref`` (an id); the adapters of such CRMs put every row they read through them at
+#: one place. Bitrix24 keeps 255 characters in a name at most; a description is read for its lines
+TEXT_LIMIT = 500
+DESCRIPTION_LIMIT = 50_000
+NUMBER_LIMIT = 64
+#: a number of a larger or smaller order is none: written out in full it would take a million digits
+ORDER_LIMIT = 30
+
+
+def cut(value: object, limit: int = TEXT_LIMIT) -> str:
+    if isinstance(value, str):
+        return value[:limit]
+    return str(value) if isinstance(value, int | float) and value is not False else ""
+
+
+def article(value: object) -> str | None:
+    """An article whole or none at all: two cut ones could be taken for the same."""
+    text = cut(value, TEXT_LIMIT + 1)
+    return text if 0 < len(text) <= TEXT_LIMIT else None
+
+
+def ref(value: object) -> str | None:
+    """The id of a record as its digits, None for anything else."""
+    text = cut(value, NUMBER_LIMIT).strip() if isinstance(value, str | int) and value is not True else ""
+    return str(int(text)) if _DIGITS.fullmatch(text) else None
+
+
 def dec(value: object) -> Decimal | None:
-    if value is None or value == "" or value is False:
+    if isinstance(value, bool) or not isinstance(value, str | int | float | Decimal):
         return None
-    return Decimal(str(value))
+    text = str(value)
+    if not 0 < len(text) <= NUMBER_LIMIT:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not number.is_finite():
+        return None
+    exponent = number.as_tuple().exponent
+    small = isinstance(exponent, int) and abs(exponent) <= NUMBER_LIMIT
+    return number if small and abs(number.adjusted()) <= ORDER_LIMIT else None
+
+
+log = logging.getLogger("alnuzum_crm")
+
+#: the code of an error for an answer that is not what the method gives
+BAD_ANSWER = "BAD_ANSWER"
+
+
+def bad_answer(crm: str) -> CrmError:
+    return CrmError("answered with something else than was asked for", crm=crm, code=BAD_ANSWER)
+
+
+def counted(value: object, crm: str) -> Decimal:
+    """A quantity or a price of a line: sums are counted from it, so one that is no number is an error."""
+    number = dec(value)
+    if number is None:
+        raise bad_answer(crm)
+    return number
+
+
+def answers_checked[C: type["CRM"]](cls: C) -> C:
+    """Whatever shape an answer has, the methods of ``CRM`` raise ``CrmError`` alone. (An address that is not
+    public stays the guard's ``BlockedAddress``.)"""
+
+    def checked(method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        @functools.wraps(method)
+        async def run(self: "CRM", *args: Any, **kw: Any) -> Any:
+            try:
+                return await method(self, *args, **kw)
+            except BlockedAddress:
+                raise
+            except (TypeError, KeyError, AttributeError, IndexError, ValueError, ArithmeticError) as exc:
+                # it may be a fault of ours as well. No text: it may quote a value
+                log.warning("%s %s: %s", self.kind.value, method.__name__, type(exc).__name__)
+                raise bad_answer(self.kind.value) from None
+
+        return run
+
+    for name, method in list(vars(cls).items()):
+        if not name.startswith("_") and hasattr(CRM, name) and inspect.iscoroutinefunction(method):
+            setattr(cls, name, checked(method))
+    return cls
 
 
 def round_money(value: Decimal, places: str = "0.01") -> Decimal:

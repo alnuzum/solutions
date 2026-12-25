@@ -247,7 +247,7 @@ def build(kit: Kit, voice: Voice) -> APIRouter:
                 ip_key=ip_key(request),
             )
         except VoiceError as exc:
-            return await start(request, lang, status=422, error=exc.code, target=chosen)
+            return await start(request, lang, status=422, error=exc.code, why=exc.why, target=chosen)
         return redirect(f"/{lang}/voice/{run_id}")
 
     @router.post("/{lang}/voice/link/{conn_id}")

@@ -28,6 +28,7 @@ from alnuzum_crm.errors import (
     CrmRateLimited,
     CrmUnavailable,
 )
+from alnuzum_crm.netguard import BlockedAddress
 from alnuzum_crm.types import CrmKind, DealIn
 from alnuzum_platform.store import (
     ConnectionDisabled,
@@ -37,7 +38,14 @@ from alnuzum_platform.store import (
     QuotaExceeded,
     StateInvalid,
 )
-from alnuzum_platform.web.connectors import FORM_CRMS, OAUTH_CRMS, Connectors, LinkError, check_deal_title
+from alnuzum_platform.web.connectors import (
+    FORM_CRMS,
+    OAUTH_CRMS,
+    Connectors,
+    Linked,
+    LinkError,
+    check_deal_title,
+)
 from alnuzum_platform.web.i18n import LANGS, pick_lang, texts
 from alnuzum_platform.web.security import Sessions
 from alnuzum_platform.web.seo import seo_of
@@ -254,6 +262,20 @@ def build_router(
         state = await store_of(request).create_state(Sessions.owner(sid), kind, lang)
         return redirect(connectors.authorize_url(kind, state))
 
+    async def connect(request: Request, sid: str, linked: Linked) -> ConnectionInfo:
+        try:
+            return await store_of(request).create(
+                Sessions.owner(sid),
+                linked.crm,
+                linked.endpoint,
+                linked.secrets,
+                label=linked.label,
+                account=linked.account,
+                meta=linked.meta,
+            )
+        except BlockedAddress:  # the name led outside a moment ago
+            raise LinkError("e_b24_closed" if linked.crm is CrmKind.BITRIX24 else "e_odoo_url") from None
+
     @router.post("/{lang}/connect/{crm}")
     async def connect_form(request: Request, lang: str, crm: str) -> Response:
         lang, kind = _lang(lang), _crm(crm, FORM_CRMS)
@@ -270,19 +292,11 @@ def build_router(
                 if not all(fields.get(k) for k in need):
                     raise LinkError("e_fill")
                 linked = await connectors.link_odoo(*(fields[k] for k in need))
+            info = await connect(request, sid, linked)
         except LinkError as exc:
             # what was typed comes back, except the webhook address and the key: they are secrets
             keep = {k: fields.get(k, "") for k in ("url", "database", "login")}
             return await home(request, lang, kind, status=400, form_error=exc.code, typed=keep)
-        info = await store_of(request).create(
-            Sessions.owner(sid),
-            linked.crm,
-            linked.endpoint,
-            linked.secrets,
-            label=linked.label,
-            account=linked.account,
-            meta=linked.meta,
-        )
         log.info("connected %s %s", info.crm.value, info.id)
         return redirect(f"/{lang}/connections/{info.id}")
 

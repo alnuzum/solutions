@@ -9,16 +9,16 @@
 
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
+from heapq import nsmallest
 
-from alnuzum_orders.catalog import Catalog, CatalogItem
-from alnuzum_orders.text import is_spec, norm, plain, sku_key, tokens
+from alnuzum_orders.catalog import SEVERAL, Catalog, CatalogItem
+from alnuzum_orders.text import is_spec, norm, plain, sku_key, tokens, weight
 
 SURE = 0.9
 MARGIN = 0.15
 DOMINANT = 0.7
 WEAK = 0.3
 CANDIDATES = 8
-SPEC_WEIGHT = 2.5
 # whole-unit sales: a pack, a box or a piece is not sold in parts
 WHOLE = frozenset({"шт", "уп", "кор", "компл", "бухта"})
 
@@ -29,54 +29,54 @@ class Scored:
     score: float
 
 
-def _weight(token: str) -> float:
-    return SPEC_WEIGHT if is_spec(token) else 1.0
-
-
-def similarity(query: list[str], item: CatalogItem) -> float:
-    if not query:
-        return 0.0
-    q = set(query)
-    best = 0.0
-    for phrase in item.phrases:
-        p = set(tokens(phrase))
-        if not p:
-            continue
-        common = sum(_weight(t) for t in q & p)
-        total = sum(_weight(t) for t in q) + sum(_weight(t) for t in p)
-        best = max(best, 2 * common / total)
-    # how much of what the customer wrote this product has under any of its names
-    have = item.all_tokens
-    coverage = sum(_weight(t) for t in q if t in have) / sum(_weight(t) for t in q)
-    best = 0.6 * best + 0.4 * coverage
-    # a size or a rating the customer named that this product has under none of its names
-    missing = [t for t in q if is_spec(t) and t not in item.all_tokens]
-    if missing:
-        best *= 0.55 ** min(len(missing), 3)
-    return round(best, 4)
-
-
 def rank(text: str, catalog: Catalog, *, limit: int = CANDIDATES) -> list[Scored]:
-    query = tokens(text)
-    scored = [Scored(item, similarity(query, item)) for item in catalog.items]
-    scored.sort(key=lambda s: (-s.score, s.item.name))
-    return [s for s in scored[:limit] if s.score > 0]
+    index, query = catalog.index, set(tokens(text))
+    if not query:
+        return []
+    whole = sum(map(weight, query))
+    specs = sum(map(is_spec, query))
+    common: dict[int, float] = {}  # a name -> the weight of the query's words it has
+    have: dict[int, float] = {}  # a product -> the same, under any of its names
+    met: dict[int, int] = {}  # a product -> how many of the query's sizes and codes it has
+    for word in query:
+        w, spec, last = weight(word), is_spec(word), -1
+        for name in index.words.get(word, ()):
+            common[name] = common.get(name, 0.0) + w
+            if (n := index.owner[name]) != last:
+                last = n
+                have[n] = have.get(n, 0.0) + w
+                if spec:
+                    met[n] = met.get(n, 0) + 1
+    best: dict[int, float] = {}
+    for name, w in common.items():
+        n, dice = index.owner[name], 2 * w / (whole + index.full[name])
+        if dice > best.get(n, 0.0):
+            best[n] = dice
+    scored: list[tuple[float, str, int]] = []
+    for n, w in have.items():
+        # how much of what the customer wrote this product has under any of its names
+        score = 0.6 * best[n] + 0.4 * (w / whole)
+        # a size or a rating the customer named that this product has under none of its names
+        if missing := specs - met.get(n, 0):
+            score *= 0.55 ** min(missing, 3)
+        if (score := round(score, 4)) > 0:
+            scored.append((-score, index.items[n].name, n))
+    return [Scored(index.items[n], -minus) for minus, _, n in nsmallest(limit, scored)]
 
 
 def by_article(line_sku: str | None, text: str, catalog: Catalog) -> CatalogItem | None:
-    skus = catalog.by_sku()
-    if line_sku and (hit := skus.get(sku_key(line_sku))):
-        return hit
+    index = catalog.index
+    if line_sku and (hit := index.skus.get(sku_key(line_sku))) is not None:
+        return index.items[hit]
     for raw in norm(text).split():
-        if len(raw) >= 4 and (hit := skus.get(sku_key(raw))):
-            return hit
+        if len(raw) >= 4 and (hit := index.skus.get(sku_key(raw))) is not None:
+            return index.items[hit]
     return None
 
 
 def by_name(text: str, catalog: Catalog) -> CatalogItem | None:
-    want = norm(text)
-    hits = [i for i in catalog.items if any(norm(p) == want for p in i.phrases)]
-    return hits[0] if len(hits) == 1 else None
+    hit = catalog.index.names.get(norm(text), SEVERAL)
+    return None if hit == SEVERAL else catalog.index.items[hit]
 
 
 @dataclass(frozen=True, slots=True)

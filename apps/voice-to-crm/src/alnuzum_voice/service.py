@@ -13,8 +13,8 @@ from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from alnuzum_crm.amocrm import ACCOUNT_LIMIT
-from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
-from alnuzum_orders.catalog import Catalog, CatalogCache, read_catalog
+from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable, CrmValidationError
+from alnuzum_orders.catalog import BUSY, TOO_LARGE, Catalog, CatalogCache, read_catalog
 from alnuzum_orders.demo_catalog import PREFIX
 from alnuzum_orders.model import Gate, ModelError, Usage
 from alnuzum_orders.store import DEMO_OWNER
@@ -80,9 +80,11 @@ class VoiceSettings(BaseSettings):
 
 
 class VoiceError(RuntimeError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, why: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        #: what the CRM answered (``crm_error``)
+        self.why = why
 
 
 @dataclass
@@ -251,7 +253,14 @@ class Voice:
             if not parts:
                 raise VoiceError("e_no_speech" if source == "voice" else "e_empty")
             st = self.connections(app)
-            catalog = await self.catalog(kit, st, info, demo)
+            catalog: Catalog | str
+            try:
+                catalog = await self.catalog(kit, st, info, demo)
+            except CrmValidationError as exc:
+                if exc.code not in (TOO_LARGE, BUSY):
+                    raise
+                log.info("voice run %s goes without a catalog: %s", run_id, exc.code)
+                catalog = exc.code
             async with kit.connectors.adapter(info, await st.secrets(info.id), st) as crm:
                 result = await analyze(
                     phrases=parts,
@@ -276,8 +285,9 @@ class Voice:
             await vs.reject_run(run_id, exc.code)
             raise VoiceError(exc.code) from None
         except CrmError as exc:
-            await vs.reject_run(run_id, "crm:" + crm_error(exc))
-            raise VoiceError("e_crm") from None
+            why = crm_error(exc)
+            await vs.reject_run(run_id, "crm:" + why)
+            raise VoiceError("e_crm", why) from None
         except Exception:  # anything else must not leave the run "reading"; the person gets an answer
             log.exception("voice run %s not read", run_id)
             await vs.reject_run(run_id, "error")

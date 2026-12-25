@@ -15,6 +15,7 @@ from alnuzum_mail.service import sample_bytes, samples
 from alnuzum_mail.store import Limits, MailStore
 from sqlalchemy import text
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.web.security import Sessions
@@ -854,3 +855,49 @@ def test_the_routing_rules_of_a_connection_go_with_a_bitrix24_removal() -> None:
     (ref,) = web.solution.connection_refs
     assert (ref.table, ref.column) == ("mail_rules", "target")
     assert ref.template.format(id=info.id) == target_key(info, demo=False)
+
+
+async def test_without_the_method_of_tasks_one_deal_is_made_and_the_method_is_named(
+    make: Any, engine: Any
+) -> None:
+    """A self-hosted Bitrix24 whose crm module is older than the to-dos."""
+    h: Harness = await make()
+    b = Browser(h.app)
+    run = run_id(await b.send())
+    add_task = h.crm.add_task
+
+    async def old_portal(_deal_id: str, task: Any) -> str:
+        return await bare_portal().add_task("1", task)
+
+    h.crm.add_task = old_portal  # type: ignore[method-assign]
+    assert await b.write(run, cls="new", company="1") == "failed"
+    assert await rows(engine, "SELECT status, error FROM mail_runs") == [
+        ("failed", "lacks:crm.activity.todo.add")
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    page = (await b.http.get(f"/ru/mail/{run}?n=failed")).text
+    assert 'data-lacks="crm.activity.todo.add"' in page
+    assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
+    assert "lacks:" not in page and "CrmUnsupported" not in page
+    h.crm.add_task = add_task  # type: ignore[method-assign]
+    assert await b.write(run) == "written"
+    assert kinds(h) == ["link", "deal", "note", "task"]
+    assert "data-lacks" not in (await b.http.get(f"/ru/mail/{run}")).text
+
+
+async def test_a_letter_unbound_for_want_of_a_method_says_which_module_to_update(make: Any) -> None:
+    h: Harness = await make()
+    find_companies = h.crm.find_companies
+
+    async def old_portal(**_: Any) -> Any:
+        return await bare_portal().find_companies(inn="7707083893")
+
+    h.crm.find_companies = old_portal  # type: ignore[method-assign]
+    b = Browser(h.app)
+    run = run_id(await b.send())
+    page = (await b.http.get(f"/ru/mail/{run}")).text
+    assert "Заглянуть в CRM не удалось" in page and 'data-lacks="batch"' in page
+    assert "Обновите на портале платформу" in page
+    h.crm.find_companies = find_companies  # type: ignore[method-assign]
+    await b.act(run, "look")
+    assert "data-lacks" not in (await b.http.get(f"/ru/mail/{run}")).text

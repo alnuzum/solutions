@@ -34,7 +34,7 @@ from alnuzum_crm.odoo import Odoo
 from alnuzum_crm.types import CrmKind
 from alnuzum_crm.zoho import ZohoCRM
 from alnuzum_orders import intake
-from alnuzum_orders.catalog import Catalog, CatalogCache, read_catalog
+from alnuzum_orders.catalog import BUSY, TOO_LARGE, Catalog, CatalogCache, read_catalog
 from alnuzum_orders.demo_catalog import PREFIX
 from alnuzum_orders.engine import Result, apply_choices, clean_customer, plan, priced, run
 from alnuzum_orders.i18n import texts
@@ -533,9 +533,9 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
         except RunsExceeded:
             return await start(request, lang, status=429, error="e_quota_runs", target=target)
 
-        async def refuse(status: int, error: str) -> HTMLResponse:
+        async def refuse(status: int, error: str, why: str | None = None) -> HTMLResponse:
             await ost.reject_run(run_id, error)
-            return await start(request, lang, status=status, error=error, target=target)
+            return await start(request, lang, status=status, error=error, why=why, target=target)
 
         # anything else (a bug, a lost database) must not leave the run "reading"
         try:
@@ -553,8 +553,11 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
             try:
                 catalog = await orders.catalog(kit, request, info, demo)
             except CrmError as exc:
-                log.info("catalog of %s not read: %s", info.id, _crm_error(exc))
-                return await refuse(502, "e_catalog")
+                why = _crm_error(exc)
+                log.info("catalog of %s not read: %s", info.id, why)
+                if why in (TOO_LARGE, BUSY):
+                    return await refuse(409 if why == TOO_LARGE else 503, "e_" + why)
+                return await refuse(502, "e_catalog", why)
             if not catalog.items:
                 return await refuse(409, "e_catalog_empty")
             try:

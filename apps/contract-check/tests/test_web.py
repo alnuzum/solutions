@@ -18,6 +18,7 @@ from alnuzum_contracts.engine import crm_text
 from alnuzum_contracts.service import DEMO, ContractSettings, sample_bytes
 from alnuzum_contracts.store import ContractStore, Limits, Seal
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind, DealHit
 from alnuzum_platform.crypto import Keyring
 from alnuzum_platform.web.security import Sessions
@@ -805,3 +806,31 @@ async def test_a_test_account_over_its_records_limit_says_the_demo_is_unavailabl
     assert await rows(engine, "SELECT count(*) FROM crm_writes") == [(1,)]
     page = await b.http.get(f"/ru/contracts/{run}?n=down")
     assert "Демо этой CRM временно недоступно" in page.text
+
+
+async def test_without_the_method_of_tasks_the_note_stays_and_the_method_is_named(
+    make: Any, engine: Any
+) -> None:
+    """A self-hosted Bitrix24 whose crm module is older than the to-dos."""
+    h: Harness = await make()
+    b = Browser(h.app)
+    run = run_id(await b.compare())
+    add_task = h.crm.add_task
+
+    async def old_portal(deal_id: str, task: Any) -> str:
+        return await bare_portal().add_task(deal_id, task)
+
+    h.crm.add_task = old_portal  # type: ignore[method-assign]
+    assert await written(b, run) == "failed"
+    assert await rows(engine, "SELECT status, error, steps FROM contract_runs") == [
+        ("failed", "lacks:crm.activity.todo.add", ["note"])
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [(False, "lacks:crm.activity.todo.add")]
+    page = (await b.http.get(f"/ru/contracts/{run}?n=failed")).text
+    assert 'data-lacks="crm.activity.todo.add"' in page
+    assert "Обновите на портале платформу и модуль CRM" in page and "нет метода crm.activity.todo.add" in page
+    assert "lacks:" not in page and "CrmUnsupported" not in page
+    h.crm.add_task = add_task  # type: ignore[method-assign]
+    assert (await b.act(run, "write")).headers["location"].endswith("?n=written")
+    assert [k for k, _, _ in h.crm.writes] == ["note", "task"]
+    assert "data-lacks" not in (await b.http.get(f"/ru/contracts/{run}")).text

@@ -1,6 +1,5 @@
 """Probes of the narrow review (I1-I5, M1, M4): each was red before its fix."""
 
-import asyncio
 import json
 import socket
 from datetime import UTC, datetime
@@ -61,7 +60,6 @@ def query(request: httpx.Request) -> dict[str, list[str]]:
 
 
 def _dns(monkeypatch: pytest.MonkeyPatch, ips: list[str]) -> None:
-    loop = asyncio.get_running_loop()
 
     async def fake(host: Any, port: Any, *a: Any, **kw: Any) -> list[Any]:
         return [
@@ -69,7 +67,7 @@ def _dns(monkeypatch: pytest.MonkeyPatch, ips: list[str]) -> None:
             for ip in ips
         ]
 
-    monkeypatch.setattr(loop, "getaddrinfo", fake)
+    monkeypatch.setattr(netguard, "look_up", fake)
 
 
 class FakeInner:

@@ -172,8 +172,13 @@ def _token_form(token: str) -> str:
 
 def tokens(value: str) -> list[str]:
     """Comparable tokens: sizes and codes whole, Russian words cut to a stem."""
+    return words_of(norm(value))
+
+
+def words_of(normal: str) -> list[str]:
+    """``tokens`` of a text that went through ``norm`` already."""
     out: list[str] = []
-    for raw in _TOKEN.findall(norm(value)):
+    for raw in _TOKEN.findall(normal):
         if raw in STOP:
             continue
         out.append(_token_form(raw))
@@ -187,6 +192,14 @@ def tokens(value: str) -> list[str]:
 
 def is_spec(token: str) -> bool:
     return any(ch.isdigit() for ch in token)
+
+
+#: what a size or a code says about a product, next to a word
+SPEC_WEIGHT = 2.5
+
+
+def weight(token: str) -> float:
+    return SPEC_WEIGHT if is_spec(token) else 1.0
 
 
 def sku_key(value: str | None) -> str:

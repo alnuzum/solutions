@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import wave
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from importlib import resources
@@ -26,6 +27,7 @@ from alnuzum_voice.store import chat_owner
 from alnuzum_voice.telegram import Bot
 from sqlalchemy import text
 
+from alnuzum_crm.testing import bare_portal
 from alnuzum_crm.types import CrmKind, DealHit, DealStatus
 
 from .conftest import (
@@ -580,6 +582,47 @@ def _two_products_stage_task() -> dict[str, Any]:
     )
 
 
+async def test_the_catalog_is_searched_outside_the_event_loop(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from alnuzum_voice import engine as voice_engine
+
+    where: list[threading.Thread] = []
+    real = voice_engine.decide
+
+    def seen(*a: Any) -> Any:
+        where.append(threading.current_thread())
+        return real(*a)
+
+    monkeypatch.setattr(voice_engine, "decide", seen)
+    h: Harness = await make(_two_products_stage_task())
+    await _pick_demo(h, 562)
+    await h.update(message(562, 1, text="По Ромашке 20 автоматов C16 и 50 метров NYM."))
+    assert AV16 in h.tg.texts()[-1] and NYM in h.tg.texts()[-1]
+    assert len(where) == 2 and threading.main_thread() not in where
+
+
+async def test_a_note_goes_without_a_catalog_that_is_too_large(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the products are left out, and the person reads why; a note that names none reads as always."""
+    from alnuzum_orders import catalog
+
+    monkeypatch.setattr(catalog, "MAX_WEIGHT", 10_000)  # the demo catalog takes more
+    h: Harness = await make(_two_products_stage_task(), intent(stage={"id": "1:20", "phrases": [1]}))
+    await _pick_demo(h, 563)
+    await h.update(
+        message(563, 1, text="По Ромашке на переговоры, 20 автоматов C16, 50 метров NYM, позвонить.")
+    )
+    plan = h.tg.texts()[-1]
+    assert "Переговоры" in plan and plan.count("каталог CRM слишком большой") == 1
+    await h.update(callback(563, 2, next(d for _, d in h.tg.buttons() if d.startswith("w:"))))
+    assert [k for k, _ in h.crm.writes] == ["update", "task", "note"]
+    await h.update(message(563, 3, text="По сделке Ромашка переведи на переговоры."))
+    plan = h.tg.texts()[-1]
+    assert "Переговоры" in plan and "каталог" not in plan
+
+
 async def test_a_retry_after_a_partial_write_writes_each_step_once(make: Any, engine: Any) -> None:
     from alnuzum_crm.errors import CrmRateLimited
 
@@ -1080,3 +1123,67 @@ async def test_a_closed_deal_of_another_company_is_not_dropped_for_an_open_one()
         found = await find_candidates(Found(deals), queries, demo=False)  # type: ignore[arg-type]
         assert {c["id"] for c in found} == {d.id for d in deals}
         assert pick(found, queries) is None
+
+
+# --- a self-hosted portal without a method ---
+
+
+async def test_without_the_method_of_product_rows_the_lines_are_named_as_missing(
+    make: Any, engine: Any
+) -> None:
+    h: Harness = await make(_two_products_stage_task())
+    await _pick_demo(h, 611)
+    await h.update(
+        message(611, 1, text="По Ромашке на переговоры, 20 автоматов C16 и 50 метров NYM, позвонить.")
+    )
+    button = next(d for _, d in h.tg.buttons() if d.startswith("w:"))
+    lines = h.crm.add_lines
+
+    async def second_line_meets_an_old_portal(deal_id: str, got: Any) -> None:
+        if got[0].name == NYM:
+            got = tuple(replace(x, product_id="7") for x in got)
+            await bare_portal().add_lines(deal_id, got)
+        await lines(deal_id, got)
+
+    h.crm.add_lines = second_line_meets_an_old_portal  # type: ignore[method-assign]
+    await h.update(callback(611, 2, button))
+    assert await rows(engine, "SELECT steps, status, error FROM voice_runs") == [
+        (["line:0"], "failed", "lacks:crm.item.productrow.add")
+    ]
+    assert await rows(engine, "SELECT ok, error FROM crm_writes") == [
+        (False, "lacks:crm.item.productrow.add")
+    ]
+    said = h.tg.texts()[-1]
+    assert "Записано шагов: 1 из 5" in said and "нет метода crm.item.productrow.add" in said
+    assert "Обновите на портале платформу и модуль CRM" in said
+    h.crm.add_lines = lines  # type: ignore[method-assign]
+    await h.update(callback(611, 3, button))  # the portal is updated
+    assert "Записано" in h.tg.texts()[-1]
+    written = [v[1][0].name for k, v in h.crm.writes if k == "lines"]
+    assert written == [AV16, NYM]
+
+
+async def test_the_voice_pages_say_which_module_of_the_portal_to_update(make: Any, engine: Any) -> None:
+    h: Harness = await make(*[intent(stage={"id": "1:20", "phrases": [1]})] * 2)
+    find = h.crm.find_deals
+
+    async def old_portal(*_a: Any, **_k: Any) -> Any:
+        return await bare_portal().stages()
+
+    async with h.client() as c:
+        token = csrf_of((await c.get("/en/voice")).text)
+        form = {"csrf": token, "target": "demo:bitrix24", "text": "По сделке Ромашка переведи на переговоры."}
+        h.crm.find_deals = old_portal  # type: ignore[method-assign]
+        unread = await c.post("/en/voice", data=form)
+        assert unread.status_code == 422 and 'data-lacks="crm.status.list"' in unread.text
+        assert "Update the platform and the CRM module on the portal" in unread.text
+        h.crm.find_deals = find  # type: ignore[method-assign]
+        run = (await c.post("/en/voice", data=form)).headers["location"]
+        h.crm.update_deal = old_portal  # type: ignore[method-assign]
+        failed = await c.post(run, data={"csrf": token, "action": "write"})
+        page = (await c.get(failed.headers["location"])).text
+        assert "no method crm.status.list" in page and "lacks:" not in page
+    assert await rows(engine, "SELECT status, error FROM voice_runs ORDER BY created_at") == [
+        ("rejected", "crm:lacks:crm.status.list"),
+        ("failed", "lacks:crm.status.list"),
+    ]

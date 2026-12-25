@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "lacks.html" import lacks %}
 {% block title %}{{ t.o_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/orders/orders.css"><link rel="stylesheet" href="/orders/link.css">{% endblock %}
 {% macro num(v) %}{{ ("%.3f"|format(v|float)).rstrip("0").rstrip(".") }}{% endmacro %}
@@ -15,6 +16,7 @@
 {% if r.catalog.warning and t.get(r.catalog.warning) %}<p class="err" role="status"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>{{ t[r.catalog.warning] }}</p>{% endif %}
 {% if demo_full %}<p class="err" role="status"><svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>{{ t['n_' ~ demo_full].format(crm=crm_name) }}{% if demo_others %} {{ t.n_full_try }} {% for k in demo_others %}{{ t['crm_' ~ k] }}{% if not loop.last %}, {% endif %}{% endfor %}. <a href="/{{ lang }}/orders">{{ t.n_full_again }}</a>{% endif %}</p>
 {% elif notice and t.get('n_' ~ notice) %}<p class="err{% if notice in ('written', 'saved') %} good{% endif %}" role="status"><svg class="ic" aria-hidden="true"><use href="#{{ 'i-check' if notice in ('written', 'saved') else 'i-warn' }}"/></svg>{{ t['n_' ~ notice] }}</p>{% endif %}
+{% if run.status == 'failed' %}{{ lacks(t, run.error) }}{% endif %}
 
 {% if run.status == 'written' and run.readback %}
 <section class="card done">

@@ -82,8 +82,10 @@ _T: dict[str, tuple[str, str]] = {
         "product stock. The address holds a key: we keep it encrypted and never show it again.",
     ),
     "bitrix24_hint": (
-        "Вебхуки работают на платных тарифах Битрикс24 с подпиской «Маркетплейс».",
-        "Webhooks work on paid Bitrix24 plans with the Market subscription.",
+        "Облачному Битрикс24 нужен платный тариф с подпиской «Маркетплейс». Коробочный подойдёт, если он "
+        "доступен из интернета по https:// (порт 443) с действительным сертификатом.",
+        "A cloud Bitrix24 needs a paid plan with the Market subscription. A self-hosted one will do if it is "
+        "reachable from the internet over https:// (port 443) with a valid certificate.",
     ),
     "webhook": ("Адрес вебхука", "Webhook address"),
     "odoo_text": (
@@ -122,6 +124,30 @@ _T: dict[str, tuple[str, str]] = {
     "w_ok": ("тестовая сделка № {id}", "test deal #{id}"),
     "w_fail": ("не записано: {why}", "not written: {why}"),
     "w_pending": ("пишется…", "writing…"),
+    "w_lacks": ("на портале нет метода {method}", "the portal has no method {method}"),
+    # a Bitrix24 portal without a method: the module it comes with (alnuzum_crm.bitrix24.lacked)
+    "lacks_crm": (
+        "В этом Битрикс24 нет нужной функции модуля CRM. Обновите на портале платформу и модуль CRM "
+        "(администрирование, «Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the CRM module. Update the platform and the CRM module on the "
+        "portal (the platform update in its administrative section), then try again.",
+    ),
+    "lacks_catalog": (
+        "В этом Битрикс24 нет нужной функции модуля «Торговый каталог». Обновите на портале платформу и "
+        "этот модуль (администрирование, «Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the Trade catalog module. Update the platform and this module on "
+        "the portal (the platform update in its administrative section), then try again.",
+    ),
+    "lacks_rest": (
+        "В этом Битрикс24 нет нужной функции REST API. Обновите на портале платформу (администрирование, "
+        "«Marketplace → Обновление платформы»), потом повторите.",
+        "This Bitrix24 lacks a function of the REST API. Update the platform of the portal (the platform "
+        "update in its administrative section), then try again.",
+    ),
+    "lacks_method": (
+        "Администратору портала: нет метода {method}",
+        "For the administrator of the portal: no method {method}",
+    ),
     "disconnect": ("Отключить", "Disconnect"),
     "disconnect_text": (
         "Ключи будут стёрты у нас. Саму интеграцию в CRM можно удалить там: {where}.",
@@ -190,8 +216,11 @@ _T: dict[str, tuple[str, str]] = {
     ),
     "e_fill": ("Заполните все поля.", "Fill in every field."),
     "e_webhook": (
-        "Это не адрес входящего вебхука облачного Битрикс24.",
-        "This is not an inbound webhook address of a cloud Bitrix24.",
+        "Это не адрес входящего вебхука Битрикс24. Он выглядит так: https://портал/rest/1/ключ/. Нужны "
+        "https:// и публичное имя портала: http://, другой порт, IP-адрес и имя внутри сети не подойдут.",
+        "This is not an inbound webhook address of Bitrix24. It looks like https://portal/rest/1/key/. It "
+        "needs https:// and the public name of the portal: http://, another port, an IP address or a name "
+        "inside a network will not do.",
     ),
     "e_webhook_refused": (
         "Битрикс24 не принял вебхук: проверьте адрес и права «CRM (crm)».",
@@ -216,6 +245,42 @@ _T: dict[str, tuple[str, str]] = {
     "e_b24_open": (
         "Откройте приложение из меню своего Битрикс24: портал не подтвердил этот вход.",
         "Open the application from the menu of your Bitrix24: the portal did not confirm this visit.",
+    ),
+    "e_b24_closed": (
+        "Портал не отвечает из интернета. Коробочный Битрикс24 должен открываться снаружи по https:// на "
+        "порту 443, без перенаправления на другой адрес; адрес внутри сети не подойдёт.",
+        "The portal does not answer from the internet. A self-hosted Bitrix24 must open from outside "
+        "over https:// on port 443, without a redirect to another address; an address inside a network will "
+        "not do.",
+    ),
+    "e_b24_cert": (
+        "Сертификат портала не прошёл проверку: самоподписанный, просроченный или выданный на другое имя не "
+        "подойдёт. Установите сертификат доверенного центра с полной цепочкой и повторите.",
+        "The portal's certificate did not verify: a self-signed or expired one, or one for another name, "
+        "will not do. Install a certificate of a trusted authority with its full chain and try again.",
+    ),
+    "e_b24_address": (
+        "По этому адресу приложение не может работать с порталом. Коробочному Битрикс24 нужны https:// на "
+        "порту 443 и публичное имя: http://, другой порт, IP-адрес и имя внутри сети не подойдут.",
+        "The application cannot work with the portal at this address. A self-hosted Bitrix24 needs https:// "
+        "on port 443 and a public name: http://, another port, an IP address or a name inside a network "
+        "will not do.",
+    ),
+    "e_b24_box": (
+        "Приложение работает только в облачном Битрикс24. Коробочный подключается входящим вебхуком: "
+        "откройте решения в отдельной вкладке браузера и подключите Битрикс24 на главной странице.",
+        "The application works in the cloud Bitrix24 only. A self-hosted one connects by an inbound webhook: "
+        "open the solutions in a browser tab of their own and connect Bitrix24 on the home page.",
+    ),
+    "e_b24_other": (
+        "Портал открыт не по тому адресу, под которым он зарегистрирован. Откройте приложение на {portal}.",
+        "The portal is open at another address than it is registered with. Open the application at {portal}.",
+    ),
+    "e_b24_no_subscription": (
+        "Установка приложения не завершена. Коробочному Битрикс24 нужна действующая подписка «Маркетплейс»: "
+        "проверьте её на портале и установите приложение ещё раз.",
+        "The installation of the application is not finished. A self-hosted Bitrix24 needs an active Market "
+        "subscription: check it on the portal and install the application again.",
     ),
     "e_b24_not_installed": (
         "Установка приложения на этом портале не завершена. Удалите приложение и установите его снова.",

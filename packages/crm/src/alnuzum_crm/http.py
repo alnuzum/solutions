@@ -2,13 +2,19 @@
 
 The core never puts a URL or an exception text into its errors: a Bitrix24 webhook carries its
 secret in the path, and httpx exception texts may quote the URL.
+
+A server its customer runs (a self-hosted Bitrix24, an Odoo) may answer without end, a byte at a time or with
+an archive that unpacks into gigabytes: ``max_bytes`` bounds the unpacked answer and ``total`` the whole
+request, from the connection to the last byte (``timeout`` of httpx is for one read).
 """
 
 import asyncio
 import contextlib
+import ssl
 import time
+import zlib
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -62,7 +68,7 @@ class RetryPolicy:
     statuses: frozenset[int] = field(default_factory=lambda: frozenset({429, 500, 502, 503, 504}))
 
     def delay(self, attempt: int, retry_after: str | None) -> float:
-        if retry_after and retry_after.strip().isdigit():
+        if retry_after and retry_after.isascii() and retry_after.strip().isdigit():
             return min(float(retry_after), self.max_delay)
         return float(min(self.backoff * 2 ** (attempt - 1), self.max_delay))
 
@@ -70,6 +76,73 @@ class RetryPolicy:
 #: told about every request that went out, a repeated one too: when it started, how many milliseconds it took,
 #: and the answer or the class of the network error
 Observer = Callable[[datetime, int, httpx.Response | str], None]
+
+
+#: the largest answer taken from a server its customer runs, unpacked. One emoji makes its whole text four
+#: bytes a character, as text and as the value in it: 4 MiB then take 32 MiB to parse (measured 25.12.2026)
+MAX_ANSWER = 4 * 1024 * 1024
+#: the most "{", "[" and "," in it, counted before it is parsed: each may open an object of its own, and 16
+#: MiB of ``[[],[],…]`` parse into 362 MiB. With both limits reading and parsing the worst shape found takes
+#: 54 MiB; 50 deals with 60 products each, the largest page an adapter asks for, have 99 thousand marks in
+#: 2.2 MB
+MAX_MARKS = 150_000
+#: the most that may stay in memory from one reading of several answers
+MAX_READING = 64 * 1024 * 1024
+#: the code of ``CrmUnavailable`` for an answer over these limits
+ANSWER_TOO_LARGE = "ANSWER_TOO_LARGE"
+#: the code of ``CrmUnavailable`` when the server's certificate does not verify
+BAD_CERTIFICATE = "BAD_CERTIFICATE"
+_ZIPPED = ("gzip", "x-gzip", "deflate")
+# they describe the body as it was sent, not the unpacked one
+_OF_THE_WIRE = (b"content-encoding", b"content-length", b"transfer-encoding")
+
+
+class _Oversize(Exception):
+    pass
+
+
+def _marks(body: bytes) -> int:
+    return body.count(b"{") + body.count(b"[") + body.count(b",")
+
+
+async def _bounded(got: httpx.Response, limit: int) -> httpx.Response:
+    """The answer read whole and unpacked, at most ``limit`` bytes of it, packed or not."""
+    if got.is_stream_consumed:  # in memory already (a mock)
+        if len(got.content) > limit:
+            raise _Oversize
+        return got
+    encoding = got.headers.get("content-encoding", "identity").strip().lower()
+    # httpx asks for gzip and deflate alone: a body under any other name (``utf-8``, ``none``) is not packed
+    # 47: the header says whether it is gzip or zlib. httpx unpacks a piece whole, whatever it unpacks into
+    unzip = zlib.decompressobj(47) if encoding in _ZIPPED else None
+    body, wire = bytearray(), 0
+    async for piece in got.aiter_raw():
+        wire += len(piece)
+        body += piece if unzip is None else unzip.decompress(piece, limit + 1 - len(body))
+        if max(wire, len(body)) > limit:
+            raise _Oversize
+        if unzip is not None and unzip.eof:
+            break
+    headers = [(k, v) for k, v in got.headers.raw if k.lower() not in _OF_THE_WIRE]
+    return httpx.Response(got.status_code, headers=headers, content=bytes(body), request=got.request)
+
+
+def _bad_certificate(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+async def lighter[T](ask: Callable[[list[str]], Awaitable[T]], fields: list[str], heavy: str) -> T:
+    """``ask`` for the fields; for the same without the ``heavy`` one (long texts) when that is too large."""
+    try:
+        return await ask(fields)
+    except CrmUnavailable as exc:
+        if exc.code != ANSWER_TOO_LARGE:
+            raise
+    return await ask([f for f in fields if f != heavy])
 
 
 class HttpCore:
@@ -82,8 +155,13 @@ class HttpCore:
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
         base_url: str = "",
+        max_bytes: int | None = None,
+        total: float | None = None,
     ) -> None:
+        """``max_bytes`` and ``total`` (seconds): for a server its customer runs, see the module."""
         self.crm = crm
+        self.max_bytes = max_bytes
+        self.total = total
         self.limiter = limiter
         self.retry = retry or RetryPolicy()
         self.http = httpx.AsyncClient(
@@ -96,6 +174,22 @@ class HttpCore:
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+    async def _fetch(self, method: str, url: str, **kw: Any) -> httpx.Response:
+        if self.max_bytes is None:
+            return await self.http.request(method, url, **kw)
+        async with self.http.stream(method, url, **kw) as got:
+            resp = await _bounded(got, self.max_bytes)
+        marks = _marks(resp.content)
+        if marks > MAX_MARKS:
+            raise _Oversize
+        # at most how many bytes it takes once parsed: four a character and 200 for each mark, more than any
+        # shape measured
+        resp.extensions["weight"] = 4 * len(resp.content) + 200 * marks
+        return resp
+
+    def too_large(self) -> CrmUnavailable:
+        return CrmUnavailable("no usable answer (AnswerTooLarge)", crm=self.crm, code=ANSWER_TOO_LARGE)
 
     async def send(
         self,
@@ -123,11 +217,25 @@ class HttpCore:
             await self.limiter.acquire()
             at, started = datetime.now(UTC), time.monotonic()
             try:
-                resp = await self.http.request(
-                    method, url, headers=headers, params=params, json=json, content=content, files=files
-                )
-            except httpx.TransportError as exc:
+                async with asyncio.timeout(self.total):
+                    resp = await self._fetch(
+                        method, url, headers=headers, params=params, json=json, content=content, files=files
+                    )
+            except (TimeoutError, _Oversize, zlib.error) as exc:
+                # not repeated: a server that answers so will do it again
+                big = isinstance(exc, _Oversize)
+                late = isinstance(exc, TimeoutError)
+                what = "TotalTimeout" if late else "AnswerTooLarge" if big else "BadEncoding"
+                seen(what)
+                if big:
+                    raise self.too_large() from None
+                raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm) from None
+            except (httpx.TransportError, ssl.SSLError) as exc:  # the second: a broken record of TLS
                 seen(type(exc).__name__)
+                if _bad_certificate(exc):
+                    raise CrmUnavailable(
+                        "the certificate of the server is not valid", crm=self.crm, code=BAD_CERTIFICATE
+                    ) from None
                 if attempt < self.retry.max_retries:
                     attempt += 1
                     await asyncio.sleep(self.retry.delay(attempt, None))

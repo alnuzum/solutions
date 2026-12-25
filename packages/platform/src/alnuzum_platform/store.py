@@ -12,9 +12,9 @@ Secrets of a connection (one JSON object, encrypted as a whole):
 | odoo | ``database``, ``login``, ``api_key`` |
 
 Every address that came from a user is checked before it is stored: the amoCRM/Kommo domain and
-the Zoho hosts against the CRM's own domains, the Bitrix24 webhook against the cloud portals, and
-the Odoo address for https and public IPs (and again on every connect, see ``netguard``), the portal of
-the Bitrix24 application against the cloud portals.
+the Zoho hosts against the CRM's own domains, the Odoo address and a self-hosted Bitrix24 portal (of a
+webhook or of the application) for https, a public name and public IPs. The addresses of Odoo and of every
+Bitrix24 are looked at again on every connect, see ``netguard``.
 
 A connection of the Bitrix24 application has the portal's ``member_id`` as its ``account``: the application's
 removal from the portal erases exactly those, and leaves webhook connections of the same portal (``account``
@@ -39,10 +39,16 @@ from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from alnuzum_crm.bitrix24 import parse_webhook, portal_host
+from alnuzum_crm.bitrix24 import check_portal, parse_webhook, portal_host
 from alnuzum_crm.errors import CrmAuthError
 from alnuzum_crm.netguard import check_public_url
-from alnuzum_crm.oauth import ZOHO_ACCOUNTS_HOSTS, ZOHO_API_HOSTS, normalize_amo_domain, zoho_host
+from alnuzum_crm.oauth import (
+    ZOHO_ACCOUNTS_HOSTS,
+    ZOHO_API_HOSTS,
+    PortalMoved,
+    normalize_amo_domain,
+    zoho_host,
+)
 from alnuzum_crm.tokens import TokenSet
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.crypto import Keyring, SecretError
@@ -271,10 +277,9 @@ async def validate(crm: CrmKind, endpoint: str, secrets: dict[str, str]) -> str:
             raise ValueError("expires_at is an ISO 8601 time") from None
     if crm in (CrmKind.AMOCRM, CrmKind.KOMMO):
         return normalize_amo_domain(endpoint, crm)
-    if app:
-        return portal_host(endpoint)
     if crm is CrmKind.BITRIX24:
-        host, _ = parse_webhook(secrets["webhook_url"])
+        host = portal_host(endpoint) if app else parse_webhook(secrets["webhook_url"])[0]
+        await check_portal(host)
         return host
     if crm is CrmKind.ZOHO:
         zoho_host(secrets["accounts_server"], ZOHO_ACCOUNTS_HOSTS)
@@ -288,6 +293,8 @@ class ConnectionStore:
         self._keyring = keyring
         # one refresh at a time per connection inside this process; least recently used locks are dropped
         self._locks: OrderedDict[uuid.UUID, asyncio.Lock] = OrderedDict()
+        # exchanges of tokens under way and their connections: each is done to its end (``refresh_tokens``)
+        self._exchanges: dict[asyncio.Task[TokenSet], uuid.UUID] = {}
 
     def _seal(self, row: CrmConnection, secrets: dict[str, str]) -> None:
         row.secret = self._keyring.encrypt(json.dumps(secrets).encode(), _aad(row.id, row.crm))
@@ -296,8 +303,10 @@ class ConnectionStore:
             datetime.fromisoformat(secrets["expires_at"]) if "expires_at" in secrets else None
         )
 
-    def _open(self, row: CrmConnection) -> dict[str, str]:
-        if row.status != "active" or row.secret is None:
+    def _open(self, row: CrmConnection, *, waiting: bool = False) -> dict[str, str]:
+        """The keys of a working connection (``waiting``: of one that waits for a reconnect too)."""
+        works = row.status == "active" or (waiting and row.status == "reauth_required")
+        if not works or row.secret is None:
             raise ConnectionDisabled(f"connection {row.id} is {row.status}")
         data: dict[str, str] = json.loads(self._keyring.decrypt(row.secret, _aad(row.id, row.crm)))
         return data
@@ -636,9 +645,36 @@ class ConnectionStore:
                 or (sent is None and not hmac.compare_digest(row.app_token_hash, digest))
             ):
                 return None
-            row.portal, row.app_token_hash, row.installed_at = portal, digest, at
+            await self._moved(session, row, portal)
+            row.app_token_hash, row.installed_at = digest, at
             row.removed_at = None
             return await self._purge_portal(session, member_id, refs, at) if new else 0
+
+    @staticmethod
+    async def _moved(session: AsyncSession, row: Bitrix24Install, portal: str) -> None:
+        """The portal is at this address now. Connections of its earlier address wait for a reconnect: a name
+        the portal has left may be somebody else's, and no live token goes there."""
+        if row.portal == portal:
+            return
+        row.portal = portal
+        await session.execute(
+            update(CrmConnection)
+            .where(
+                CrmConnection.crm == CrmKind.BITRIX24.value,
+                CrmConnection.account == row.member_id,
+                CrmConnection.endpoint != portal,
+                CrmConnection.status == "active",
+            )
+            .values(status="reauth_required", last_error="auth")
+        )
+
+    async def portal_moved(self, member_id: str, portal: str) -> None:
+        """The token server named another address of an installed portal: a portal is its ``member_id``, which
+        stays when the address changes, so the installation goes on at the new one."""
+        async with self._sessions.begin() as session:
+            row = await session.get(Bitrix24Install, member_id, with_for_update=True)
+            if row is not None:
+                await self._moved(session, row, portal)
 
     async def installation(self, member_id: str) -> Installation | None:
         async with self._sessions() as session:
@@ -648,6 +684,19 @@ class ConnectionStore:
             return Installation(
                 row.member_id, row.portal, row.app_token_hash, row.installed_at, row.removed_at
             )
+
+    async def installation_signed(self, app_token: str) -> Installation | None:
+        """The one installation with this application token; None when there are several: the owner of a
+        self-hosted portal chooses the token it installs with."""
+        async with self._sessions() as session:
+            found = await session.execute(
+                select(Bitrix24Install.member_id)
+                .where(Bitrix24Install.app_token_hash == _token_hash(app_token))
+                .limit(2)
+            )
+            members = list(found.scalars())
+        standing = await self.installation(members[0]) if len(members) == 1 else None
+        return standing if standing is not None and standing.signed(app_token) else None
 
     async def installed(self, member_id: str) -> str | None:
         """The portal host of an installation, or None."""
@@ -709,15 +758,15 @@ class ConnectionStore:
         """The portal has no application any more: all that is kept for it goes (the Market's terms: all data
         once the product is no longer used) and the installation is forgotten. ``standing`` and ``before``:
         the installation the portal was asked about and when. If the portal has installed or updated the
-        application since, None and nothing changes; a connection opened since stays for the installation
-        whose event is still on its way.
+        application since, or is at another address by now, None and nothing changes; a connection opened
+        since stays for the installation whose event is still on its way.
 
         Not ``proven``: nobody could ask the portal. The connections go all the same, the installation stays
         and is marked: without it the application would not open in a portal that still has it."""
         async with self._sessions.begin() as session:
             row = await session.get(Bitrix24Install, member_id, with_for_update=True)
-            if (None if row is None else (row.app_token_hash, row.installed_at)) != (
-                None if standing is None else (standing.app_token_hash, standing.at)
+            if (None if row is None else (row.app_token_hash, row.installed_at, row.portal)) != (
+                None if standing is None else (standing.app_token_hash, standing.at, standing.portal)
             ):
                 return None
             if row is not None and proven:
@@ -848,12 +897,20 @@ class ConnectionStore:
                 for w in rows.scalars()
             ]
 
-    async def refresh_tokens(self, conn_id: uuid.UUID, stale_access: str, refresher: Refresher) -> TokenSet:
-        """New tokens after ``stale_access`` was refused or expired; at most one refresh at a time.
+    async def refresh_tokens(
+        self, conn_id: uuid.UUID, stale_access: str | None, refresher: Refresher
+    ) -> TokenSet:
+        """New tokens after ``stale_access`` was refused or expired; at most one refresh at a time. With None
+        the token server is asked whatever the kept tokens are, for a connection waiting for a reconnect too:
+        for its word about the portal.
 
         Refresh tokens of amoCRM are single-use: two workers refreshing at once would leave the
         connection with a dead token. One process waits on a lock, other processes on the row
-        lock; whoever comes second finds tokens newer than the ones it saw and reuses them."""
+        lock; whoever comes second finds tokens newer than the ones it saw and reuses them.
+
+        For the same reason an exchange once begun goes on to the write in a task of its own: a caller out of
+        time or gone is let go, but by then the CRM may have spent the old token and the new one is only
+        here. The lock is held until the exchange is over, whoever still waits for it."""
         lock = self._locks.pop(conn_id, None) or asyncio.Lock()
         self._locks[conn_id] = lock
         while len(self._locks) > LOCKS_KEPT:
@@ -861,31 +918,60 @@ class ConnectionStore:
             if held.locked():
                 break
             del self._locks[oldest]
-        async with lock:
-            async with self._sessions.begin() as session:
-                row = await self._row(session, conn_id, None, lock=True)
-                secrets = self._open(row)
-                current = tokens_of(secrets)
-                if current.access_token != stale_access and not current.expiring():
-                    return current
+        await lock.acquire()  # a caller cancelled up to here has begun nothing
+
+        def over(task: asyncio.Task[TokenSet]) -> None:
+            lock.release()
+            self._exchanges.pop(task, None)
+            if not task.cancelled():
+                task.exception()  # taken here: there may be nobody left to raise it to
+
+        task = asyncio.create_task(self._exchange(conn_id, stale_access, refresher))
+        self._exchanges[task] = conn_id
+        task.add_done_callback(over)
+        return await asyncio.shield(task)
+
+    async def _exchange(self, conn_id: uuid.UUID, stale_access: str | None, refresher: Refresher) -> TokenSet:
+        moved: PortalMoved | None = None
+        async with self._sessions.begin() as session:
+            row = await self._row(session, conn_id, None, lock=True)
+            secrets = self._open(row, waiting=stale_access is None)
+            current = tokens_of(secrets)
+            if stale_access not in (None, current.access_token) and not current.expiring():
+                return current
+            try:
                 try:
                     fresh = await refresher(current)
-                except CrmAuthError as exc:
-                    refused = exc
-                else:
-                    secrets.update(
-                        access_token=fresh.access_token,
-                        refresh_token=fresh.refresh_token,
-                        expires_at=fresh.expires_at.isoformat(),
-                    )
-                    self._seal(row, secrets)
-                    row.token_version += 1
+                except PortalMoved as exc:  # no caller goes on at the old address, the new key is kept
+                    moved, fresh = exc, exc.tokens
+                    row.status, row.last_error = "reauth_required", "auth"
+            except CrmAuthError as exc:
+                refused = exc
+            else:
+                secrets.update(
+                    access_token=fresh.access_token,
+                    refresh_token=fresh.refresh_token,
+                    expires_at=fresh.expires_at.isoformat(),
+                )
+                self._seal(row, secrets)
+                row.token_version += 1
+                if moved is None:
                     return fresh
-            # the CRM refused the refresh token: the user has to authorise again
-            async with self._sessions.begin() as session:
-                row = await self._row(session, conn_id, None, lock=True)
-                row.status = "reauth_required"
-            raise refused
+        if moved is not None:
+            if moved.portal is not None:  # after the row is let go: the move takes the locks in its own order
+                await self.portal_moved(moved.member_id, moved.portal)
+            raise moved
+        # the CRM refused the refresh token: the user has to authorise again
+        async with self._sessions.begin() as session:
+            row = await self._row(session, conn_id, None, lock=True)
+            row.status = "reauth_required"
+        raise refused
+
+    async def exchanges_over(self, seconds: float, conn_id: uuid.UUID | None = None) -> bool:
+        """Wait for the exchange of a connection's tokens (of all connections) that is under way, if any, so
+        long at most; whether none is left. Its caller may be gone, its database connection is not."""
+        tasks = [task for task, key in self._exchanges.items() if conn_id in (None, key)]
+        return not tasks or not (await asyncio.wait(tasks, timeout=seconds))[1]
 
     async def rotate_keys(self, sealed: Iterable[SealedColumn] = ()) -> "Rotation":
         """Re-encrypt everything that is not under the primary key: the CRM secrets, the OAuth windows and

@@ -152,11 +152,14 @@ class RateLimiter:
         return True
 
 
-def content_security_policy(frame: str | None = None, scripts: tuple[str, ...] = ()) -> str:
+def content_security_policy(
+    frame: str | None = None, scripts: tuple[str, ...] = (), refused_in: str | None = None
+) -> str:
     """No script at all: every page works with plain links and forms. ``frame``: the one portal that may
     show the page in its frame (the session's portal); nobody else may. ``scripts``: the sources of the one
-    page that needs a script (the Bitrix24 installation step, which must call the portal's own library)."""
-    ancestors = f"https://{frame}" if frame else "'none'"
+    page that needs a script (the Bitrix24 installation step, which must call the portal's own library).
+    ``refused_in``: the origin of a portal that gets nothing but the page saying why."""
+    ancestors = f"https://{frame}" if frame else refused_in or "'none'"
     return "; ".join(
         (
             "default-src 'none'",
@@ -206,6 +209,7 @@ def make_middleware(
         request.state.frame = None
         request.state.issue_frame = None
         request.state.scripts = ()
+        request.state.refused_in = None
         request.state.indexed = False  # a page search engines may keep says so itself (``seo``)
         framed = False
         if sessions is not None:
@@ -226,14 +230,14 @@ def make_middleware(
             sessions.set_frame_cookie(response, request.state.sid, str(request.state.frame))
         elif sessions is not None and request.state.sid and (request.state.issue_cookie or is_page):
             sessions.set_cookie(response, request.state.sid)
-        if request.state.frame:
+        if request.state.frame or request.state.refused_in:
             response.headers["Content-Security-Policy"] = content_security_policy(
-                request.state.frame, request.state.scripts
+                request.state.frame, request.state.scripts, request.state.refused_in
             )
         if not request.state.indexed and not path.startswith("/static/"):
             response.headers["X-Robots-Tag"] = "noindex"
         for name, value in SECURITY_HEADERS.items():
-            if name == "X-Frame-Options" and request.state.frame:
+            if name == "X-Frame-Options" and (request.state.frame or request.state.refused_in):
                 continue  # frame-ancestors names the portal; X-Frame-Options cannot name one
             response.headers.setdefault(name, value)
         if response.headers.get("content-type", "").startswith("text/html"):

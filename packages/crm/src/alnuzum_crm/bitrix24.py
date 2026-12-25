@@ -1,4 +1,5 @@
-"""Bitrix24 (cloud) through an inbound webhook or the OAuth tokens of our Market application.
+"""Bitrix24, in the cloud or self-hosted, through an inbound webhook or the OAuth tokens of our Market
+application. A self-hosted portal is reached at its public name over https on port 443, like a cloud one.
 
 What differs from other CRMs, checked live:
 - the INN lives in a requisite (``crm.requisite``, preset "Organisation") of the company; in Kazakhstan the
@@ -31,16 +32,23 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 
 from alnuzum_crm.base import (
     CRM,
+    DESCRIPTION_LIMIT,
+    TEXT_LIMIT,
+    answers_checked,
+    article,
     at_most_one,
     aware,
+    bad_answer,
     catalog_lines,
+    counted,
+    cut,
     dec,
     digits,
     hits_in_order,
@@ -49,6 +57,7 @@ from alnuzum_crm.base import (
     lookup_keys,
     positive,
     record_id,
+    ref,
     require_one,
     same_name,
     search_text,
@@ -63,7 +72,16 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import (
+    ANSWER_TOO_LARGE,
+    MAX_ANSWER,
+    MAX_READING,
+    HttpCore,
+    RetryPolicy,
+    lighter,
+    shared_limiter,
+)
+from alnuzum_crm.netguard import BlockedAddress, guarded_transport, resolve_public
 from alnuzum_crm.tokens import TokenSource
 from alnuzum_crm.types import (
     AccountInfo,
@@ -90,7 +108,7 @@ from alnuzum_crm.types import (
     User,
 )
 
-#: cloud portals only: the webhook host is where the server sends requests
+#: the zones of cloud portals; a name anywhere else is a self-hosted one
 CLOUD_SUFFIXES = (
     ".bitrix24.ru",
     ".bitrix24.by",
@@ -113,8 +131,18 @@ CLOUD_SUFFIXES = (
     ".bitrix24.com.tr",
     ".bitrix24.uz",
 )
-_PORTAL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-_PATH = re.compile(r"^/rest/(\d{1,10})/([A-Za-z0-9]{8,64})/?$")
+_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+#: the last label is a word: no way of writing an IP address (``127.1``, ``0x7f.1``) ends so
+_ZONE = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9]")
+#: zones that never lead to a public server: reserved ones (RFC 2606, 6761, 6762, 7686, 8375) and the
+#: usual names of a company's own network
+INTERNAL_ZONES = frozenset(
+    {"localhost", "local", "internal", "intranet", "private", "corp", "home", "lan", "localdomain", "domain",
+     "workgroup", "arpa", "test", "example", "invalid", "onion", "alt"}
+)  # fmt: skip
+#: the longest name taken: it is a connection's label too
+HOST_LIMIT = 200
+_PATH = re.compile(r"/rest/(\d{1,10})/([A-Za-z0-9]{8,64})/?")
 AUTH_CODES = frozenset(
     {"INVALID_CREDENTIALS", "NO_AUTH_FOUND", "invalid_token", "expired_token", "WRONG_AUTH_TYPE"}
 )
@@ -145,50 +173,131 @@ class RestRequest:
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}|[0-9]{1,5}")
 
 
+#: the code of an error about a method the portal does not have: this and the name we called it by, never a
+#: word of the portal. A self-hosted portal gets a method with an update of the module it belongs to
+#: (settings/cloud-and-on-premise/on-premise/versions.md)
+LACKS = "lacks:"
+_LACKS = re.compile(LACKS + r"([a-z0-9_.]{1,60})")
+
+
+class Lacked(NamedTuple):
+    method: str
+    #: crm, catalog or rest (the platform itself)
+    module: str
+
+
+def lacked(code: str | None) -> Lacked | None:
+    """The method a portal does not have and its module, by the code of an error; None for another code."""
+    found = _LACKS.fullmatch(code or "")
+    if found is None:
+        return None
+    module = found[1].partition(".")[0]
+    return Lacked(found[1], module if module in ("crm", "catalog") else "rest")
+
+
+def _cloud_zone(host: str) -> str | None:
+    return next((z for z in CLOUD_SUFFIXES if host.endswith(z) or host == z[1:]), None)
+
+
+def is_cloud(host: str) -> bool:
+    """Whether a name that passed ``portal_host`` is of a cloud portal: the vendor answers for it. Never a
+    proof of which portal it is: that is its ``member_id``."""
+    return _cloud_zone(host) is not None
+
+
 def portal_host(raw: str) -> str:
-    """The host of a cloud portal ("acme.bitrix24.kz"), lower case; ValueError for anything else. A portal
-    name (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server
-    sends anything to it."""
+    """The host of a portal, lower case, ASCII: a cloud one ("acme.bitrix24.kz") or the public name of a
+    self-hosted one ("b24.acme.com", an IDN as punycode); ValueError for anything else. A portal name
+    (``DOMAIN`` of a request, ``client_endpoint`` of the token server) passes here before the server sends
+    anything to it, and what passes is safe in a header, a cookie or an address: letters, digits, dots and
+    dashes."""
     host = raw.strip().lower().rstrip(".")
-    suffix = next((s for s in CLOUD_SUFFIXES if host.endswith(s)), None)
+    if not host.isascii():
+        if re.search(r"[\s/\\@?#:%\[\]]", host):  # a name alone, not a piece of an address
+            raise ValueError("not a Bitrix24 portal")
+        try:
+            host = httpx.URL(f"https://{host}").raw_host.decode("ascii")
+        except (httpx.InvalidURL, UnicodeError):
+            raise ValueError("not a Bitrix24 portal") from None
+    labels = host.split(".")
     # fullmatch: "$" of a pattern also matches before a final newline
-    if suffix is None or not _PORTAL.fullmatch(host[: -len(suffix)]):
-        raise ValueError("not a Bitrix24 cloud portal")
+    if len(host) > HOST_LIMIT or len(labels) < 2 or not all(_LABEL.fullmatch(x) for x in labels):
+        raise ValueError("not a Bitrix24 portal")
+    zone = _cloud_zone(host)
+    if zone is not None:
+        if len(labels) != zone.count(".") + 1:
+            raise ValueError("not a Bitrix24 cloud portal")
+    elif not _ZONE.fullmatch(labels[-1]) or labels[-1] in INTERNAL_ZONES:
+        raise ValueError("not a public name of a Bitrix24 portal")
     return host
+
+
+async def check_portal(host: str) -> None:
+    """When a portal is saved: a self-hosted name must lead to public addresses only (``BlockedAddress``).
+    A cloud name is the vendor's; it is looked at on every connection like all the rest."""
+    if not is_cloud(host):
+        await resolve_public(host, 443)
+
+
+def endpoint_host(url: str) -> str:
+    """The portal of an https address on the default port (``client_endpoint`` of the token server); any
+    other scheme or port is a ValueError, never read as if it were the right one."""
+    parts = urlsplit(url.strip())
+    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
+        raise ValueError("a Bitrix24 portal has an https address on port 443")
+    return portal_host(parts.hostname or "")
 
 
 def parse_webhook(url: str) -> tuple[str, str]:
     """ "https://portal.bitrix24.ru/rest/1/token/" → (host, base URL without the trailing slash).
 
-    Only https on the default port, a cloud Bitrix24 host and the inbound-webhook path pass."""
+    Only https on the default port, the public name of a portal and the inbound-webhook path pass."""
+    host = endpoint_host(url)
     parts = urlsplit(url.strip())
-    if parts.scheme != "https" or parts.port not in (None, 443) or parts.username or parts.password:
-        raise ValueError("a Bitrix24 webhook is an https address")
     if parts.query or parts.fragment:
         raise ValueError("a Bitrix24 webhook has no query")
-    host = portal_host(parts.hostname or "")
-    m = _PATH.match(parts.path)
+    m = _PATH.fullmatch(parts.path)
     if not m:
         raise ValueError("not an inbound webhook address (/rest/<user>/<token>/)")
     return host, f"https://{host}/rest/{m.group(1)}/{m.group(2)}"
 
 
+def _json(resp: httpx.Response) -> Any:
+    """The JSON of an answer, None for anything else (one nested too deep to read is not JSON either). Parsed
+    once: the journal, the refresh of a token and the call itself all look into it."""
+    if "json" not in resp.extensions:
+        try:
+            resp.extensions["json"] = resp.json()
+        except (ValueError, RecursionError):
+            resp.extensions["json"] = None
+    return resp.extensions["json"]
+
+
+def _said(value: Any) -> str:
+    """A code or a text an answer carries, its beginning: a portal may put anything of any size there."""
+    return value[:500] if isinstance(value, str) else str(value) if isinstance(value, int) else ""
+
+
 def _limit_answer(resp: httpx.Response) -> bool:
-    return resp.status_code in (429, 503) and "QUERY_LIMIT_EXCEEDED" in resp.text
+    return resp.status_code in (429, 503) and b"QUERY_LIMIT_EXCEEDED" in resp.content
 
 
 #: what a portal answers about an application token it no longer takes: refresh once and repeat
 TOKEN_REFUSED = frozenset({"expired_token", "invalid_token", "NO_AUTH_FOUND"})
 
 
-def _token_refused(resp: httpx.Response) -> bool:
+#: the portal sees a token for the first time and could not ask the token server about it: it gives up after
+#: 15 seconds and has run nothing, so the request is sent again (rest/lib/oauth/auth.php, seen live)
+UNCHECKED = "CONNECTION_ERROR"
+#: a 401 that takes no right away: that one, and an application the portal holds back for its load
+NOT_NOW = frozenset({UNCHECKED, "OVERLOAD_LIMIT"})
+
+
+def _refused_as(resp: httpx.Response, codes: Iterable[str]) -> bool:
     if resp.status_code != 401:
         return False
-    try:
-        data = resp.json()
-    except ValueError:
-        return False
-    return isinstance(data, dict) and str(data.get("error", "")) in TOKEN_REFUSED
+    data = _json(resp)
+    return isinstance(data, dict) and _said(data.get("error")) in codes
 
 
 def application_gone(exc: CrmError) -> bool:
@@ -202,13 +311,16 @@ def application_gone(exc: CrmError) -> bool:
     )
 
 
-def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
+def _machine_code(code: str, secrets: Iterable[str]) -> str:
+    """The error code of a portal, or "other" for what is not one: it goes to the log and into an address, and
+    a portal may answer with our own key there."""
+    return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
+
+
+def _error_code(resp: httpx.Response, secrets: Iterable[str]) -> str | None:
     """The error of an answer for the journal: the code alone, never ``error_description`` (it may quote a
     value). Of a ``batch`` that failed in part, the code of its first failed method."""
-    try:
-        data = resp.json()
-    except ValueError:
-        data = None
+    data = _json(resp)
     if not isinstance(data, dict):
         return "no_json"
     found = data.get("error")
@@ -218,10 +330,10 @@ def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
         found = first.get("error", "") if isinstance(first, dict) else first
     if found is None:
         return None if resp.status_code < 400 else "other"
-    code = str(found)
+    code = _said(found)
     if not code:
-        return "empty"
-    return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
+        return "empty" if found == "" else "other"
+    return _machine_code(code, secrets)
 
 
 def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
@@ -231,7 +343,44 @@ def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
 
 
 def _dt(value: Any) -> datetime | None:
-    return datetime.fromisoformat(str(value)) if value else None
+    try:
+        return datetime.fromisoformat(cut(value, 64)) if value else None
+    except ValueError:
+        return None
+
+
+#: the fields of a row that hold the number of a record
+ID_KEYS = frozenset(
+    {"ID", "ENTITY_ID", "COMPANY_ID", "CONTACT_ID", "PRODUCT_ID", "SECTION_ID", "MEASURE", "id", "iblockId",
+     "productIblockId"}
+)  # fmt: skip
+#: how many phones, mails or sites of one record are read
+VALUES_LIMIT = 100
+
+
+def _field(key: str, value: Any) -> Any:
+    if key in ID_KEYS:
+        return ref(value)
+    if key == "XML_ID":
+        return article(value)
+    if isinstance(value, list):  # PHONE, EMAIL, WEB
+        return [{"VALUE": cut(v.get("VALUE"))} for v in value[:VALUES_LIMIT] if isinstance(v, dict)]
+    if isinstance(value, str):
+        return cut(value, DESCRIPTION_LIMIT if key == "DESCRIPTION" else TEXT_LIMIT)
+    return value if isinstance(value, int | float) else None
+
+
+def _items(value: Any) -> list[dict[str, Any]]:
+    """The rows of an answer, the one way they come in: every value a number of a record, a number or a short
+    text. A row whose own id is none is left out."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    rows = (
+        [{k: _field(k, v) for k, v in r.items()} for r in value or [] if isinstance(r, dict)]
+        if isinstance(value, list)
+        else []
+    )
+    return [r for r in rows if all(r[k] is not None for k in ("ID", "id") if k in r)]
 
 
 def _semantic(value: Any) -> DealStatus:
@@ -265,7 +414,7 @@ def php_query(params: dict[str, Any]) -> str:
 def _rows(found: dict[str, Any], key: str) -> list[dict[str, Any]]:
     """The rows one command of a batch gave (an empty answer comes as ``[]`` or not at all)."""
     got = found.get(key)
-    return [r for r in got if isinstance(r, dict)] if isinstance(got, list) else []
+    return _items(got) if isinstance(got, list) else []
 
 
 #: where a requisite keeps a tax number: the INN, and the BIN and the IIN of Kazakhstan (requisites/universal/
@@ -273,13 +422,18 @@ def _rows(found: dict[str, Any], key: str) -> list[dict[str, Any]]:
 TAX_FIELDS = {"inn": "RQ_INN", "bin": "RQ_BIN", "iin": "RQ_IIN"}
 #: the length of RQ_BIN and RQ_IIN (crm/field-length-limits.md); a BIN and an IIN have exactly as many digits
 KZ_DIGITS = 12
+#: rows of one page of a list
+PAGE = 50
+#: pipelines whose stages are read, a request for each
+MAX_PIPELINES = 100
 #: a method inside a batch did not run now and may run later; any other error is a refusal
 BUSY_CODES = frozenset(
     {"INTERNAL_SERVER_ERROR", "ERROR_UNEXPECTED_ANSWER", "OPERATION_TIME_LIMIT", "OVERLOAD_LIMIT"}
 )
 
 
-#: how many times a search of a tax field the portal was too busy for is asked again
+#: how many times a search of a tax field the portal was too busy for is asked again, and a request whose
+#: token it could not check
 BUSY_REPEATS = 2
 
 
@@ -320,17 +474,32 @@ def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str
             late = got if _busy(got) else late
             continue
         known.append(name)
-        ids += [int(r["ENTITY_ID"]) for r in _rows(found, key) if digits(r.get(name)) == number]
+        ids += [
+            int(r["ENTITY_ID"])
+            for r in _rows(found, key)
+            if r.get("ENTITY_ID") and digits(r.get(name)) == number
+        ]
     return ids, known, late
+
+
+def _numbers(value: Any) -> list[int]:
+    return [int(i) for x in value if (i := ref(x))] if isinstance(value, list) else []
+
+
+def _person(row: dict[str, Any]) -> str:
+    return cut(" ".join(x for x in (cut(row.get("NAME")), cut(row.get("LAST_NAME"))) if x))
 
 
 def _tax_numbers(row: dict[str, Any]) -> list[str]:
     return [n for name in TAX_FIELDS.values() if (n := digits(row.get(name)))]
 
 
+#: what one line of a deal takes in memory without its name, rounded up
+LINE_WEIGHT = 1000
 NO_BBCODE = str.maketrans({"[": "［", "]": "］"})  # fullwidth brackets read the same, parse as text
 
 
+@answers_checked
 class Bitrix24(CRM):
     kind: ClassVar[CrmKind] = CrmKind.BITRIX24
     capabilities: ClassVar[frozenset[str]] = frozenset(
@@ -351,12 +520,15 @@ class Bitrix24(CRM):
         transport: httpx.AsyncBaseTransport | None = None,
         on_request: Callable[[RestRequest], None] | None = None,
     ) -> None:
-        """Either an inbound ``webhook_url``, or a cloud ``portal`` host and the ``tokens`` of our
+        """Either an inbound ``webhook_url``, or a ``portal`` host and the ``tokens`` of our
         application installed there. ``on_request`` must return at once: the call waits for it."""
         self._on_request = on_request
         self._tokens: TokenSource | None = None
+        # every key this adapter has sent: the portal knows them and may quote them in an error
+        self._spent: set[str] = set()
         if webhook_url is not None and portal is None and tokens is None:
             self.host, self._base = parse_webhook(webhook_url)
+            self._spent.add(self._base.rsplit("/", 1)[1])
         elif webhook_url is None and portal is not None and tokens is not None:
             self.host = portal_host(portal)
             self._base = f"https://{self.host}/rest"
@@ -372,17 +544,23 @@ class Bitrix24(CRM):
             limiter=shared_limiter(f"bitrix24:{self.host}", rate),
             retry=retry or RetryPolicy(max_retries=4, backoff=1.0),
             timeout=timeout,
-            transport=transport,
+            # every portal, a cloud one too: one rule for wherever a key goes
+            transport=transport or guarded_transport(),
+            max_bytes=MAX_ANSWER,
+            total=4 * timeout,
         )
         self._currency: str | None = None
         self._preset: int | None = None
         self._preset_fields: frozenset[str] | None = None
         self._measures: dict[str, str] | None = None
         self._sections: dict[str, str] | None = None
+        self._sections_unknown = False
         self._catalog_iblock: int | None = None
         # the webhook has no «catalog» scope (or the portal no product catalog): products are read
         # without stock, and the caller can tell the user which right to add
         self.stock_denied = False
+        # ... because the portal has no such methods: a module to update, not a right to add
+        self.stock_lacked = False
 
     def __repr__(self) -> str:
         return f"Bitrix24(host={self.host!r})"
@@ -394,34 +572,47 @@ class Bitrix24(CRM):
 
     async def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """One REST method; the whole answer (``result``, ``total``, ``next``)."""
+        return (await self._weighed(method, params))[0]
+
+    async def _weighed(self, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
+        """``call``, and at most how much memory the answer takes."""
         if not re.fullmatch(r"[a-z0-9_.]+", method):
             raise ValueError("not a REST method name")
         if self._tokens is None:
-            return self._parse(method, await self._post(method, params or {}, self._base.rsplit("/", 1)[1]))
+            resp = await self._post(method, params or {})
+            return self._parse(method, resp), resp.extensions.get("weight", 0)
         token = await self._tokens.token()
         resp = await self._send_with(method, params, token)
-        if _token_refused(resp):
-            # the portal has seen the old token too and may quote it
-            resp = await self._send_with(method, params, await self._tokens.refresh(token), token)
-        return self._parse(method, resp)
+        if _refused_as(resp, TOKEN_REFUSED):
+            resp = await self._send_with(method, params, await self._tokens.refresh(token))
+        return self._parse(method, resp), resp.extensions.get("weight", 0)
 
-    async def _send_with(
-        self, method: str, params: dict[str, Any] | None, token: str, *spent: str
-    ) -> httpx.Response:
+    async def _send_with(self, method: str, params: dict[str, Any] | None, token: str) -> httpx.Response:
         # the token goes in the body: an address may reach a log, a body never does
-        return await self._post(method, {**(params or {}), "auth": token}, token, *spent)
+        self._spent.add(token)
+        body = {**(params or {}), "auth": token}
+        resp = await self._post(method, body)
+        for attempt in range(1, min(self._core.retry.max_retries, BUSY_REPEATS) + 1):
+            if not _refused_as(resp, (UNCHECKED,)):
+                break
+            await asyncio.sleep(self._core.retry.delay(attempt, None))
+            resp = await self._post(method, body)
+        return resp
 
-    async def _post(self, method: str, body: dict[str, Any], *secrets: str) -> httpx.Response:
+    async def _post(self, method: str, body: dict[str, Any]) -> httpx.Response:
         def journal(at: datetime, ms: int, got: httpx.Response | str) -> None:
             if self._on_request is None:
                 return
             status = None if isinstance(got, str) else got.status_code
-            error = got if isinstance(got, str) else _error_code(got, secrets)
+            error = got if isinstance(got, str) else _error_code(got, self._spent)
             self._on_request(RestRequest(at, self.host, method, status, error, ms, _nested(method, body)))
 
-        return await self._core.send(
-            "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
-        )
+        try:
+            return await self._core.send(
+                "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
+            )
+        except BlockedAddress:  # nothing was sent; the same words as for a portal that does not answer
+            raise CrmUnavailable("unreachable", crm=self.kind.value) from None
 
     def _parse(self, method: str, resp: httpx.Response) -> dict[str, Any]:
         crm, status = self.kind.value, resp.status_code
@@ -429,18 +620,21 @@ class Bitrix24(CRM):
             raise CrmError(
                 f"answered a redirect to {method}: check the webhook address", crm=crm, status=status
             )
-        try:
-            data = resp.json()
-        except ValueError:
-            data = None
+        data = _json(resp)
         if not isinstance(data, dict):
             if status >= 500:
                 raise CrmUnavailable(f"answered {status} to {method}", crm=crm, status=status)
             raise CrmError(f"answered {status} without JSON to {method}", crm=crm, status=status)
         if status < 400 and "error" not in data:
             return data
-        code = str(data.get("error", ""))
-        text = f"{method}: {str(data.get('error_description', '')).strip() or code or status}"
+        code = _said(data.get("error"))
+        code = _machine_code(code, self._spent) if code else ""
+        said = _said(data.get("error_description")).strip()
+        for secret in self._spent:
+            said = said.replace(secret, "***")
+        text = f"{method}: {said or code or status}"
+        if code in NOT_NOW:
+            raise CrmUnavailable(text, crm=crm, status=status, code=code)
         # a missing scope comes as 401 too: it is a right to add, not a webhook to replace
         if code in SCOPE_CODES or (status == 403 and code not in AUTH_CODES):
             raise CrmPermissionError(text, crm=crm, status=status, code=code)
@@ -449,7 +643,7 @@ class Bitrix24(CRM):
         if code == "QUERY_LIMIT_EXCEEDED":
             raise CrmRateLimited(text, crm=crm, status=status, code=code)
         if code == "ERROR_METHOD_NOT_FOUND":
-            raise CrmUnsupported(text, crm=crm, status=status, code=code)
+            raise CrmUnsupported(text, crm=crm, status=status, code=LACKS + method)
         if "not found" in text.lower():
             raise CrmNotFound(text, crm=crm, status=status, code=code)
         if status >= 500:
@@ -487,7 +681,7 @@ class Bitrix24(CRM):
         for key, (method, _) in cmds.items():
             error = errors.get(key) if isinstance(errors, dict) else None
             if error:
-                body = error if isinstance(error, dict) else {"error": str(error)}
+                body = error if isinstance(error, dict) else {"error": _said(error)}
                 try:
                     self._parse(method, httpx.Response(400, json=body))
                 except CrmError as exc:
@@ -514,22 +708,54 @@ class Bitrix24(CRM):
             found = {k: got for k, got in found.items() if k not in late} | again
         return found
 
+    def _keep(self, kept: list[int], weight: int) -> None:
+        """Count what one reading of several answers leaves in memory: how many answers there are is the
+        portal's word, so a reading over ``MAX_READING`` is refused."""
+        kept[0] += weight
+        if kept[0] > MAX_READING:
+            raise self._core.too_large()
+
     async def _list(self, method: str, params: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+        """The rows of a list, page by page: ``limit`` of them, as many pages as those take (a portal may name
+        a next page for ever) and no more than one reading may leave in memory."""
         rows: list[dict[str, Any]] = []
         start: Any = 0
-        while start is not None and len(rows) < limit:
-            data = await self.call(method, {**params, "start": start})
+        kept = [0]
+        for _ in range(limit // PAGE + 2):
+            if start is None or len(rows) >= limit:
+                break
+            data, weight = await self._weighed(method, {**params, "start": start})
+            self._keep(kept, weight)
             result = data.get("result")
             if isinstance(result, dict):
                 result = next((v for v in result.values() if isinstance(v, list)), [])
-            rows += [r for r in result or [] if isinstance(r, dict)]
-            start = data.get("next")
+            rows += _items(result)
+            start = ref(data.get("next"))
         return rows[:limit]
 
-    async def _base_currency(self) -> str:
+    async def _base_currency(self) -> str | None:
+        """The portal's own currency; None where it does not say: a guess could price a deal in another."""
         if self._currency is None:
-            self._currency = str(await self._result("crm.currency.base.get") or "")
-        return self._currency
+            try:
+                self._currency = cut(await self._result("crm.currency.base.get"))
+            except CrmUnsupported:
+                self._currency = await self._listed_currency()
+        return self._currency or None
+
+    async def _listed_currency(self) -> str:
+        """The currency the list marks as the base one (crm/currency/crm-currency-list.md)."""
+        try:
+            rows = _items(await self._result("crm.currency.list"))
+        except CrmUnsupported:
+            return ""
+        return next((cut(r.get("CURRENCY")) for r in rows if r.get("BASE") == "Y"), "")
+
+    def _made(self, result: Any) -> str:
+        """The id of a record just made."""
+        made = ref(result)
+        if made is None:
+            raise bad_answer(self.kind.value)
+        return made
 
     # --- companies and contacts ---
 
@@ -547,11 +773,11 @@ class Bitrix24(CRM):
             {"filter": {"TITLE": company.name}, "select": ["ID", "TITLE"], "order": {"ID": "ASC"}},
             5000,
         )
-        ids = sorted(int(r["ID"]) for r in rows if same_name(str(r.get("TITLE", "")), company.name))
+        ids = sorted(int(r["ID"]) for r in rows if same_name(cut(r.get("TITLE")), company.name))
         if ids and company.inn:
             # a name match counts only when the company has no tax number or the same one
             reqs = await self._tax_of(ids, known)
-            other = {int(r["ENTITY_ID"]) for r in reqs if set(_tax_numbers(r)) - {digits(company.inn)}}
+            other = {int(r["ENTITY_ID"] or 0) for r in reqs if set(_tax_numbers(r)) - {digits(company.inn)}}
             ids = [i for i in ids if i not in other]
         return str(ids[0]) if ids else None
 
@@ -580,12 +806,7 @@ class Bitrix24(CRM):
             except CrmError:  # the company is made already: its number must not be lost with it
                 rows = None
             # an object with number keys when fields were deleted from the preset (the method's page)
-            listed = list(rows.values()) if isinstance(rows, dict) else rows
-            self._preset_fields = frozenset(
-                str(r.get("FIELD_NAME", ""))
-                for r in (listed if isinstance(listed, list) else [])
-                if isinstance(r, dict)
-            )
+            self._preset_fields = frozenset(cut(r.get("FIELD_NAME")) for r in _items(rows))
         has = self._preset_fields
         if len(number) == KZ_DIGITS or (len(number) < KZ_DIGITS and "RQ_INN" not in has):
             return next((f for f in ("RQ_BIN", "RQ_IIN") if f in has), "RQ_INN")
@@ -596,7 +817,7 @@ class Bitrix24(CRM):
             presets = await self._result(
                 "crm.requisite.preset.list", {"select": ["ID", "ENTITY_TYPE_ID", "XML_ID"]}
             )
-            ids = [int(p["ID"]) for p in presets or []]
+            ids = [int(p["ID"]) for p in _items(presets)]
             self._preset = min(ids) if ids else 0
         return self._preset or None
 
@@ -606,7 +827,7 @@ class Bitrix24(CRM):
             fields["PHONE"] = [{"VALUE": company.phone, "VALUE_TYPE": "WORK"}]
         if company.email:
             fields["EMAIL"] = [{"VALUE": company.email, "VALUE_TYPE": "WORK"}]
-        company_id = str(await self._result("crm.company.add", {"fields": fields}))
+        company_id = self._made(await self._result("crm.company.add", {"fields": fields}))
         preset = await self._org_preset() if company.inn else None
         if company.inn and preset:
             req = {
@@ -667,12 +888,12 @@ class Bitrix24(CRM):
         ids += [
             int(r["ID"])
             for r in _rows(found, "domain")
-            if any(host(str(w.get("VALUE") or "")) == keys.get("domain") for w in r.get("WEB") or [])
+            if any(host(w["VALUE"]) == keys.get("domain") for w in r.get("WEB") or [])
         ]
         for kind in ("email", "phone"):
             dup = found.get(kind)
             if isinstance(dup, dict):
-                ids += [int(x) for x in dup.get("COMPANY", [])]
+                ids += _numbers(dup.get("COMPANY"))
         ids += [int(r["ID"]) for r in _rows(found, "name")]
         wanted = list(dict.fromkeys(ids))[:limit]
         if late is not None and not wanted:
@@ -704,17 +925,17 @@ class Bitrix24(CRM):
             for r in _rows(read, key):
                 for number in _tax_numbers(r):
                     # of several numbers of a company the one asked for: the caller compares it
-                    if number == keys.get("inn") or str(r["ENTITY_ID"]) not in inns:
-                        inns[str(r["ENTITY_ID"])] = number
+                    if r.get("ENTITY_ID") and (number == keys.get("inn") or r["ENTITY_ID"] not in inns):
+                        inns[r["ENTITY_ID"]] = number
 
         def values(row: dict[str, Any], key: str) -> tuple[str, ...]:
-            return tuple(str(v.get("VALUE") or "") for v in row.get(key) or [] if v.get("VALUE"))
+            return tuple(v["VALUE"] for v in row.get(key) or [] if v["VALUE"])
 
-        by_id = {str(r["ID"]): r for r in _rows(read, "rows")}
+        by_id = {r["ID"]: r for r in _rows(read, "rows")}
         return [
             CompanyHit(
                 cid,
-                str(row.get("TITLE") or ""),
+                cut(row.get("TITLE")),
                 inn=inns.get(cid),
                 phones=values(row, "PHONE"),
                 emails=values(row, "EMAIL"),
@@ -726,16 +947,13 @@ class Bitrix24(CRM):
 
     async def users(self) -> list[User]:
         rows = await self._result("user.get", {"FILTER": {"ACTIVE": True}})
-        return [
-            User(str(u["ID"]), " ".join(x for x in (u.get("NAME"), u.get("LAST_NAME")) if x) or str(u["ID"]))
-            for u in rows or []
-        ]
+        return [User(u["ID"], _person(u) or u["ID"]) for u in _items(rows)]
 
     async def _duplicates(self, kind: str, value: str) -> list[int]:
         found = await self._result(
             "crm.duplicate.findbycomm", {"entity_type": "CONTACT", "type": kind, "values": [value]}
         )
-        return [int(x) for x in (found or {}).get("CONTACT", [])] if isinstance(found, dict) else []
+        return _numbers(found.get("CONTACT")) if isinstance(found, dict) else []
 
     async def find_contact(self, contact: ContactIn) -> str | None:
         if contact.email:
@@ -765,30 +983,36 @@ class Bitrix24(CRM):
             fields["PHONE"] = [{"VALUE": contact.phone, "VALUE_TYPE": "WORK"}]
         if company_id:
             fields["COMPANY_ID"] = int(company_id)
-        return str(await self._result("crm.contact.add", {"fields": fields}))
+        return self._made(await self._result("crm.contact.add", {"fields": fields}))
 
     # --- catalog ---
 
     async def _measure_names(self) -> dict[str, str]:
         """Measure id -> symbol."""
         if self._measures is None:
-            rows = await self._result("crm.measure.list") or []
+            try:
+                rows = _items(await self._result("crm.measure.list"))
+            except CrmUnsupported:  # products without units
+                rows = []
             self._measures = {
-                str(m["ID"]): str(m.get("SYMBOL_RUS") or m.get("SYMBOL") or m.get("CODE") or "") for m in rows
+                m["ID"]: cut(m.get("SYMBOL_RUS") or m.get("SYMBOL") or m.get("CODE")) for m in rows
             }
         return self._measures
 
     async def _section_names(self) -> dict[str, str]:
         """Product section id -> name."""
         if self._sections is None:
-            rows = await self._list("crm.productsection.list", {"select": ["ID", "NAME"]}, 500)
-            self._sections = {str(r["ID"]): str(r.get("NAME", "")) for r in rows}
+            try:
+                rows = await self._list("crm.productsection.list", {"select": ["ID", "NAME"]}, 500)
+            except CrmUnsupported:  # products without categories
+                rows, self._sections_unknown = [], True
+            self._sections = {r["ID"]: cut(r.get("NAME")) for r in rows}
         return self._sections
 
     async def _catalog_id(self) -> int:
         if self._catalog_iblock is None:
             data = await self._result("catalog.catalog.list") or {}
-            rows = data.get("catalogs", []) if isinstance(data, dict) else []
+            rows = _items(data.get("catalogs")) if isinstance(data, dict) else []
             main = [r for r in rows if r.get("productIblockId") is None]
             if not main:
                 raise CrmUnsupported("no product catalog in this portal", crm=self.kind.value)
@@ -799,8 +1023,9 @@ class Bitrix24(CRM):
         fields: dict[str, Any] = {
             "NAME": product.name,
             "PRICE": float(product.price),
-            "CURRENCY_ID": await self._base_currency(),
         }
+        if currency := await self._base_currency():
+            fields["CURRENCY_ID"] = currency
         if product.sku:
             fields["XML_ID"] = product.sku
         if product.description:
@@ -813,16 +1038,18 @@ class Bitrix24(CRM):
         if product.category:
             sections = await self._section_names()
             section = next((i for i, n in sections.items() if n == product.category), None)
-            if section is None:
-                section = str(
+            # not made when the portal cannot list them: it could be the second of that name
+            if section is None and not self._sections_unknown:
+                section = self._made(
                     await self._result(
                         "crm.productsection.add",
                         {"fields": {"NAME": product.category, "CATALOG_ID": await self._catalog_id()}},
                     )
                 )
                 sections[section] = product.category
-            fields["SECTION_ID"] = int(section)
-        pid = str(await self._result("crm.product.add", {"fields": fields}))
+            if section is not None:
+                fields["SECTION_ID"] = int(section)
+        pid = self._made(await self._result("crm.product.add", {"fields": fields}))
         if product.stock is not None:
             await self._result(
                 "catalog.product.update", {"id": int(pid), "fields": {"quantity": float(product.stock)}}
@@ -839,8 +1066,8 @@ class Bitrix24(CRM):
                 "filter": {"iblockId": await self._catalog_id(), "id": [int(i) for i in ids]},
             },
         )
-        rows = data.get("products", []) if isinstance(data, dict) else []
-        return {str(r["id"]): Decimal(str(r["quantity"])) for r in rows if r.get("quantity") is not None}
+        rows = _items(data.get("products")) if isinstance(data, dict) else []
+        return {r["id"]: left for r in rows if (left := dec(r.get("quantity"))) is not None}
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -862,47 +1089,52 @@ class Bitrix24(CRM):
         if query:
             params["filter"] = {"%NAME": query}
         start = params["start"]
-        data = await self.call("crm.product.list", params)
-        page = [r for r in data.get("result") or [] if isinstance(r, dict)]
+        data = await lighter(
+            lambda select: self.call("crm.product.list", {**params, "select": select}),
+            params["select"],
+            "DESCRIPTION",
+        )
+        page = _items(data.get("result"))
         rows = page[:limit]
         measures = await self._measure_names() if any(r.get("MEASURE") for r in rows) else {}
         sections = await self._section_names() if any(r.get("SECTION_ID") for r in rows) else {}
         stock: dict[str, Decimal] = {}
         if not self.stock_denied:
             try:
-                stock = await self._stock([str(r["ID"]) for r in rows])
-            except (CrmPermissionError, CrmUnsupported):
+                stock = await self._stock([r["ID"] for r in rows])
+            except (CrmPermissionError, CrmUnsupported) as exc:
                 self.stock_denied = True
+                self.stock_lacked = lacked(exc.code) is not None
         items = tuple(
             Product(
-                id=str(r["ID"]),
-                name=str(r.get("NAME", "")),
+                id=r["ID"],
+                name=cut(r.get("NAME")),
                 # XML_ID is the external code; Bitrix24 fills it with the ID when nothing was given
-                sku=str(r["XML_ID"]) if r.get("XML_ID") and str(r["XML_ID"]) != str(r["ID"]) else None,
+                sku=r.get("XML_ID") if r.get("XML_ID") != r["ID"] else None,
                 price=dec(r.get("PRICE")),
-                currency=r.get("CURRENCY_ID") or None,
-                unit=measures.get(str(r.get("MEASURE") or "")) or None,
-                category=sections.get(str(r.get("SECTION_ID") or "")) or None,
+                currency=cut(r.get("CURRENCY_ID")) or None,
+                unit=measures.get(r.get("MEASURE") or "") or None,
+                category=sections.get(r.get("SECTION_ID") or "") or None,
                 description=r.get("DESCRIPTION") or None,
-                stock=stock.get(str(r["ID"])),
+                stock=stock.get(r["ID"]),
             )
             for r in rows
         )
         # Bitrix24 pages by 50 from any offset: a smaller limit continues right after the last row
         if len(page) > limit:
             return Page(items, str(start + limit))
-        nxt = data.get("next")
-        return Page(items, str(nxt) if nxt is not None else None)
+        return Page(items, ref(data.get("next")))
 
     # --- deals ---
 
     async def create_deal(self, deal: DealIn) -> CreatedDeal:
         fields: dict[str, Any] = {
             "TITLE": deal.title,
-            "CURRENCY_ID": deal.currency or await self._base_currency(),
             "OPPORTUNITY": float(deal.amount),
             "IS_MANUAL_OPPORTUNITY": "Y",
         }
+        if currency := deal.currency or await self._base_currency():
+            fields["CURRENCY_ID"] = currency
         if deal.company_id:
             fields["COMPANY_ID"] = int(deal.company_id)
         if deal.contact_id:
@@ -915,7 +1147,7 @@ class Bitrix24(CRM):
             fields["CATEGORY_ID"] = int(pipeline.group(1)) if pipeline else 0
         if deal.responsible_id:
             fields["ASSIGNED_BY_ID"] = int(record_id(deal.responsible_id, self.kind.value))
-        deal_id = str(await self._result("crm.deal.add", {"fields": fields}))
+        deal_id = self._made(await self._result("crm.deal.add", {"fields": fields}))
         if deal.lines:
             rows = [
                 {
@@ -932,8 +1164,8 @@ class Bitrix24(CRM):
     def _deal(self, row: dict[str, Any], lines: tuple[DealLine, ...] = ()) -> Deal:
         status = _semantic(row.get("STAGE_SEMANTIC_ID"))
         return Deal(
-            id=str(row["ID"]),
-            title=str(row.get("TITLE", "")),
+            id=row["ID"],
+            title=cut(row.get("TITLE")),
             amount=dec(row.get("OPPORTUNITY")),
             currency=row.get("CURRENCY_ID") or None,
             status=status,
@@ -943,19 +1175,21 @@ class Bitrix24(CRM):
             stage_id=row.get("STAGE_ID") or None,
         )
 
-    async def get_deal(self, deal_id: str) -> Deal:
-        row = await self._result("crm.deal.get", {"id": int(deal_id)})
-        rows = await self._result("crm.deal.productrows.get", {"id": int(deal_id)})
-        lines = tuple(
-            DealLine(
-                name=str(r.get("PRODUCT_NAME", "")),
-                quantity=Decimal(str(r.get("QUANTITY", 0))),
-                unit_price=Decimal(str(r.get("PRICE", 0))),
-                product_id=str(r["PRODUCT_ID"]) if int(r.get("PRODUCT_ID") or 0) else None,
-            )
-            for r in rows or []
+    def _line(self, row: dict[str, Any]) -> DealLine:
+        return DealLine(
+            name=cut(row.get("PRODUCT_NAME")),
+            quantity=counted(row.get("QUANTITY", 0), self.kind.value),
+            unit_price=counted(row.get("PRICE", 0), self.kind.value),
+            product_id=row["PRODUCT_ID"] if int(row.get("PRODUCT_ID") or 0) else None,
         )
-        return self._deal(row, lines)
+
+    async def get_deal(self, deal_id: str) -> Deal:
+        found = _items([await self._result("crm.deal.get", {"id": int(deal_id)})])
+        if not found:
+            raise bad_answer(self.kind.value)
+        rows = _items(await self._result("crm.deal.productrows.get", {"id": int(deal_id)}))
+        lines = tuple(self._line(r) for r in rows)
+        return self._deal(found[0], lines)
 
     async def deal_history(
         self, *, company_id: str | None = None, contact_id: str | None = None, limit: int = 200
@@ -986,13 +1220,13 @@ class Bitrix24(CRM):
             "COMMENT": file.name,
             "FILES": [[file.name, base64.b64encode(file.content).decode()]],
         }
-        return str(await self._result("crm.timeline.comment.add", {"fields": fields}))
+        return self._made(await self._result("crm.timeline.comment.add", {"fields": fields}))
 
     async def add_note(self, deal_id: str, text: str) -> str:
         # the timeline renders BBCode: a note quoting a person must not become a link or a picture there
         plain = text.translate(NO_BBCODE)
         fields = {"ENTITY_ID": int(deal_id), "ENTITY_TYPE": "deal", "COMMENT": plain}
-        return str(await self._result("crm.timeline.comment.add", {"fields": fields}))
+        return self._made(await self._result("crm.timeline.comment.add", {"fields": fields}))
 
     async def add_task(self, deal_id: str, task: TaskIn) -> str:
         params: dict[str, Any] = {
@@ -1005,29 +1239,27 @@ class Bitrix24(CRM):
         if task.responsible_id:
             params["responsibleId"] = int(task.responsible_id)
         result = await self._result("crm.activity.todo.add", params)
-        return str(result["id"] if isinstance(result, dict) else result)
+        return self._made(result["id"] if isinstance(result, dict) else result)
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
     async def stages(self) -> list[Stage]:
         try:
             data = await self._result("crm.category.list", {"entityTypeId": 2})
-            categories = [
-                (int(c["id"]), str(c.get("name") or "")) for c in (data or {}).get("categories", [])
-            ]
+            categories = [(int(c["id"]), cut(c.get("name"))) for c in _items((data or {}).get("categories"))]
         except CrmUnsupported:  # a portal without pipelines of deals: the one default pipeline
             categories = [(0, "")]
         out: list[Stage] = []
-        for cat, name in categories or [(0, "")]:
+        kept = [0]
+        for cat, name in categories[:MAX_PIPELINES] or [(0, "")]:
             entity = "DEAL_STAGE" if cat == 0 else f"DEAL_STAGE_{cat}"
-            rows = await self._result(
+            data, weight = await self._weighed(
                 "crm.status.list", {"filter": {"ENTITY_ID": entity}, "order": {"SORT": "ASC"}}
             )
+            self._keep(kept, weight)
             out += [
-                Stage(
-                    str(r["STATUS_ID"]), str(r.get("NAME") or ""), _semantic(r.get("SEMANTICS")), name or None
-                )
-                for r in rows or []
+                Stage(cut(r["STATUS_ID"]), cut(r.get("NAME")), _semantic(r.get("SEMANTICS")), name or None)
+                for r in _items(data.get("result"))
             ]
         return out
 
@@ -1037,7 +1269,7 @@ class Bitrix24(CRM):
         rows = await self._list(
             method, {"filter": {"ID": sorted(ids)}, "select": ["ID", "TITLE", "NAME", "LAST_NAME"]}, 50
         )
-        return {str(r["ID"]): name(r) for r in rows}
+        return {r["ID"]: name(r) for r in rows}
 
     async def find_deals(self, query: str, *, limit: int = 8) -> list[DealHit]:
         text = search_text(query)
@@ -1063,7 +1295,7 @@ class Bitrix24(CRM):
         people: dict[str, None] = {}
         for flt in filters:
             for c in await self._list("crm.contact.list", {"filter": flt, "select": ["ID"]}, 10):
-                people[str(c["ID"])] = None
+                people[c["ID"]] = None
         by_contact = (
             await self._list(
                 "crm.deal.list",
@@ -1076,21 +1308,21 @@ class Bitrix24(CRM):
         rows = by_title + by_company + by_contact
         names = await self._titles(
             "crm.company.list",
-            {str(r["COMPANY_ID"]) for r in rows if int(r.get("COMPANY_ID") or 0)},
-            lambda r: str(r.get("TITLE") or ""),
+            {r["COMPANY_ID"] for r in rows if int(r.get("COMPANY_ID") or 0)},
+            lambda r: cut(r.get("TITLE")),
         )
         persons = await self._titles(
             "crm.contact.list",
-            {str(r["CONTACT_ID"]) for r in rows if int(r.get("CONTACT_ID") or 0)},
-            lambda r: " ".join(x for x in (r.get("NAME"), r.get("LAST_NAME")) if x),
+            {r["CONTACT_ID"] for r in rows if int(r.get("CONTACT_ID") or 0)},
+            _person,
         )
 
         def hit(by: str, r: dict[str, Any]) -> DealHit:
             return DealHit(
-                str(r["ID"]),
-                str(r.get("TITLE") or ""),
-                names.get(str(r.get("COMPANY_ID"))),
-                persons.get(str(r.get("CONTACT_ID"))),
+                r["ID"],
+                cut(r.get("TITLE")),
+                names.get(r.get("COMPANY_ID") or ""),
+                persons.get(r.get("CONTACT_ID") or ""),
                 r.get("STAGE_ID") or None,
                 dec(r.get("OPPORTUNITY")),
                 _semantic(r.get("STAGE_SEMANTIC_ID")),
@@ -1184,41 +1416,47 @@ class Bitrix24(CRM):
         else:
             data = await self.call("crm.deal.list", {**params, "start": int(cursor or 0)})
             result = data.get("result")
-            rows = [r for r in result if isinstance(r, dict)] if isinstance(result, list) else []
-            next_cursor = str(data["next"]) if data.get("next") is not None else None
+            rows = _items(result[:PAGE]) if isinstance(result, list) else []
+            next_cursor = ref(data.get("next"))
         rows = [r for r in rows if in_period(_dt(r.get("CLOSEDATE")), since, until)]
-        products: dict[str, list[dict[str, Any]]] = {}
+        products: dict[str, tuple[DealLine, ...]] = {}
+        kept = [0]
         for i in range(0, len(rows) if lines else 0, 50):
-            cmds = {
-                f"d{r['ID']}": ("crm.deal.productrows.get", {"id": int(r["ID"])}) for r in rows[i : i + 50]
-            }
-            for key, value in (await self._batch(cmds)).items():
-                products[key[1:]] = [x for x in value or [] if isinstance(x, dict)]
+            products |= await self._lines_of([r["ID"] for r in rows[i : i + 50]], kept)
         out: list[Purchase] = []
         for r in rows:
             deal = self._deal(r)
-            got = tuple(
-                DealLine(
-                    name=str(x.get("PRODUCT_NAME", "")),
-                    quantity=Decimal(str(x.get("QUANTITY", 0))),
-                    unit_price=Decimal(str(x.get("PRICE", 0))),
-                    product_id=str(x["PRODUCT_ID"]) if int(x.get("PRODUCT_ID") or 0) else None,
-                )
-                for x in products.get(str(r["ID"]), [])
-            )
             out.append(
                 Purchase(
                     deal_id=deal.id,
-                    title=deal.title,
+                    title=cut(deal.title),
                     closed_at=_dt(r.get("CLOSEDATE")) or datetime.min,
                     amount=deal.amount,
-                    currency=deal.currency,
-                    company_id=str(r["COMPANY_ID"]) if int(r.get("COMPANY_ID") or 0) else None,
-                    contact_id=str(r["CONTACT_ID"]) if int(r.get("CONTACT_ID") or 0) else None,
-                    lines=got,
+                    currency=cut(deal.currency) or None,
+                    company_id=r["COMPANY_ID"] if int(r.get("COMPANY_ID") or 0) else None,
+                    contact_id=r["CONTACT_ID"] if int(r.get("CONTACT_ID") or 0) else None,
+                    lines=products.get(r["ID"], ()),
                 )
             )
         return Page(tuple(out), next_cursor)
+
+    async def _lines_of(self, deals: list[str], kept: list[int]) -> dict[str, tuple[DealLine, ...]]:
+        """The products of up to 50 deals in one request, in two halves when that is too large an answer.
+        ``kept``: at most how much memory the lines of the whole reading take; over ``MAX_READING`` it is an
+        error, since a reader that misses some of the purchases concludes wrongly."""
+        try:
+            found = await self._batch({f"d{i}": ("crm.deal.productrows.get", {"id": int(i)}) for i in deals})
+        except CrmUnavailable as exc:
+            if exc.code != ANSWER_TOO_LARGE or len(deals) == 1:
+                raise
+            half = len(deals) // 2
+            return await self._lines_of(deals[:half], kept) | await self._lines_of(deals[half:], kept)
+        out: dict[str, tuple[DealLine, ...]] = {}
+        for i in deals:
+            rows = _rows(found, f"d{i}")
+            self._keep(kept, sum(LINE_WEIGHT + 4 * len(cut(x.get("PRODUCT_NAME"))) for x in rows))
+            out[i] = tuple(self._line(x) for x in rows)
+        return out
 
     @staticmethod
     def _owner_type(company_id: str | None, contact_id: str | None, crm: str) -> tuple[int, int]:
@@ -1242,20 +1480,21 @@ class Bitrix24(CRM):
         if task.responsible_id:
             params["responsibleId"] = int(record_id(task.responsible_id, self.kind.value))
         result = await self._result("crm.activity.todo.add", params)
-        return str(result["id"] if isinstance(result, dict) else result)
+        return self._made(result["id"] if isinstance(result, dict) else result)
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None
     ) -> list[ClientTask]:
         owner_type, owner_id = self._owner_type(company_id, contact_id, self.kind.value)
         flt = {"OWNER_TYPE_ID": owner_type, "OWNER_ID": owner_id, "COMPLETED": "N"}
-        rows = await self._list(
-            "crm.activity.list", {"filter": flt, "select": ["ID", "SUBJECT", "DESCRIPTION", "DEADLINE"]}, 200
+        # the description of a letter is its whole text; it only stands in for a missing subject
+        rows = await lighter(
+            lambda select: self._list("crm.activity.list", {"filter": flt, "select": select}, 200),
+            ["ID", "SUBJECT", "DESCRIPTION", "DEADLINE"],
+            "DESCRIPTION",
         )
         return [
-            ClientTask(
-                str(r["ID"]), str(r.get("SUBJECT") or r.get("DESCRIPTION") or ""), _dt(r.get("DEADLINE"))
-            )
+            ClientTask(r["ID"], cut(r.get("SUBJECT") or r.get("DESCRIPTION")), _dt(r.get("DEADLINE")))
             for r in rows
         ]
 
@@ -1271,11 +1510,11 @@ class Bitrix24(CRM):
                 out |= await self._titles(
                     "crm.contact.list",
                     set(wanted[n : n + 50]),
-                    lambda r: " ".join(x for x in (r.get("NAME"), r.get("LAST_NAME")) if x),
+                    _person,
                 )
             else:
                 out |= await self._titles(
-                    "crm.company.list", set(wanted[n : n + 50]), lambda r: str(r.get("TITLE") or "")
+                    "crm.company.list", set(wanted[n : n + 50]), lambda r: cut(r.get("TITLE"))
                 )
         return out
 

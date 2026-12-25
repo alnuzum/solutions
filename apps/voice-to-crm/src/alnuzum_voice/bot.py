@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from alnuzum_crm.bitrix24 import lacked
 from alnuzum_crm.types import CrmKind
 from alnuzum_platform.solutions import Kit
 from alnuzum_platform.store import ConnectionNotFound
@@ -25,6 +26,15 @@ MAX_AUDIO = 8 * 1024 * 1024
 
 def crm_name(crm: str, lang: str) -> str:
     return platform_texts(lang).get(f"crm_{crm}", crm)
+
+
+def lacks_text(code: str | None, lang: str) -> str:
+    """What the pages say beside a failure when the portal has no such method; empty for any other code."""
+    miss = lacked(code)
+    if miss is None:
+        return ""
+    t = platform_texts(lang)
+    return f"\n\n{t['lacks_' + miss.module]}\n{t['lacks_method'].format(method=miss.method)}"
 
 
 def _num(value: str | None) -> str:
@@ -227,7 +237,7 @@ class Updates:
                 app, self.kit, run_id=run_id, owner=owner, info=info, demo=demo, note=note
             )
         except VoiceError as exc:
-            reply = t.get(exc.code, t["e_model_unreadable"])
+            reply = t.get(exc.code, t["e_model_unreadable"]) + lacks_text(exc.why, lang)
             if waiting:
                 await bot.edit(chat_id, waiting, reply)
             else:
@@ -315,5 +325,6 @@ class Updates:
         text = t.get("n_" + notice, t["n_failed"]).format(
             crm=crm_name(run.crm, lang), done=len(after.steps), total=len(steps(result, lang=lang))
         )
+        text += lacks_text(after.error, lang) if notice == "failed" else ""
         buttons = plan_buttons(run.id, result, lang) if notice == "failed" else None
         await bot.edit(chat_id, message_id, plan_text(result, run.crm, lang) + "\n\n" + text, buttons)
