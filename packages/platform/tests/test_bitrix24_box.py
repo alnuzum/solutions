@@ -591,6 +591,7 @@ async def test_whoever_calls_themselves_the_portal_sees_changes_and_erases_nothi
     net.handlers = {h for h in net.handlers if h[0] != EVIL or h[1] == "ONAPPINSTALL"}
     await install(app, net, EVIL)
     assert await kept_for(engine, BOX) == victim
+    await open_app(client, net, EVIL)  # the one from scratch may have taken the connection away
     await removed(app, net, EVIL)
     assert await kept_for(engine, EVIL) == [[], [], []]
     await post(app, f"{ORIGIN}{EVENTS}", event("ONAPPUNINSTALL", BOX))
