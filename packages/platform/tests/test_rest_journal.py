@@ -42,9 +42,12 @@ from .test_web import WEBHOOK, Browser, make, rows  # noqa: F401  (fixture)
 
 @pytest.fixture(autouse=True)
 async def empty_journal(engine: AsyncEngine) -> AsyncIterator[None]:
-    yield
-    async with engine.begin() as conn:
-        await conn.execute(text("DELETE FROM bitrix24_requests"))
+    """Before as well: every test that starts the app and reaches a portal leaves rows."""
+    for step in ("before", "after"):
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM bitrix24_requests"))
+        if step == "before":
+            yield
 
 
 async def journal(app: FastAPI, engine: AsyncEngine) -> list[tuple[Any, ...]]:  # noqa: F811
