@@ -217,6 +217,8 @@ async def test_bitrix24_finds_by_requisites_site_mail_phone_and_title_then_reads
         return [{"ID": "63"}] if "%TITLE" in flt else []
 
     def requisites(params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "RQ_INN" not in {*params["filter"], *params["select"]}:  # no BIN and no IIN there
+            return []
         return [{"ENTITY_ID": "63", "RQ_INN": "305123456"}]
 
     results = {
@@ -272,7 +274,8 @@ async def test_bitrix24_asks_nothing_more_when_nothing_is_found() -> None:
     posts: list[str] = []
     async with _b24(results, calls, posts) as crm:
         assert await crm.find_companies(inn="305123456", name="Нет такой") == []
-    assert [m for m, _ in calls] == ["crm.requisite.list", "crm.company.list"]
+    # the INN, the BIN and the IIN of Kazakhstan, the name
+    assert [m for m, _ in calls] == ["crm.requisite.list"] * 3 + ["crm.company.list"]
     assert posts == ["batch"]
 
 

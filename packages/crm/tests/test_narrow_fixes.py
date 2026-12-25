@@ -200,8 +200,8 @@ def b24_method(request: httpx.Request) -> tuple[str, dict[str, Any]]:
 async def test_bitrix_name_match_with_another_inn_is_not_reused() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         method, body = b24_method(request)
-        if method == "crm.requisite.list" and "RQ_INN" in body["filter"]:
-            return httpx.Response(200, json={"result": []})
+        if method == "batch":
+            return httpx.Response(200, json={"result": {"result": {k: [] for k in body["cmd"]}}})
         if method == "crm.requisite.list":
             return httpx.Response(200, json={"result": [{"ENTITY_ID": "1", "RQ_INN": "7701111111"}]})
         if method == "crm.company.list":
