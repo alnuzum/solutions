@@ -235,6 +235,11 @@ def build_bitrix24_router(
         }
         return templates.TemplateResponse(request, name, base | ctx, status_code=status)
 
+    def offered() -> list["Solution"]:
+        """The solutions a portal's window offers: those that work with a CRM."""
+        found: list[Solution] = list(templates.env.globals.get("solutions") or [])  # type: ignore[call-overload]
+        return [x for x in found if x.crm]
+
     async def install(store: ConnectionStore, p: Mapping[str, str], *, update: bool = False) -> str:
         member, app_token = p["auth[member_id]"], p["auth[application_token]"]
         try:
@@ -445,7 +450,7 @@ def build_bitrix24_router(
         )
         request.state.sid, request.state.frame, request.state.issue_frame = sid, portal, sid
         log.info("bitrix24 app opened: connection %s", info.id)
-        return page(request, "b24_app.html", lang, portal=portal, conn=info)
+        return page(request, "b24_app.html", lang, portal=portal, conn=info, solutions=offered())
 
     @router.get("/b24/go/{lang}/{slug}")
     async def go(request: Request, lang: str, slug: str) -> Response:
@@ -453,8 +458,7 @@ def build_bitrix24_router(
         on to the solution; when the browser keeps no cookie in frames, say so instead of a blank solution."""
         # the address is built from our own values only: the language and the solution matched, not taken
         lang = "en" if lang == "en" else "ru"
-        found: list[Solution] = list(templates.env.globals.get("solutions") or [])  # type: ignore[call-overload]
-        solution = next((x for x in found if x.slug == slug), None)
+        solution = next((x for x in offered() if x.slug == slug), None)
         if solution is None:
             raise PageError(404, "e_404_t", "e_404", lang)
         if request.state.frame is None:

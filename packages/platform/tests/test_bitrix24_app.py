@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from alnuzum_crm import bitrix24
 from alnuzum_crm.http import RateLimiter
 from alnuzum_platform.api import sweep
-from alnuzum_platform.solutions import Solution
+from alnuzum_platform.solutions import Solution, discover
 from alnuzum_platform.web import bitrix24_app
 from alnuzum_platform.web.security import Sessions
 
@@ -1486,6 +1486,25 @@ async def test_the_solutions_open_inside_the_frame_and_say_so_when_cookies_are_b
     finally:
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM bitrix24_installs"))
+
+
+async def test_the_portal_offers_only_the_solutions_that_work_with_a_crm(app: FastAPI, net: B24Net) -> None:
+    """otp-guard writes into no CRM: the application page does not list it and its address leads nowhere, with a
+    frame session and without; the home page of the platform keeps all."""
+    solutions = {s.slug: s for s in discover()}
+    assert [slug for slug, s in solutions.items() if not s.crm] == ["otp"]
+    await install(app, net)
+    client = frame(app)
+    page = await open_app(client, net)
+    offered = re.findall(r'href="/b24/go/ru/([a-z]+)"', page.text)
+    assert offered == ["contracts", "mail", "orders", "voice", "winback"]
+    for slug in offered:
+        assert (await client.get(f"/b24/go/ru/{slug}")).headers["location"] == f"/ru/{slug}"
+    for anybody in (client, frame(app), hook(app)):
+        hidden = await anybody.get("/b24/go/ru/otp")
+        assert hidden.status_code == 404 and "location" not in hidden.headers
+    home = await hook(app).get("/ru")
+    assert all(f'href="/ru/{slug}"' in home.text for slug in solutions)
 
 
 def chosen(page: str) -> list[str]:

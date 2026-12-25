@@ -128,6 +128,8 @@ class Solution:
     sealed: tuple[SealedColumn, ...] = ()
     #: its columns naming a connection otherwise than ``connection_id``: a Bitrix24 removal deletes them too
     connection_refs: tuple[ConnectionRef, ...] = ()
+    #: whether it works with a CRM: one that does not is not offered inside a Bitrix24 portal
+    crm: bool = True
 
 
 def discover(names: list[str] | None = None, failed: list[str] | None = None) -> list[Solution]:
