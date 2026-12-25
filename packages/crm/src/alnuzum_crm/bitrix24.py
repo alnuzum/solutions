@@ -64,7 +64,15 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import (
+    ANSWER_TOO_LARGE,
+    MAX_ANSWER,
+    MAX_READING,
+    HttpCore,
+    RetryPolicy,
+    lighter,
+    shared_limiter,
+)
 from alnuzum_crm.netguard import BlockedAddress, guarded_transport, resolve_public
 from alnuzum_crm.tokens import TokenSource
 from alnuzum_crm.types import (
@@ -225,15 +233,23 @@ def parse_webhook(url: str) -> tuple[str, str]:
 
 
 def _json(resp: httpx.Response) -> Any:
-    """The JSON of an answer, None for anything else (one nested too deep to read is not JSON either)."""
-    try:
-        return resp.json()
-    except (ValueError, RecursionError):
-        return None
+    """The JSON of an answer, None for anything else (one nested too deep to read is not JSON either). Parsed
+    once: the journal, the refresh of a token and the call itself all look into it."""
+    if "json" not in resp.extensions:
+        try:
+            resp.extensions["json"] = resp.json()
+        except (ValueError, RecursionError):
+            resp.extensions["json"] = None
+    return resp.extensions["json"]
+
+
+def _said(value: Any) -> str:
+    """A code or a text an answer carries, its beginning: a portal may put anything of any size there."""
+    return value[:500] if isinstance(value, str) else str(value) if isinstance(value, int) else ""
 
 
 def _limit_answer(resp: httpx.Response) -> bool:
-    return resp.status_code in (429, 503) and "QUERY_LIMIT_EXCEEDED" in resp.text
+    return resp.status_code in (429, 503) and b"QUERY_LIMIT_EXCEEDED" in resp.content
 
 
 #: what a portal answers about an application token it no longer takes: refresh once and repeat
@@ -244,7 +260,7 @@ def _token_refused(resp: httpx.Response) -> bool:
     if resp.status_code != 401:
         return False
     data = _json(resp)
-    return isinstance(data, dict) and str(data.get("error", "")) in TOKEN_REFUSED
+    return isinstance(data, dict) and _said(data.get("error")) in TOKEN_REFUSED
 
 
 def application_gone(exc: CrmError) -> bool:
@@ -271,9 +287,9 @@ def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
         found = first.get("error", "") if isinstance(first, dict) else first
     if found is None:
         return None if resp.status_code < 400 else "other"
-    code = str(found)
+    code = _said(found)
     if not code:
-        return "empty"
+        return "empty" if found == "" else "other"
     return code if _CODE.fullmatch(code) and not any(s in code for s in secrets) else "other"
 
 
@@ -326,6 +342,8 @@ def _rows(found: dict[str, Any], key: str) -> list[dict[str, Any]]:
 TAX_FIELDS = {"inn": "RQ_INN", "bin": "RQ_BIN", "iin": "RQ_IIN"}
 #: the length of RQ_BIN and RQ_IIN (crm/field-length-limits.md); a BIN and an IIN have exactly as many digits
 KZ_DIGITS = 12
+#: rows of one page of a list
+PAGE = 50
 #: a method inside a batch did not run now and may run later; any other error is a refusal
 BUSY_CODES = frozenset(
     {"INTERNAL_SERVER_ERROR", "ERROR_UNEXPECTED_ANSWER", "OPERATION_TIME_LIMIT", "OVERLOAD_LIMIT"}
@@ -381,6 +399,8 @@ def _tax_numbers(row: dict[str, Any]) -> list[str]:
     return [n for name in TAX_FIELDS.values() if (n := digits(row.get(name)))]
 
 
+#: the length names of products and deals are cut to (the portal's own limit is 255)
+NAME_LIMIT = 500
 NO_BBCODE = str.maketrans({"[": "［", "]": "］"})  # fullwidth brackets read the same, parse as text
 
 
@@ -495,8 +515,8 @@ class Bitrix24(CRM):
             raise CrmError(f"answered {status} without JSON to {method}", crm=crm, status=status)
         if status < 400 and "error" not in data:
             return data
-        code = str(data.get("error", ""))
-        text = f"{method}: {str(data.get('error_description', '')).strip() or code or status}"
+        code = _said(data.get("error"))
+        text = f"{method}: {_said(data.get('error_description')).strip() or code or status}"
         # a missing scope comes as 401 too: it is a right to add, not a webhook to replace
         if code in SCOPE_CODES or (status == 403 and code not in AUTH_CODES):
             raise CrmPermissionError(text, crm=crm, status=status, code=code)
@@ -543,7 +563,7 @@ class Bitrix24(CRM):
         for key, (method, _) in cmds.items():
             error = errors.get(key) if isinstance(errors, dict) else None
             if error:
-                body = error if isinstance(error, dict) else {"error": str(error)}
+                body = error if isinstance(error, dict) else {"error": _said(error)}
                 try:
                     self._parse(method, httpx.Response(400, json=body))
                 except CrmError as exc:
@@ -571,10 +591,17 @@ class Bitrix24(CRM):
         return found
 
     async def _list(self, method: str, params: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+        """The rows of a list, page by page: ``limit`` of them, as many pages as those take (a portal may name
+        a next page for ever) and no more than one reading may leave in memory."""
         rows: list[dict[str, Any]] = []
         start: Any = 0
-        while start is not None and len(rows) < limit:
+        before = self._core.weight
+        for _ in range(limit // PAGE + 2):
+            if start is None or len(rows) >= limit:
+                break
             data = await self.call(method, {**params, "start": start})
+            if self._core.weight - before > MAX_READING:
+                raise self._core.too_large()
             result = data.get("result")
             if isinstance(result, dict):
                 result = next((v for v in result.values() if isinstance(v, list)), [])
@@ -918,7 +945,11 @@ class Bitrix24(CRM):
         if query:
             params["filter"] = {"%NAME": query}
         start = params["start"]
-        data = await self.call("crm.product.list", params)
+        data = await lighter(
+            lambda select: self.call("crm.product.list", {**params, "select": select}),
+            params["select"],
+            "DESCRIPTION",
+        )
         page = [r for r in data.get("result") or [] if isinstance(r, dict)]
         rows = page[:limit]
         measures = await self._measure_names() if any(r.get("MEASURE") for r in rows) else {}
@@ -932,7 +963,7 @@ class Bitrix24(CRM):
         items = tuple(
             Product(
                 id=str(r["ID"]),
-                name=str(r.get("NAME", "")),
+                name=str(r.get("NAME", ""))[:NAME_LIMIT],
                 # XML_ID is the external code; Bitrix24 fills it with the ID when nothing was given
                 sku=str(r["XML_ID"]) if r.get("XML_ID") and str(r["XML_ID"]) != str(r["ID"]) else None,
                 price=dec(r.get("PRICE")),
@@ -1243,38 +1274,47 @@ class Bitrix24(CRM):
             rows = [r for r in result if isinstance(r, dict)] if isinstance(result, list) else []
             next_cursor = str(data["next"]) if data.get("next") is not None else None
         rows = [r for r in rows if in_period(_dt(r.get("CLOSEDATE")), since, until)]
-        products: dict[str, list[dict[str, Any]]] = {}
+        products: dict[str, tuple[DealLine, ...]] = {}
         for i in range(0, len(rows) if lines else 0, 50):
-            cmds = {
-                f"d{r['ID']}": ("crm.deal.productrows.get", {"id": int(r["ID"])}) for r in rows[i : i + 50]
-            }
-            for key, value in (await self._batch(cmds)).items():
-                products[key[1:]] = [x for x in value or [] if isinstance(x, dict)]
+            products |= await self._lines_of([str(int(r["ID"])) for r in rows[i : i + 50]])
         out: list[Purchase] = []
         for r in rows:
             deal = self._deal(r)
-            got = tuple(
-                DealLine(
-                    name=str(x.get("PRODUCT_NAME", "")),
-                    quantity=Decimal(str(x.get("QUANTITY", 0))),
-                    unit_price=Decimal(str(x.get("PRICE", 0))),
-                    product_id=str(x["PRODUCT_ID"]) if int(x.get("PRODUCT_ID") or 0) else None,
-                )
-                for x in products.get(str(r["ID"]), [])
-            )
             out.append(
                 Purchase(
                     deal_id=deal.id,
-                    title=deal.title,
+                    title=deal.title[:NAME_LIMIT],
                     closed_at=_dt(r.get("CLOSEDATE")) or datetime.min,
                     amount=deal.amount,
                     currency=deal.currency,
                     company_id=str(r["COMPANY_ID"]) if int(r.get("COMPANY_ID") or 0) else None,
                     contact_id=str(r["CONTACT_ID"]) if int(r.get("CONTACT_ID") or 0) else None,
-                    lines=got,
+                    lines=products.get(str(r["ID"]), ()),
                 )
             )
         return Page(tuple(out), next_cursor)
+
+    async def _lines_of(self, deals: list[str]) -> dict[str, tuple[DealLine, ...]]:
+        """The products of up to 50 deals in one request, in two halves when that is too large an answer."""
+        try:
+            found = await self._batch({f"d{i}": ("crm.deal.productrows.get", {"id": int(i)}) for i in deals})
+        except CrmUnavailable as exc:
+            if exc.code != ANSWER_TOO_LARGE or len(deals) == 1:
+                raise
+            half = len(deals) // 2
+            return await self._lines_of(deals[:half]) | await self._lines_of(deals[half:])
+        return {
+            i: tuple(
+                DealLine(
+                    name=str(x.get("PRODUCT_NAME", ""))[:NAME_LIMIT],
+                    quantity=Decimal(str(x.get("QUANTITY", 0))),
+                    unit_price=Decimal(str(x.get("PRICE", 0))),
+                    product_id=str(x["PRODUCT_ID"]) if int(x.get("PRODUCT_ID") or 0) else None,
+                )
+                for x in _rows(found, f"d{i}")
+            )
+            for i in deals
+        }
 
     @staticmethod
     def _owner_type(company_id: str | None, contact_id: str | None, crm: str) -> tuple[int, int]:
@@ -1305,8 +1345,11 @@ class Bitrix24(CRM):
     ) -> list[ClientTask]:
         owner_type, owner_id = self._owner_type(company_id, contact_id, self.kind.value)
         flt = {"OWNER_TYPE_ID": owner_type, "OWNER_ID": owner_id, "COMPLETED": "N"}
-        rows = await self._list(
-            "crm.activity.list", {"filter": flt, "select": ["ID", "SUBJECT", "DESCRIPTION", "DEADLINE"]}, 200
+        # the description of a letter is its whole text; it only stands in for a missing subject
+        rows = await lighter(
+            lambda select: self._list("crm.activity.list", {"filter": flt, "select": select}, 200),
+            ["ID", "SUBJECT", "DESCRIPTION", "DEADLINE"],
+            "DESCRIPTION",
         )
         return [
             ClientTask(

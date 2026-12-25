@@ -19,6 +19,8 @@ from alnuzum_crm.types import Product
 from alnuzum_orders.text import norm, sku_key, tokens, unit_of
 
 MAX_ITEMS = 5000
+#: Bitrix24 gives 50 products at a time whatever is asked for; twice that, for products left out by ``prefix``
+MAX_PAGES = 2 * MAX_ITEMS // 50
 _LINE = re.compile(r"^\s*([^:]{2,20}):\s*(.+?)\s*$")
 _KEYS = {
     "категория": "category", "category": "category",
@@ -95,7 +97,7 @@ def item_of(product: Product) -> CatalogItem:
         unit=unit,
         category=product.category or about.get("category"),
         stock=product.stock,
-        synonyms=synonyms[:20],
+        synonyms=tuple(s[:200] for s in synonyms[:20]),
         packs=_packs(about.get("pack", ""), unit),
     )
 
@@ -120,7 +122,9 @@ async def read_catalog(crm: CRM, *, prefix: str | None = None) -> Catalog:
     accounts that also hold test records)."""
     items: list[CatalogItem] = []
     cursor: str | None = None
-    while len(items) < MAX_ITEMS:
+    for _ in range(MAX_PAGES):  # a CRM its owner runs may name a next page for ever
+        if len(items) >= MAX_ITEMS:
+            break
         page = await crm.list_products(cursor=cursor, limit=200)
         for product in page.items:
             if prefix and not (product.sku or "").startswith(prefix):

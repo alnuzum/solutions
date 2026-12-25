@@ -14,7 +14,7 @@ import ssl
 import time
 import zlib
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -78,9 +78,18 @@ class RetryPolicy:
 Observer = Callable[[datetime, int, httpx.Response | str], None]
 
 
-#: the largest answer taken from a server its customer runs: a page of 50 products with long descriptions is
-#: about 3 MB, and parsed JSON takes up to 25 times its text in memory
-MAX_ANSWER = 16 * 1024 * 1024
+#: the largest answer taken from a server its customer runs, unpacked. One emoji makes its whole text four
+#: bytes a character, as text and as the value in it: 4 MiB then take 32 MiB to parse (measured 25.12.2026)
+MAX_ANSWER = 4 * 1024 * 1024
+#: the most "{", "[" and "," in it, counted before it is parsed: each may open an object of its own, and 16
+#: MiB of ``[[],[],…]`` parse into 362 MiB. With both limits reading and parsing the worst shape found takes
+#: 54 MiB; 50 deals with 60 products each, the largest page an adapter asks for, have 99 thousand marks in
+#: 2.2 MB
+MAX_MARKS = 150_000
+#: the most that may stay in memory from one paged reading (``HttpCore.weight``)
+MAX_READING = 64 * 1024 * 1024
+#: the code of ``CrmUnavailable`` for an answer over these limits
+ANSWER_TOO_LARGE = "ANSWER_TOO_LARGE"
 #: the code of ``CrmUnavailable`` when the server's certificate does not verify
 BAD_CERTIFICATE = "BAD_CERTIFICATE"
 _ZIPPED = ("gzip", "x-gzip", "deflate")
@@ -92,9 +101,15 @@ class _Oversize(Exception):
     pass
 
 
+def _marks(body: bytes) -> int:
+    return body.count(b"{") + body.count(b"[") + body.count(b",")
+
+
 async def _bounded(got: httpx.Response, limit: int) -> httpx.Response:
     """The answer read whole and unpacked, at most ``limit`` bytes of it, packed or not."""
     if got.is_stream_consumed:  # in memory already (a mock)
+        if len(got.content) > limit:
+            raise _Oversize
         return got
     encoding = got.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in (*_ZIPPED, "identity", ""):
@@ -121,6 +136,16 @@ def _bad_certificate(exc: BaseException | None) -> bool:
     return False
 
 
+async def lighter[T](ask: Callable[[list[str]], Awaitable[T]], fields: list[str], heavy: str) -> T:
+    """``ask`` for the fields; for the same without the ``heavy`` one (long texts) when that is too large."""
+    try:
+        return await ask(fields)
+    except CrmUnavailable as exc:
+        if exc.code != ANSWER_TOO_LARGE:
+            raise
+    return await ask([f for f in fields if f != heavy])
+
+
 class HttpCore:
     def __init__(
         self,
@@ -138,6 +163,9 @@ class HttpCore:
         self.crm = crm
         self.max_bytes = max_bytes
         self.total = total
+        #: at most how many bytes everything parsed from the bounded answers so far may take: four a character
+        #: and 200 for each mark, more than any shape measured
+        self.weight = 0
         self.limiter = limiter
         self.retry = retry or RetryPolicy()
         self.http = httpx.AsyncClient(
@@ -155,7 +183,15 @@ class HttpCore:
         if self.max_bytes is None:
             return await self.http.request(method, url, **kw)
         async with self.http.stream(method, url, **kw) as got:
-            return await _bounded(got, self.max_bytes)
+            resp = await _bounded(got, self.max_bytes)
+        marks = _marks(resp.content)
+        if marks > MAX_MARKS:
+            raise _Oversize
+        self.weight += 4 * len(resp.content) + 200 * marks
+        return resp
+
+    def too_large(self) -> CrmUnavailable:
+        return CrmUnavailable("no usable answer (AnswerTooLarge)", crm=self.crm, code=ANSWER_TOO_LARGE)
 
     async def send(
         self,
@@ -189,10 +225,12 @@ class HttpCore:
                     )
             except (TimeoutError, _Oversize, zlib.error) as exc:
                 # not repeated: a server that answers so will do it again
-                what = {TimeoutError: "TotalTimeout", _Oversize: "AnswerTooLarge"}.get(
-                    type(exc), "BadEncoding"
-                )
+                big = isinstance(exc, _Oversize)
+                late = isinstance(exc, TimeoutError)
+                what = "TotalTimeout" if late else "AnswerTooLarge" if big else "BadEncoding"
                 seen(what)
+                if big:
+                    raise self.too_large() from None
                 raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm) from None
             except httpx.TransportError as exc:
                 seen(type(exc).__name__)

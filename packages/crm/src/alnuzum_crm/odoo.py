@@ -53,7 +53,7 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, lighter, shared_limiter
 from alnuzum_crm.netguard import guarded_transport, split_https_url
 from alnuzum_crm.types import (
     AccountInfo,
@@ -179,7 +179,7 @@ class Odoo(CRM):
             raise CrmError(f"answered {status}", crm=crm, status=status)
         try:
             data = resp.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             raise CrmError("answered without JSON", crm=crm, status=status) from None
         error = data.get("error") if isinstance(data, dict) else None
         if error:
@@ -416,7 +416,13 @@ class Odoo(CRM):
         stocked = await self._has_model_field("product.product", "qty_available")
         if stocked:
             fields.append("qty_available")
-        rows = await self._read("product.product", domain, fields, offset=offset, limit=limit, order="id")
+        rows = await lighter(
+            lambda names: self._read(
+                "product.product", domain, names, offset=offset, limit=limit, order="id"
+            ),
+            fields,
+            "description_sale",
+        )
         items = tuple(
             Product(
                 id=str(r["id"]),

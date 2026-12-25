@@ -3,11 +3,13 @@ answer. Every connection here is a real one: a TLS server on 127.0.0.1 that the 
 the guard that 127.0.0.1 is public, and name answers that come from the test."""
 
 import asyncio
+import contextlib
 import gzip
 import json
 import socket
 import ssl
 import time
+import tracemalloc
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -24,7 +26,15 @@ from cryptography.x509.oid import NameOID
 from alnuzum_crm import netguard
 from alnuzum_crm.bitrix24 import Bitrix24, RestRequest
 from alnuzum_crm.errors import CrmError, CrmUnavailable
-from alnuzum_crm.http import BAD_CERTIFICATE, HttpCore, RateLimiter, RetryPolicy
+from alnuzum_crm.http import (
+    ANSWER_TOO_LARGE,
+    BAD_CERTIFICATE,
+    MAX_ANSWER,
+    MAX_MARKS,
+    HttpCore,
+    RateLimiter,
+    RetryPolicy,
+)
 from alnuzum_crm.netguard import GuardedTransport
 from alnuzum_crm.odoo import Odoo
 from alnuzum_crm.types import CompanyIn
@@ -139,8 +149,6 @@ async def test_an_archive_that_unpacks_into_gigabytes_is_cut_while_it_unpacks() 
     bomb = gzip.compress(b"\0" * 200_000_000)
     assert len(bomb) < 250_000
     async with core_of(core(lambda: Once(bomb), {"content-encoding": "gzip"}, max_bytes=1_000_000)) as c:
-        import tracemalloc
-
         tracemalloc.start()
         with pytest.raises(CrmUnavailable, match="AnswerTooLarge"):
             await c.send("GET", "https://portal.example.com/")
@@ -179,7 +187,7 @@ async def test_a_body_that_does_not_unpack_is_an_error_of_the_portal(headers: di
 
 
 async def test_json_nested_too_deep_is_an_answer_without_json() -> None:
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=b"[" * 200_000))
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, content=b"[" * 100_000))
     async with Bitrix24(CLOUD, retry=NO_RETRY, transport=transport) as crm:
         with pytest.raises(CrmError, match="without JSON"):
             await crm.account()
@@ -329,9 +337,131 @@ async def test_an_odoo_is_bounded_the_same_way() -> None:
             await crm.find_company(CompanyIn("x"))
 
 
-def test_the_numbers_of_the_json_above_are_what_a_portal_sends() -> None:
-    """A page of 50 products with 60 KB of description each passes."""
-    page = json.dumps({"result": [{"ID": str(i), "DESCRIPTION": "д" * 30_000} for i in range(50)]})
-    from alnuzum_crm.http import MAX_ANSWER
+# --- how much memory ---
 
-    assert len(page.encode()) * 1.5 < MAX_ANSWER
+
+def filled(unit: str, size: int) -> bytes:
+    return ("[" + ",".join([unit] * (size // (len(unit) + 1))) + "]").encode()
+
+
+def with_text(units: list[str], size: int = 4 * 1024 * 1024) -> bytes:
+    """The units, and one string with an emoji for the rest of the size."""
+    body = "".join(f"{unit}," for unit in units)
+    return f'[{body}"😀{"a" * (size - len(body.encode()) - 10)}"]'.encode()
+
+
+M = 149_000
+SHAPES = {
+    "lists, 16 MiB": filled("[]", 2**24),
+    "objects, 16 MiB": filled("{}", 2**24),
+    "objects with a list, 16 MiB": filled('{"a":[]}', 2**24),
+    "lists, 4 MiB": filled("[]", 2**22 - 8),
+    "a text with one emoji": with_text([]),
+    "lists and a text": with_text(["[]"] * (M // 2)),
+    "objects and a text": with_text(['{"a":{"b":{}}}'] * (M // 4)),
+    "keys with an emoji and a text": with_text([f'{{"😀{i:x}":"😁{i:x}"}}' for i in range(M // 2)]),
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("key", ["result", "error"])
+async def test_no_answer_takes_more_than_64_mib(shape: str, key: str) -> None:
+    """Read, told to the journal, looked at for a refused token and parsed: all of it, whatever the portal
+    writes and wherever it puts it."""
+    body = b'{"%s":' % key.encode() + SHAPES[shape] + b"}"
+    if len(body) > 2**22 and len(SHAPES[shape]) <= 2**22:
+        body = body.replace(b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", b"", 1)
+    told: list[RestRequest] = []
+    transport = httpx.MockTransport(lambda r: httpx.Response(401, stream=Once(body)))
+    async with Bitrix24(CLOUD, transport=transport, on_request=told.append) as crm:
+        tracemalloc.start()
+        with contextlib.suppress(CrmError):
+            await crm.account()
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+    assert peak < 64 * 2**20
+    refused = len(SHAPES[shape]) > 2**22 or shape == "lists, 4 MiB"
+    assert [r.error == "AnswerTooLarge" for r in told] == [refused]  # once: not asked again
+
+
+def product_row(i: int) -> dict[str, Any]:
+    """A row of ``crm.deal.productrows.get`` as a portal gives it (the cassette's keys)."""
+    recorded = json.loads((Path(__file__).parent / "cassettes" / "bitrix24.json").read_text())
+    calls = (
+        recorded if isinstance(recorded, list) else next(v for v in recorded.values() if isinstance(v, list))
+    )
+    body = next(
+        c["body"] for c in calls if "productrows.get" in c["url"] and "PRODUCT_DESCRIPTION" in c["body"]
+    )
+    row: dict[str, Any] = json.loads(body)["result"][0]
+    return row | {"ID": str(i), "PRODUCT_NAME": f"Кабель ВВГнг(А)-LS 3х2,5 мм², бухта 100 м, арт. {i}"}
+
+
+async def test_the_largest_lawful_page_passes() -> None:
+    """50 deals of 60 products in one batch, the largest answer an adapter asks for."""
+    row = product_row(1)
+    found = {f"d{d}": [row | {"ID": str(d * 100 + i)} for i in range(60)] for d in range(1, 51)}
+    page = json.dumps({"result": {"result": found, "result_error": []}}, ensure_ascii=False).encode()
+    marks = sum(page.count(c) for c in (b"{", b"[", b","))
+    assert len(page) * 1.4 < MAX_ANSWER and marks * 1.4 < MAX_MARKS
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, stream=Once(page)))
+    async with Bitrix24(CLOUD, transport=transport, rate=1000) as crm:
+        lines = await crm._lines_of([str(d) for d in range(1, 51)])
+    assert sum(map(len, lines.values())) == 3000
+
+
+async def test_a_batch_too_large_is_asked_in_halves() -> None:
+    asked: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        keys = json.loads(request.content)["cmd"]
+        asked.append(len(keys))
+        size = 100_000 * len(keys)
+        rows = {k: [{"PRODUCT_NAME": "x" * size, "QUANTITY": 1, "PRICE": 2, "PRODUCT_ID": 3}] for k in keys}
+        return httpx.Response(200, stream=Once(json.dumps({"result": {"result": rows}}).encode()))
+
+    async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=1000) as crm:
+        lines = await crm._lines_of([str(d) for d in range(1, 11)])
+    assert asked == [10, 5, 5]
+    assert len(lines) == 10 and all(len(x[0].name) == 500 for x in lines.values())
+
+
+@pytest.mark.parametrize("rows", [0, 1])
+async def test_a_portal_that_names_a_next_page_for_ever_is_left(rows: int) -> None:
+    asked: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(1)
+        return httpx.Response(
+            200, json={"result": [{"ID": "1", "TITLE": "x"}] * rows, "next": len(asked) * 50}
+        )
+
+    async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=100_000) as crm:
+        assert await crm.find_company(CompanyIn("Acme")) is None
+    assert len(asked) <= 102
+
+
+async def test_full_pages_do_not_pile_up() -> None:
+    """Each page is within the limits; what they leave in memory together is not."""
+    asked: list[int] = []
+    page = json.dumps({"result": [{"ID": "1", "TITLE": "😀" + "x" * 3_900_000}], "next": 50}).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(1)
+        return httpx.Response(200, stream=Once(page))
+
+    async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=1000) as crm:
+        with pytest.raises(CrmUnavailable) as caught:
+            await crm.find_company(CompanyIn("Acme"))
+    assert caught.value.code == ANSWER_TOO_LARGE and len(asked) == 5
+
+
+async def test_a_list_too_large_for_its_long_texts_comes_without_them() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        texts = {"DESCRIPTION": "x" * 100_000} if "DESCRIPTION" in body["select"] else {}
+        rows = [{"ID": str(i), "SUBJECT": "s", "DEADLINE": None} | texts for i in range(50)]
+        return httpx.Response(200, stream=Once(json.dumps({"result": rows}).encode()))
+
+    async with Bitrix24(CLOUD, transport=httpx.MockTransport(handler), rate=1000) as crm:
+        assert len(await crm.client_tasks(company_id="1")) == 50
