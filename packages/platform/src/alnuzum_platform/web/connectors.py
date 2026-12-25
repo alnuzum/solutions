@@ -18,7 +18,6 @@ the portal's address from the token server (the owner of a self-hosted Bitrix24 
 before anything secret is sent to it.
 """
 
-import contextlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,11 +48,11 @@ from alnuzum_crm.errors import (
 from alnuzum_crm.http import ANSWER_TOO_LARGE, BAD_CERTIFICATE, RetryPolicy
 from alnuzum_crm.netguard import BlockedAddress, check_public_url
 from alnuzum_crm.oauth import (
-    BAD_PORTAL_ADDRESS,
     ZOHO_ACCOUNTS_HOSTS,
     ZOHO_DEVELOPER_API,
     ZOHO_US_API,
     Bitrix24Grant,
+    PortalMoved,
     amo_exchange_code,
     amo_refresh,
     bitrix24_refresh,
@@ -68,7 +67,7 @@ from alnuzum_crm.tokens import StaticToken, TokenSet, TokenSource
 from alnuzum_crm.types import AccountInfo, CrmKind
 from alnuzum_crm.zoho import ZohoCRM
 from alnuzum_platform.config import Settings
-from alnuzum_platform.store import ConnectionDisabled
+from alnuzum_platform.store import Refresher
 
 if TYPE_CHECKING:
     from alnuzum_platform.store import ConnectionInfo, ConnectionStore
@@ -79,6 +78,8 @@ ZOHO_SCOPES = "ZohoCRM.modules.ALL,ZohoCRM.settings.ALL,ZohoCRM.org.READ,ZohoCRM
 AMO_NAME = "Al-Nuzum"
 AMO_DESCRIPTION = "Открытые решения Al-Nuzum: запись сделок, контактов и задач из ваших документов"
 QUICK = RetryPolicy(max_retries=1, backoff=0.5)
+#: the token server gave tokens of a portal with another ``member_id``
+OTHER_PORTAL = "OTHER_PORTAL"
 #: the rights our Bitrix24 application asks for: deals, contacts, companies, to-dos and the timeline (crm),
 #: products with stock (catalog), names of the users who lead deals (user_brief)
 BITRIX24_SCOPES = ("crm", "catalog", "user_brief")
@@ -323,40 +324,43 @@ class Connectors:
         asking with another key.
 
         In the cloud the vendor answers for every name. The name of a self-hosted portal may lapse and be
-        bought by anybody, so its "not installed" counts only when the token server does not name another
-        address for the same key: then that one is asked."""
+        bought by anybody, so there the token server is asked first: it names the present address, and the
+        question goes there. Its answer spends the key, so every exchange keeps the new one in the store: a
+        key we have spent ourselves must not look like a dead one, whose old address would be believed."""
         old = StaticToken(secrets["access_token"], crm=CrmKind.BITRIX24.value)
-        active = info.status == "active" and info.endpoint == portal
-        answer = await self._bitrix24_ask(
-            portal, self._bitrix24_tokens(info, secrets, store) if active else old
-        )
-        if answer is None and active:
-            answer = await self._bitrix24_ask(portal, old)
-        if answer or (answer is None and active) or (answer is False and is_cloud(portal)):
-            return answer
-        with contextlib.suppress(ConnectionDisabled):  # the question above may have refreshed the key
-            secrets = await store.secrets(info.id)
+        member = secrets["member_id"]
+        answer = None
         try:
-            grant = await self.bitrix24_grant(secrets["refresh_token"])
-        except (CrmUnavailable, CrmRateLimited):
-            raise
-        except CrmError as exc:
-            if exc.code == BAD_PORTAL_ADDRESS:
+            if is_cloud(portal):
+                active = info.status == "active" and info.endpoint == portal
+                answer = await self._bitrix24_ask(
+                    portal, self._bitrix24_tokens(info, secrets, store) if active else old
+                )
+                if answer is None and active:
+                    answer = await self._bitrix24_ask(portal, old)
+                if answer is not None or active:
+                    return answer
+            try:
+                fresh = await store.refresh_tokens(info.id, None, self._bitrix24_refresher(member, portal))
+            except (CrmUnavailable, CrmRateLimited, PortalMoved):
+                raise
+            except CrmError as exc:
+                if application_gone(exc):
+                    return False
+                if exc.code == OTHER_PORTAL or is_cloud(portal):
+                    return None
+                return await self._bitrix24_ask(portal, old)  # a dead key: only the address is left to ask
+        except PortalMoved as moved:
+            if moved.portal is None:
                 return None  # the key lives, the portal is where we cannot ask
-            return False if application_gone(exc) else answer
-        if grant.member_id != secrets["member_id"]:
-            return None
-        if grant.portal != portal:
-            await store.portal_moved(grant.member_id, grant.portal)
-        return await self._bitrix24_ask(
-            grant.portal, StaticToken(grant.tokens.access_token, crm=CrmKind.BITRIX24.value)
-        )
+            portal, fresh = moved.portal, moved.tokens
+        return await self._bitrix24_ask(portal, StaticToken(fresh.access_token, crm=CrmKind.BITRIX24.value))
 
     async def _bitrix24_ask(self, portal: str, tokens: TokenSource) -> bool | None:
         try:
             async with self._bitrix24(portal=portal, tokens=tokens, retry=QUICK, timeout=10.0) as adapter:
                 await adapter.call("app.info")
-        except (CrmUnavailable, CrmRateLimited):
+        except (CrmUnavailable, CrmRateLimited, PortalMoved):
             raise
         except CrmError as exc:
             if application_gone(exc):
@@ -467,15 +471,26 @@ class Connectors:
     def _bitrix24_tokens(
         self, info: "ConnectionInfo", secrets: Mapping[str, str], store: "ConnectionStore"
     ) -> TokenSource:
-        member = secrets["member_id"]
+        return store.token_source(info.id, self._bitrix24_refresher(secrets["member_id"], info.endpoint))
+
+    def _bitrix24_refresher(self, member: str, portal: str) -> Refresher:
+        """An exchange at the token server for a portal thought to be at this address."""
+        other = CrmAuthError(
+            "the token server named another portal", crm="bitrix24", status=401, code=OTHER_PORTAL
+        )
 
         async def refresher(current: TokenSet) -> TokenSet:
-            grant = await self.bitrix24_grant(current.refresh_token)
-            if grant.member_id != member or grant.portal != info.endpoint:
-                raise CrmAuthError("the token server named another portal", crm="bitrix24", status=401)
+            try:
+                grant = await self.bitrix24_grant(current.refresh_token)
+            except PortalMoved as moved:
+                raise (moved if moved.member_id == member else other) from None
+            if grant.member_id != member:
+                raise other
+            if grant.portal != portal:
+                raise PortalMoved(grant.tokens, member, grant.portal)
             return grant.tokens
 
-        return store.token_source(info.id, refresher)
+        return refresher
 
     @staticmethod
     def account_of(info: "ConnectionInfo") -> AccountInfo:

@@ -264,6 +264,17 @@ class Bitrix24Grant:
         return f"Bitrix24Grant(portal={self.portal!r}, member_id={self.member_id!r}, user={self.user_id!r})"
 
 
+class PortalMoved(CrmAuthError):
+    """An exchange that went through, for tokens of a portal at another address than was thought: ``portal``,
+    or None for one we cannot ask (``BAD_PORTAL_ADDRESS``). The token sent is spent, so ``tokens`` are the
+    only key left: keep them, and send them to no other address."""
+
+    def __init__(self, tokens: TokenSet, member_id: str, portal: str | None) -> None:
+        text = "the portal is at another address" if portal else "the portal has no public https address"
+        super().__init__(text, crm="bitrix24", status=401, code=None if portal else BAD_PORTAL_ADDRESS)
+        self.tokens, self.member_id, self.portal = tokens, member_id, portal
+
+
 async def bitrix24_refresh(
     client_id: str,
     client_secret: str,
@@ -305,16 +316,12 @@ async def bitrix24_refresh(
             status=resp.status_code,
             code=code or None,
         )
-    try:
-        portal = endpoint_host(str(data.get("client_endpoint", "")))
-    except ValueError:
-        raise CrmAuthError(
-            "the portal has no public https address",
-            crm="bitrix24",
-            code=BAD_PORTAL_ADDRESS,
-        ) from None
     member = str(data.get("member_id", ""))
     if not re.fullmatch(r"[A-Za-z0-9]{8,64}", member):
         raise CrmAuthError("the token server named no portal id", crm="bitrix24")
     tokens = TokenSet(str(data["access_token"]), str(data["refresh_token"]), _expires(data, 3600))
+    try:
+        portal = endpoint_host(str(data.get("client_endpoint", "")))
+    except ValueError:
+        raise PortalMoved(tokens, member, None) from None
     return Bitrix24Grant(tokens, member, portal, str(data.get("user_id", "")), str(data.get("scope", "")))

@@ -5,11 +5,13 @@ import asyncio
 import json
 import logging
 import socket
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from alnuzum_crm.http import BAD_CERTIFICATE
@@ -277,6 +279,121 @@ async def test_the_address_a_portal_has_left_cannot_have_its_data_erased(
     assert len(await connections(engine)) == 1
     await sweep(app.state.store, app.state.connectors)
     assert len(await connections(engine)) == 1
+
+
+class Reusable(dict[str, tuple[str, str]]):
+    """Refresh tokens of a token server that does not spend them."""
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        return self.get(key, default)
+
+
+async def an_hour_later(app: FastAPI) -> None:  # noqa: F811
+    """The access tokens of the connections are out of date: what a round usually finds."""
+    store = app.state.store
+    async with store._sessions.begin() as session:
+        for (conn_id,) in (await session.execute(text("SELECT id FROM crm_connections"))).all():
+            row = await store._row(session, conn_id, None, lock=True)
+            past = {"expires_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()}
+            store._seal(row, store._open(row) | past)
+
+
+@pytest.mark.parametrize("spent", [True, False], ids=["single-use keys", "reusable keys"])
+@pytest.mark.parametrize("old", [True, False], ids=["key an hour old", "key fresh"])
+async def test_a_round_that_finds_the_portal_moved_keeps_its_data_and_its_key(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    old: bool,
+    spent: bool,
+) -> None:
+    """The exchange of a round itself learns the new address: the key it has spent must not leave the old
+    address as the only one to ask."""
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    grants = {t: (NEW if portal == BOX else portal, user) for t, (portal, user) in net.grants.items()}
+    net.grants = grants if spent else Reusable(grants)
+
+    def stranger(request: httpx.Request) -> httpx.Response:
+        if request.url.host == BOX:
+            return httpx.Response(401, json={"error": "APPLICATION_NOT_FOUND"})
+        return httpx.Response(200, json={"result": {"INSTALLED": True}})
+
+    net.portal_says = stranger
+    if old:
+        await an_hour_later(app)
+    for _ in range(3):
+        await sweep(app.state.store, app.state.connectors)
+        assert await connections(engine) == [(BOX, MEMBER[BOX], "reauth_required")]
+        assert await rows(engine, "SELECT portal FROM bitrix24_installs") == [(NEW,)]
+    asked_old = [r for r in sent_to(net, BOX) if r.url.path.endswith(("crm.deal.list.json", "app.info.json"))]
+    assert len(asked_old) == (0 if old else 1)  # nothing goes there once the server has named the new one
+
+
+async def test_a_portal_at_an_address_we_cannot_ask_is_not_erased(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """It moved to http://: every exchange spends a key, and the old name says the application is gone."""
+    await install(app, net, BOX)
+    await open_app(frame(app), net, BOX)
+    alive = {t for t, (portal, _) in net.grants.items() if portal == BOX}
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent = request.url.params["refresh_token"]
+        if sent not in alive:
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        alive.discard(sent)
+        alive.add(f"{sent}+")
+        return httpx.Response(
+            200,
+            json={
+                "access_token": f"AT-{sent}",
+                "refresh_token": f"{sent}+",
+                "expires_in": 3600,
+                "member_id": MEMBER[BOX],
+                "client_endpoint": "http://b24.example.com/rest/",
+            },
+        )
+
+    net.server_says = server
+    net.portal_says = lambda request: httpx.Response(401, json={"error": "APPLICATION_NOT_FOUND"})
+    await an_hour_later(app)
+    for _ in range(3):
+        await sweep(app.state.store, app.state.connectors)
+        assert await connections(engine) == [(BOX, MEMBER[BOX], "reauth_required")]
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["old keys refused", "old keys name the new portal"])
+async def test_a_portal_registered_anew_at_the_same_address_is_another_portal(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    known: bool,
+) -> None:
+    """A self-hosted portal with another licence key gets another ``member_id`` and keeps its address (seen
+    live). The new portal sees nothing of the old one, and the old one's connection does not stay active."""
+    first, second = MEMBER[BOX], "f" * 32
+    browser = frame(app)
+    await install(app, net, BOX)
+    old_page = await open_app(browser, net, BOX)
+    ((old_id,),) = await rows(engine, "SELECT id FROM crm_connections")
+    assert str(old_id) in old_page.text
+    monkeypatch.setitem(MEMBER, BOX, second)
+    if not known:
+        net.grants.clear()
+    await install(app, net, BOX, token="apptoken-second-0123456789")
+    assert await connections(engine) == [(BOX, first, "active")]  # nothing of the old one is touched
+    page = await open_app(browser, net, BOX)  # the same person in the same browser
+    assert page.status_code == 200 and str(old_id) not in page.text
+    assert await connections(engine) == [(BOX, first, "active"), (BOX, second, "active")]
+    assert (await browser.get(f"/ru/connections/{old_id}")).status_code == 404
+    await an_hour_later(app)
+    await sweep(app.state.store, app.state.connectors)
+    left = {account: status for _, account, status in await connections(engine)}
+    assert left.get(first) != "active" and left[second] == "active"
 
 
 # --- what a portal may say and how long ---

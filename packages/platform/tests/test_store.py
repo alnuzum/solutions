@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gc
 import socket
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -410,3 +411,53 @@ async def test_adapter_on_a_stored_connection_refreshes_after_401(store: Connect
     assert seen[:2] == ["Bearer access-1", "Bearer access-2"]
     assert refresher.calls == 1
     assert (await store.secrets(info.id))["refresh_token"] == "refresh-2"
+
+
+# --- an exchange of tokens begun is finished ---
+
+
+async def test_a_caller_out_of_time_does_not_lose_the_new_token(store: ConnectionStore) -> None:
+    """The CRM has spent the old refresh token by then: without the write the connection would be dead."""
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.3)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await store.refresh_tokens(info.id, "access-1", refresher)
+    # the lock is still held: whoever comes now waits for the same exchange and takes its result
+    assert (await store.refresh_tokens(info.id, "access-1", refresher)).access_token == "access-2"
+    assert refresher.calls == 1
+    assert (await store.secrets(info.id))["refresh_token"] == "refresh-2"
+    assert (await store.get(info.id, "acme")).status == "active"
+    assert await store.exchanges_over(0)
+
+
+async def test_a_caller_that_gave_up_waiting_begins_no_exchange(store: ConnectionStore) -> None:
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+    refresher = CountingRefresher(delay=0.3)
+    first = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    second = asyncio.create_task(store.refresh_tokens(info.id, "access-1", refresher))
+    await asyncio.sleep(0.05)
+    second.cancel()
+    assert (await first).access_token == "access-2"
+    assert (await store.refresh_tokens(info.id, "access-2", refresher)).access_token == "access-3"
+
+
+async def test_an_exchange_nobody_waits_for_may_fail(
+    store: ConnectionStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    info = await store.create("acme", CrmKind.AMOCRM, "acme", amo_secrets())
+
+    async def refused(tokens: TokenSet) -> TokenSet:
+        await asyncio.sleep(0.2)
+        raise CrmAuthError("refresh token revoked", crm="amocrm", status=401)
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await store.refresh_tokens(info.id, "access-1", refused)
+    assert not await store.exchanges_over(0.01, info.id)
+    assert await store.exchanges_over(0, uuid.uuid4())  # of another connection: none
+    assert await store.exchanges_over(5)
+    assert (await store.get(info.id, "acme")).status == "reauth_required"
+    gc.collect()
+    assert not caplog.records  # nor "Task exception was never retrieved"
