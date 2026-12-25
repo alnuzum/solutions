@@ -374,8 +374,8 @@ async def test_the_webhook_form_says_what_the_owner_can_fix(
 @pytest.mark.parametrize(
     ("path", "words"),
     [
-        ("/ru/support", "с коробочным, если он доступен из интернета"),
-        ("/en/support", "a self-hosted one that is reachable from the internet"),
+        ("/ru/support", "Коробочный подключается вебхуком, если он доступен из интернета"),
+        ("/en/support", "A self-hosted one connects by a webhook if it is reachable"),
         ("/ru/connect/bitrix24", "Коробочный подойдёт, если он доступен из интернета"),
         ("/en/connect/bitrix24", "A self-hosted one will do if it is reachable"),
     ],
