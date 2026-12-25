@@ -31,6 +31,7 @@ class Portal:
         self.requisites = [dict(r) for r in requisites]
         self.companies = {str(r["ENTITY_ID"]): "ТОО Ромашка" for r in self.requisites}
         self.refuses: dict[str, dict[str, str]] = {}  # a tax field -> the error of a method that names it
+        self.passes_over: set[str] = set()  # tax fields whose filter it ignores without an error
         self.posts: list[str] = []
         self.added: list[dict[str, Any]] = []
 
@@ -44,12 +45,12 @@ class Portal:
             if error := self.error([*flt, *select]):
                 return None, error
             ids = {str(i) for i in flt.get("ENTITY_ID", [])}
-            tax = {k: v for k, v in flt.items() if k.startswith("RQ_")}
+            tax = {k: v for k, v in flt.items() if k.startswith("RQ_") and k not in self.passes_over}
             return [
                 {k: r.get(k) for k in select}
                 for r in self.requisites
                 if (not ids or str(r["ENTITY_ID"]) in ids) and all(r.get(k) == v for k, v in tax.items())
-            ], None
+            ][:50], None
         if method == "crm.company.list":
             return [{"ID": i, "TITLE": t} for i, t in self.companies.items()], None
         if method == "crm.requisite.preset.list":  # presets/crm-requisite-preset-list.md
@@ -231,6 +232,32 @@ async def test_a_refused_second_field_does_not_break_the_search_by_the_first() -
         portal.posts.clear()
         assert await crm.find_company(CompanyIn("ТОО Ромашка", inn="050140009999")) is None
         assert portal.posts == ["batch", "crm.company.list", "crm.requisite.list"]
+
+
+@pytest.mark.parametrize("ignored", [{"RQ_BIN", "RQ_IIN"}, {"RQ_INN"}, {"RQ_INN", "RQ_BIN", "RQ_IIN"}])
+async def test_a_filter_passed_over_in_silence_finds_no_stranger(ignored: set[str]) -> None:
+    """The portal ignores %WEB, %EMAIL and %PHONE without an error (live, 09.11) and gives its first rows. If it
+    does so with a tax field, those companies hold other numbers, or none."""
+    strangers = [
+        {"ENTITY_ID": "3", "RQ_INN": "7702222222"},
+        {"ENTITY_ID": "4", "RQ_BIN": "990140000001"},
+        {"ENTITY_ID": "5", "RQ_IIN": "880140000002"},
+        {"ENTITY_ID": "6"},
+    ]
+    portal = Portal(requisites=[*strangers, {"ENTITY_ID": "8", "RQ_BIN": BIN}])
+    portal.passes_over = ignored
+    async with portal.crm() as crm:
+        assert await crm.find_company(CompanyIn("Другое имя", inn=BIN)) == "8"
+        assert [h.id for h in await crm.find_companies(inn=BIN)] == ["8"]
+        portal.requisites.pop()
+        assert await crm.find_companies(inn=BIN) == []
+        ref = await crm.find_or_create_company(CompanyIn("Другое имя", inn=BIN))
+        assert (ref.id, ref.created) == ("61", True)
+        # the right one is behind the first page: not found by this field, and still no stranger
+        portal.requisites = [{"ENTITY_ID": str(n), "RQ_INN": f"77{n:08}"} for n in range(100, 160)]
+        portal.requisites.append({"ENTITY_ID": "8", "RQ_BIN": BIN})
+        seen = None if "RQ_BIN" in ignored else "8"
+        assert await crm.find_company(CompanyIn("Другое имя", inn=BIN)) == seen
 
 
 async def test_fields_refused_only_when_read_are_left_out(monkeypatch: pytest.MonkeyPatch) -> None:

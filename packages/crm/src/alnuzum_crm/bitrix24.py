@@ -283,11 +283,12 @@ def _busy(exc: CrmError) -> bool:
 
 
 def _tax_search(number: str) -> dict[str, tuple[str, dict[str, Any]]]:
-    """A search of every tax field, for a batch: the filter of ``crm.requisite.list`` has no "or"."""
+    """A search of every tax field, for a batch: the filter of ``crm.requisite.list`` has no "or". The field
+    itself is read too: ``_tax_owners`` compares it."""
     return {
         key: (
             "crm.requisite.list",
-            {"filter": {name: number, "ENTITY_TYPE_ID": 4}, "select": ["ENTITY_ID"]},
+            {"filter": {name: number, "ENTITY_TYPE_ID": 4}, "select": ["ENTITY_ID", name]},
         )
         for key, name in TAX_FIELDS.items()
     }
@@ -297,9 +298,11 @@ def _tax_search(number: str) -> dict[str, tuple[str, dict[str, Any]]]:
 KZ_KEYS = frozenset(TAX_FIELDS) - {"inn"}
 
 
-def _tax_owners(found: dict[str, Any]) -> tuple[list[int], list[str]]:
+def _tax_owners(found: dict[str, Any], number: str) -> tuple[list[int], list[str]]:
     """What ``_tax_search`` gave: the companies, those found by RQ_INN first, and the fields this portal
-    answers about. A field it refuses is left out, as if it were not there. When the portal was only busy
+    answers about. A row counts only when it holds the number: a portal that passes over a filter it does not
+    know (as it does with %WEB, %EMAIL and %PHONE) gives its first companies, and the deal would go to a
+    stranger. The right one may then be on a later page: not found by this field. A field it refuses is left out, as if it were not there. When the portal was only busy
     and nothing is found, that is raised: a company made now could be a second one."""
     ids: list[int] = []
     known: list[str] = []
@@ -310,7 +313,7 @@ def _tax_owners(found: dict[str, Any]) -> tuple[list[int], list[str]]:
             late = got if _busy(got) else late
             continue
         known.append(name)
-        ids += [int(r["ENTITY_ID"]) for r in _rows(found, key)]
+        ids += [int(r["ENTITY_ID"]) for r in _rows(found, key) if digits(r.get(name)) == number]
     if late is not None and not ids:
         raise late
     return ids, known
@@ -508,7 +511,8 @@ class Bitrix24(CRM):
     async def find_company(self, company: CompanyIn) -> str | None:
         known = ["RQ_INN"]
         if company.inn:
-            ids, known = _tax_owners(await self._batch(_tax_search(digits(company.inn)), optional=KZ_KEYS))
+            number = digits(company.inn)
+            ids, known = _tax_owners(await self._batch(_tax_search(number), optional=KZ_KEYS), number)
             if ids:
                 return str(min(ids))
         rows = await self._list(
@@ -631,7 +635,7 @@ class Bitrix24(CRM):
                 {"filter": {"%TITLE": keys["name"]}, "select": ["ID"], "order": {"ID": "ASC"}},
             )
         found = await self._batch(cmds, optional=KZ_KEYS)
-        ids, _ = _tax_owners(found) if keys.get("inn") else ([], [])
+        ids, _ = _tax_owners(found, keys["inn"]) if keys.get("inn") else ([], [])
         # the site again by its host: a portal that ignored the filter would give its first 50 companies
         ids += [
             int(r["ID"])

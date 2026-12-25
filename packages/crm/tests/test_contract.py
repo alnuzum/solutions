@@ -8,6 +8,7 @@ import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -71,7 +72,10 @@ class SinceRecorded(httpx.AsyncBaseTransport):
         inn = await self.replay.handle_async_request(
             httpx.Request("POST", f"{base}/{cmds['inn'].partition('?')[0]}.json")
         )
-        done = {"inn": json.loads(inn.content)["result"], "bin": [], "iin": []}
+        # that request read ENTITY_ID alone; now the field of the filter is read as well
+        number = dict(parse_qsl(cmds["inn"].partition("?")[2]))["filter[RQ_INN]"]
+        rows = [row | {"RQ_INN": number} for row in json.loads(inn.content)["result"]]
+        done = {"inn": rows, "bin": [], "iin": []}
         return httpx.Response(200, json={"result": {"result": done, "result_error": []}}, request=request)
 
 
