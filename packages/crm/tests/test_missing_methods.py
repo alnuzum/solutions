@@ -18,7 +18,7 @@ from alnuzum_crm import errors as e
 from alnuzum_crm.bitrix24 import LACKS, Bitrix24, RestRequest, lacked
 from alnuzum_crm.http import RetryPolicy
 from alnuzum_crm.testing import NO_METHOD
-from alnuzum_crm.types import DealIn, ProductIn
+from alnuzum_crm.types import CompanyIn, DealIn, ProductIn
 
 HOOK = "https://b24.example.com/rest/1/whsecrettoken123456/"
 Answers = dict[str, Callable[[dict[str, Any]], Any]]
@@ -232,3 +232,67 @@ async def test_a_portal_that_is_busy_is_not_one_without_the_method(method: str) 
     async with Bitrix24(HOOK, rate=1000, retry=retry, transport=httpx.MockTransport(portal)) as crm:
         with pytest.raises(e.CrmRateLimited):
             await crm.list_products()
+
+
+# --- a batch: PHP writes an empty array as [] whatever it was to hold ---
+
+
+@pytest.mark.parametrize("optional", [False, True])
+async def test_a_batch_where_every_command_failed(optional: bool) -> None:
+    """``result.result`` is ``[]`` then: the errors still belong to their commands."""
+    asked: list[RestRequest] = []
+    cmds: dict[str, tuple[str, dict[str, Any]]] = {
+        "a": ("crm.requisite.list", {}),
+        "b": ("crm.company.list", {}),
+    }
+    async with box({}, {"crm.requisite.list", "crm.company.list"}, on_request=asked.append) as crm:
+        if optional:
+            found = await crm._batch(cmds, optional=frozenset(cmds))
+            assert {k: x.code for k, x in found.items()} == {
+                "a": "lacks:crm.requisite.list",
+                "b": "lacks:crm.company.list",
+            }
+        else:
+            with pytest.raises(e.CrmUnsupported) as err:
+                await crm._batch(cmds)
+            assert err.value.code == "lacks:crm.requisite.list"
+    assert [r.error for r in asked] == ["ERROR_METHOD_NOT_FOUND"]
+
+
+async def test_a_batch_where_a_part_failed_keeps_the_rest() -> None:
+    answers = shop(**{"crm.company.list": [], "crm.deal.list": [{"ID": "1"}]})
+    asked: list[RestRequest] = []
+    cmds: dict[str, tuple[str, dict[str, Any]]] = {
+        "gone": ("user.get", {}),
+        "none": ("crm.company.list", {}),
+        "rows": ("crm.deal.list", {}),
+    }
+    async with box(answers, {"user.get"}, on_request=asked.append) as crm:
+        found = await crm._batch(cmds, optional=frozenset({"gone"}))
+        assert found["gone"].code == "lacks:user.get"
+        assert (found["none"], found["rows"]) == ([], [{"ID": "1"}])
+        with pytest.raises(e.CrmUnsupported):
+            await crm._batch(cmds)
+        del cmds["gone"]  # nothing failed: ``result_error`` is []
+        assert await crm._batch(cmds) == {"none": [], "rows": [{"ID": "1"}]}
+    assert [r.error for r in asked] == ["ERROR_METHOD_NOT_FOUND", "ERROR_METHOD_NOT_FOUND", None]
+
+
+async def test_purchases_without_the_method_of_product_rows_are_an_error_not_empty_orders() -> None:
+    """A reader that takes [] for "no products" would conclude wrongly about the client."""
+    deal = {"ID": "1", "CLOSEDATE": "2026-10-01T03:00:00+03:00", "COMPANY_ID": "4", "OPPORTUNITY": "5.00"}
+    async with box(shop(**{"crm.deal.list": [deal]}), {"crm.deal.productrows.get"}) as crm:
+        assert len((await crm.purchases(lines=False)).items) == 1
+        with pytest.raises(e.CrmUnsupported) as err:
+            await crm.purchases()
+    assert err.value.code == "lacks:crm.deal.productrows.get"
+
+
+async def test_a_company_is_not_made_when_its_number_cannot_be_looked_for() -> None:
+    """Every search of the batch failed: "not found" here would make a second company."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    answers = shop(**{"crm.company.list": [], "crm.company.add": 9})
+    async with box(answers, {"crm.requisite.list"}, calls) as crm:
+        with pytest.raises(e.CrmUnsupported) as err:
+            await crm.find_or_create_company(CompanyIn("ООО Ромашка", inn="7707083893"))
+    assert err.value.code == "lacks:crm.requisite.list" and calls == []
