@@ -53,7 +53,7 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, shared_limiter
 from alnuzum_crm.netguard import guarded_transport, split_https_url
 from alnuzum_crm.types import (
     AccountInfo,
@@ -149,6 +149,8 @@ class Odoo(CRM):
             retry=retry,
             timeout=timeout,
             transport=transport,
+            max_bytes=MAX_ANSWER,
+            total=4 * timeout,
         )
         self._cache: dict[str, Any] = {}
 

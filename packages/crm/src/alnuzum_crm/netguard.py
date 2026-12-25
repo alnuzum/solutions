@@ -1,6 +1,7 @@
-"""Outbound requests to an address a user typed in (self-hosted Odoo): public hosts only.
+"""Outbound requests to an address a user typed in or a portal named (Odoo, Bitrix24): public hosts only.
 
-The address is checked twice: when the connection is saved (``check_public_url``) and on every
+The address is checked twice: when the connection is saved (``check_public_url``, for a self-hosted Bitrix24
+``bitrix24.check_portal``) and on every
 TCP connect (``guarded_transport``), which resolves the host itself, refuses if any address is
 not public, and connects to the address it checked. A DNS answer that changes between the check
 and the connect (DNS rebinding) therefore cannot reach an internal address. TLS still verifies
@@ -20,6 +21,10 @@ import httpx
 
 class BlockedAddress(ValueError):
     """The address is not public, or not an https URL."""
+
+
+class Unresolved(BlockedAddress):
+    """The name has no address, now or at all."""
 
 
 #: IPv6 forms that carry an IPv4 address (NAT64, 6to4, Teredo, IPv4-compatible): refused whole,
@@ -60,7 +65,7 @@ async def resolve_public(host: str, port: int) -> list[str]:
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
-        raise BlockedAddress(f"{host} does not resolve") from exc
+        raise Unresolved(f"{host} does not resolve") from exc
     # IPv4 first: containers often have no IPv6 route, and the DNS order is not a preference
     ips = sorted({str(info[4][0]) for info in infos}, key=lambda ip: (":" in ip, ip))
     if not ips or not all(is_public(ip) for ip in ips):
@@ -108,7 +113,11 @@ class _GuardedBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        ips = await resolve_public(host, port)
+        try:
+            ips = await resolve_public(host, port)
+        except Unresolved as exc:
+            # a name server that failed for a moment is a network error like any other, and is tried again
+            raise httpcore.ConnectError(str(exc)) from exc
         # every address was vetted above; try them in turn, connecting only to vetted addresses
         last: Exception | None = None
         for ip in ips:

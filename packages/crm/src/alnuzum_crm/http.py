@@ -2,11 +2,17 @@
 
 The core never puts a URL or an exception text into its errors: a Bitrix24 webhook carries its
 secret in the path, and httpx exception texts may quote the URL.
+
+A server its customer runs (a self-hosted Bitrix24, an Odoo) may answer without end, a byte at a time or with
+an archive that unpacks into gigabytes: ``max_bytes`` bounds the unpacked answer and ``total`` the whole
+request, from the connection to the last byte (``timeout`` of httpx is for one read).
 """
 
 import asyncio
 import contextlib
+import ssl
 import time
+import zlib
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -72,6 +78,49 @@ class RetryPolicy:
 Observer = Callable[[datetime, int, httpx.Response | str], None]
 
 
+#: the largest answer taken from a server its customer runs: a page of 50 products with long descriptions is
+#: about 3 MB, and parsed JSON takes up to 25 times its text in memory
+MAX_ANSWER = 16 * 1024 * 1024
+#: the code of ``CrmUnavailable`` when the server's certificate does not verify
+BAD_CERTIFICATE = "BAD_CERTIFICATE"
+_ZIPPED = ("gzip", "x-gzip", "deflate")
+# they describe the body as it was sent, not the unpacked one
+_OF_THE_WIRE = (b"content-encoding", b"content-length", b"transfer-encoding")
+
+
+class _Oversize(Exception):
+    pass
+
+
+async def _bounded(got: httpx.Response, limit: int) -> httpx.Response:
+    """The answer read whole and unpacked, at most ``limit`` bytes of it, packed or not."""
+    if got.is_stream_consumed:  # in memory already (a mock)
+        return got
+    encoding = got.headers.get("content-encoding", "identity").strip().lower()
+    if encoding not in (*_ZIPPED, "identity", ""):
+        raise zlib.error("an encoding nobody asked for")
+    # 47: the header says whether it is gzip or zlib. httpx unpacks a piece whole, whatever it unpacks into
+    unzip = zlib.decompressobj(47) if encoding in _ZIPPED else None
+    body, wire = bytearray(), 0
+    async for piece in got.aiter_raw():
+        wire += len(piece)
+        body += piece if unzip is None else unzip.decompress(piece, limit + 1 - len(body))
+        if max(wire, len(body)) > limit:
+            raise _Oversize
+        if unzip is not None and unzip.eof:
+            break
+    headers = [(k, v) for k, v in got.headers.raw if k.lower() not in _OF_THE_WIRE]
+    return httpx.Response(got.status_code, headers=headers, content=bytes(body), request=got.request)
+
+
+def _bad_certificate(exc: BaseException | None) -> bool:
+    while exc is not None:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 class HttpCore:
     def __init__(
         self,
@@ -82,8 +131,13 @@ class HttpCore:
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
         base_url: str = "",
+        max_bytes: int | None = None,
+        total: float | None = None,
     ) -> None:
+        """``max_bytes`` and ``total`` (seconds): for a server its customer runs, see the module."""
         self.crm = crm
+        self.max_bytes = max_bytes
+        self.total = total
         self.limiter = limiter
         self.retry = retry or RetryPolicy()
         self.http = httpx.AsyncClient(
@@ -96,6 +150,12 @@ class HttpCore:
 
     async def aclose(self) -> None:
         await self.http.aclose()
+
+    async def _fetch(self, method: str, url: str, **kw: Any) -> httpx.Response:
+        if self.max_bytes is None:
+            return await self.http.request(method, url, **kw)
+        async with self.http.stream(method, url, **kw) as got:
+            return await _bounded(got, self.max_bytes)
 
     async def send(
         self,
@@ -123,11 +183,23 @@ class HttpCore:
             await self.limiter.acquire()
             at, started = datetime.now(UTC), time.monotonic()
             try:
-                resp = await self.http.request(
-                    method, url, headers=headers, params=params, json=json, content=content, files=files
+                async with asyncio.timeout(self.total):
+                    resp = await self._fetch(
+                        method, url, headers=headers, params=params, json=json, content=content, files=files
+                    )
+            except (TimeoutError, _Oversize, zlib.error) as exc:
+                # not repeated: a server that answers so will do it again
+                what = {TimeoutError: "TotalTimeout", _Oversize: "AnswerTooLarge"}.get(
+                    type(exc), "BadEncoding"
                 )
+                seen(what)
+                raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm) from None
             except httpx.TransportError as exc:
                 seen(type(exc).__name__)
+                if _bad_certificate(exc):
+                    raise CrmUnavailable(
+                        "the certificate of the server is not valid", crm=self.crm, code=BAD_CERTIFICATE
+                    ) from None
                 if attempt < self.retry.max_retries:
                     attempt += 1
                     await asyncio.sleep(self.retry.delay(attempt, None))

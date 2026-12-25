@@ -63,7 +63,8 @@ from alnuzum_crm.errors import (
     CrmUnsupported,
     CrmValidationError,
 )
-from alnuzum_crm.http import HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.http import MAX_ANSWER, HttpCore, RetryPolicy, shared_limiter
+from alnuzum_crm.netguard import BlockedAddress, guarded_transport
 from alnuzum_crm.tokens import TokenSource
 from alnuzum_crm.types import (
     AccountInfo,
@@ -173,6 +174,14 @@ def parse_webhook(url: str) -> tuple[str, str]:
     return host, f"https://{host}/rest/{m.group(1)}/{m.group(2)}"
 
 
+def _json(resp: httpx.Response) -> Any:
+    """The JSON of an answer, None for anything else (one nested too deep to read is not JSON either)."""
+    try:
+        return resp.json()
+    except (ValueError, RecursionError):
+        return None
+
+
 def _limit_answer(resp: httpx.Response) -> bool:
     return resp.status_code in (429, 503) and "QUERY_LIMIT_EXCEEDED" in resp.text
 
@@ -184,10 +193,7 @@ TOKEN_REFUSED = frozenset({"expired_token", "invalid_token", "NO_AUTH_FOUND"})
 def _token_refused(resp: httpx.Response) -> bool:
     if resp.status_code != 401:
         return False
-    try:
-        data = resp.json()
-    except ValueError:
-        return False
+    data = _json(resp)
     return isinstance(data, dict) and str(data.get("error", "")) in TOKEN_REFUSED
 
 
@@ -205,10 +211,7 @@ def application_gone(exc: CrmError) -> bool:
 def _error_code(resp: httpx.Response, secrets: tuple[str, ...]) -> str | None:
     """The error of an answer for the journal: the code alone, never ``error_description`` (it may quote a
     value). Of a ``batch`` that failed in part, the code of its first failed method."""
-    try:
-        data = resp.json()
-    except ValueError:
-        data = None
+    data = _json(resp)
     if not isinstance(data, dict):
         return "no_json"
     found = data.get("error")
@@ -372,7 +375,10 @@ class Bitrix24(CRM):
             limiter=shared_limiter(f"bitrix24:{self.host}", rate),
             retry=retry or RetryPolicy(max_retries=4, backoff=1.0),
             timeout=timeout,
-            transport=transport,
+            # every portal, a cloud one too: one rule for wherever a key goes
+            transport=transport or guarded_transport(),
+            max_bytes=MAX_ANSWER,
+            total=4 * timeout,
         )
         self._currency: str | None = None
         self._preset: int | None = None
@@ -419,9 +425,12 @@ class Bitrix24(CRM):
             error = got if isinstance(got, str) else _error_code(got, secrets)
             self._on_request(RestRequest(at, self.host, method, status, error, ms, _nested(method, body)))
 
-        return await self._core.send(
-            "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
-        )
+        try:
+            return await self._core.send(
+                "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
+            )
+        except BlockedAddress:  # nothing was sent; the same words as for a portal that does not answer
+            raise CrmUnavailable("unreachable", crm=self.kind.value) from None
 
     def _parse(self, method: str, resp: httpx.Response) -> dict[str, Any]:
         crm, status = self.kind.value, resp.status_code
@@ -429,10 +438,7 @@ class Bitrix24(CRM):
             raise CrmError(
                 f"answered a redirect to {method}: check the webhook address", crm=crm, status=status
             )
-        try:
-            data = resp.json()
-        except ValueError:
-            data = None
+        data = _json(resp)
         if not isinstance(data, dict):
             if status >= 500:
                 raise CrmUnavailable(f"answered {status} to {method}", crm=crm, status=status)
