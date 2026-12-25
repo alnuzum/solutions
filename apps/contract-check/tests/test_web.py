@@ -490,7 +490,7 @@ async def test_erase_now_leaves_a_tombstone_and_the_text_is_never_in_the_clear(
     assert (await b.http.get(f"/ru/contracts/{run}")).status_code == 404
     start = (await b.http.get("/ru/contracts?n=erased")).text
     assert "Разбор стёрт." in start and "Разбор хранится 24 часа и стирается" in start
-    assert "во внешнюю систему Anthropic" in start and "до 14 дней лежит в ночной резервной копии" in start
+    assert "во внешнюю систему Anthropic" in start and "Ночная копия базы хранится до 14 дней" in start
 
 
 async def test_erasing_does_not_give_back_a_quota(make: Any, engine: Any) -> None:
