@@ -298,13 +298,21 @@ class Connectors:
         """Whether the portal has a subscription of the application to its removal (an administrator sees all
         of them). A portal keeps the subscriptions through updates and drops them only with the application,
         so False means an installation from scratch. Asked before subscribing: a repeated ``event.bind``
-        answers "already" about its own first try too. The handler's address does not matter: after a move
-        of this site the portals have the old one."""
+        answers "already" about its own first try too. Where our site was when it subscribed does not matter:
+        after a move of it the portals have the old address. A self-hosted portal has one list for all its
+        names, so there only a subscription for the address of this installation counts, by the end of what
+        we signed: the signature itself may be of a former secret."""
         async with self._bitrix24_of(grant) as adapter:
             found = (await adapter.call("event.get")).get("result")
         if not isinstance(found, list):
             raise CrmUnavailable("no list of subscriptions in the answer", crm=CrmKind.BITRIX24.value)
-        return any(isinstance(h, dict) and str(h.get("event", "")).upper() == "ONAPPUNINSTALL" for h in found)
+        end = "" if is_cloud(str(grant.portal)) else f".{grant.member_id}.{grant.portal}"
+        return any(
+            isinstance(h, dict)
+            and str(h.get("event", "")).upper() == "ONAPPUNINSTALL"
+            and str(h.get("handler", "")).endswith(end)
+            for h in found
+        )
 
     def bitrix24_events(self, at: str = "") -> str:
         """Our address for the events of a portal. ``at``: for a self-hosted one, what we signed about it."""

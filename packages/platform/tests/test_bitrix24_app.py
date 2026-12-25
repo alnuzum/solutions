@@ -919,7 +919,6 @@ async def later(engine: AsyncEngine, days: float) -> None:
         )
 
 
-@pytest.mark.usefixtures("no_rules")
 async def test_a_lost_removal_is_found_with_a_key_that_is_due_in_the_same_round(
     app: FastAPI,
     net: B24Net,
@@ -945,6 +944,7 @@ async def test_a_lost_removal_is_found_with_a_key_that_is_due_in_the_same_round(
     assert await rows(engine, "SELECT id FROM crm_connections") == []
 
 
+@pytest.mark.usefixtures("no_rules")
 @pytest.mark.parametrize("keys", ["nobody opened it", "disconnected", "expired"])
 @pytest.mark.parametrize("real", [True, False], ids=["real", "forged"])
 async def test_a_removal_of_a_portal_without_a_key_to_ask_with(

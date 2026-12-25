@@ -1,8 +1,8 @@
 # Packet "b24-box-app": report
 
-Status: tasks 1 to 5 are committed, the narrow check of access and erasing says "may be merged", what it found is
-closed (see "Narrow check"), the gate is green. Before a merge: the live check on a self-hosted portal.
-Branch: `b24-box-app`, on 5ec5dac (pull request #58, the same tree as 394c232). Not pushed.
+Status: tasks 1 to 5 are committed, what the narrow check of access and erasing found is closed (see "Narrow check"), the
+live check on a self-hosted portal has passed (see "Seen live"), the gate is green.
+Branch: `b24-box-app`, written on 5ec5dac, rebased on fa49654; the commits are named here as before that.
 
 The owner waits for: the application may be opened to self-hosted portals. It is closed to them by
 `bitrix24_app_self_hosted`, because the address the token server names is the `Host` of anybody's last request to the
@@ -85,7 +85,7 @@ The tasks hold each other, so the code is one commit.
 
 ## Gate
 
-On 662f793, after it only this report:
+On 662f793 (the repairs after it: the suites of the platform and the adapters again, green; CI ran the whole):
 - ruff: all checks passed. ruff format --check: 210 files. mypy --strict with the list of `ci.yml`: no issues in 162
   files. bandit with the list of `ci.yml`: no findings. gitleaks over the commits of the branch: no leaks.
 - pytest, every suite of `testpaths` in three runs: 240 passed (the two files of the application), 538 passed (the six
@@ -172,6 +172,27 @@ The same reader looked at these repairs: 345 random lives of two cloud portals (
 
 F-3 is left, see "Doubts".
 
+## Seen live
+
+Our own test portal, at 325f9df with the setting on: 200 comparisons without a tunnel, 42 through one, none differs, no
+`ERROR` in the journal. The frame and both events are posted by a script with real keys, the events to the addresses the
+portal had stored; the removal, the age of keys and the doubt about a connection were set by hand.
+
+| step | what came |
+|---|---|
+| the installation step, the event at the address read from `event.get`, an opening, a deal | written |
+| a round over a portal that has the application, with keys of living and dismissed employees | nothing erased; with a dismissed one's key alone too (401 `authorization_error`) |
+| a round and `ONAPPUNINSTALL` when the application is gone | erased at once |
+| the token server names an inner address, then a public one of our own receiver; the exchange is due | connections active, a deal written, 0 requests at the receiver |
+| the same portal under another name | 409 with the words about installing again, the data of the first name whole |
+| what the portal stores | `?at=…` whole, 153 and 140 characters of 255, and it hands it to the vendor's queue as it is; the queue answers `SUBSCRIPTION_REQUIRED` |
+| an event without `at`, with a spoiled one, cut, older than a day; from another employee; from an employee's own step | refused, 0 requests to the portal for the first four |
+| a cloud name named to the token server | the opening and the step answered 403 for as long as it stood (I-2, closed since); standing connections did not notice |
+
+Found there and closed: a portal has one list of subscriptions for all its names, so an installation from scratch at a
+second name passed for an update, and what an earlier installation had left there stayed. Now only a subscription for the
+address of this installation counts: `test_an_installation_at_one_name_is_no_update_at_another`.
+
 ## Privacy policy
 
 Not changed, no page touched. "Keeps the portal's `member_id`" is true of the sealed keys; the installation of a self-hosted
@@ -185,24 +206,9 @@ portal holds a hash of it. "Within an hour" may be a week there (see Ruling): th
    anywhere.
 2. That the administrator who passes the step is the user of `ONAPPINSTALL`, and that an update shows the step: by the
    portal's code.
-3. The code on a self-hosted portal: the live check follows. Its scripts post a plain event and look for rows by
-   `member_id`; they need the step first and `portal_account`.
+3. The repairs made after 325f9df on a live portal; the buttons "install" and "remove" there; an update of the version;
+   the pages in a browser's frame.
 4. Not run here: coverage, the live E2E, docker compose: CI does them. pip-audit: no dependency has changed.
-
-## Hand-over: the live check
-
-First step: on the test portal's machine, a build of this branch with `BITRIX24_APP_SELF_HOSTED=true`, then the local rehearsal
-without a tunnel. Its driver was written for the plain event and the bare `member_id`, so before that:
-- setup: open the installation step first (`POST /hooks/bitrix24/events?DOMAIN=…`, `Sec-Fetch-Dest: iframe`, `Origin`, the
-  administrator's `REFRESH_ID`); it subscribes the real portal. Read the address from the portal's `event.get` with the
-  administrator's token and post `ONAPPINSTALL` there, with a key of the same administrator, within a day;
-- rows of the portal: by `portal_account(member_id, host)`, not by `member_id`; the count of the closed setting too;
-- the case of an inner `Host` and of somebody else's public one: connections stay active, nothing reaches the receiver;
-- a removal both sides know of is found at once while the portal knows our key; with a key an hour old it waits 7 days;
-- new cases: the setting off again; an opening under another name of the portal reads 409.
-
-No need to repeat: what the first report calls seen live, and the comparison of the cloud with the old code (304 scenarios, by
-the narrow check).
 
 ## Doubts
 

@@ -1089,6 +1089,37 @@ async def test_what_is_erased_by_its_age_does_not_wait_for_a_portal(
     assert len(slow.asked) <= 2  # one round, not one more for each turn
 
 
+async def test_an_installation_at_one_name_is_no_update_at_another(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    engine: AsyncEngine,
+) -> None:
+    """Seen live: the application stood at two names, its removal never reached us and it was installed again.
+    The portal has one list of subscriptions, so at the second name there is the one of the first."""
+    for portal in (BOX, NEW):
+        await in_use(app, net, engine, portal)
+        net.remove(portal)
+    async with engine.begin() as conn:  # an event has its time in whole seconds
+        await conn.execute(
+            text("UPDATE bitrix24_installs SET installed_at = installed_at - interval '1 hour'")
+        )
+        await conn.execute(
+            text(
+                "UPDATE crm_connections SET meta ="
+                " meta || jsonb_build_object('opened', (meta->>'opened')::bigint - 3600)"
+            )
+        )
+    await install(app, net, BOX, token="apptoken-anew-0123456789")
+    (first,) = subscribed(net, BOX, "ONAPPUNINSTALL")
+    net.handlers.add((NEW, "ONAPPUNINSTALL", first))
+    await install(app, net, NEW, token="apptoken-anew-0123456789")
+    for portal in (BOX, NEW):
+        assert [len(x) for x in await kept_for(engine, portal)] == [1, 0, 0]
+    kept = await in_use(app, net, engine, NEW)  # and an update of it keeps what is there
+    await install(app, net, NEW, token="apptoken-updated-0123456789")
+    assert (await kept_for(engine, NEW))[1:] == kept[1:]
+
+
 async def test_an_installation_made_while_the_server_was_asked_is_not_marked(
     app: FastAPI,  # noqa: F811
     net: B24Net,  # noqa: F811
