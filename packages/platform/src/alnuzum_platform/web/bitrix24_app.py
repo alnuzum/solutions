@@ -58,7 +58,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from alnuzum_crm.bitrix24 import check_portal, portal_host
+from alnuzum_crm.bitrix24 import check_portal, is_cloud, portal_host
 from alnuzum_crm.errors import CrmAuthError, CrmError, CrmRateLimited, CrmUnavailable
 from alnuzum_crm.netguard import BlockedAddress
 from alnuzum_crm.oauth import BAD_PORTAL_ADDRESS, Bitrix24Grant
@@ -448,7 +448,9 @@ def build_bitrix24_router(
         grant = await proven(refresh, portal, member if isinstance(member, str) else "", lang)
         known = await installed_soon(store_of(request), grant.member_id)
         if known is None:
-            raise PageError(409, "e_b24_t", "e_b24_not_installed", lang)
+            # a self-hosted portal without the subscription passes the installation step and sends no event
+            why = "e_b24_not_installed" if is_cloud(portal) else "e_b24_no_subscription"
+            raise PageError(409, "e_b24_t", why, lang)
         if known != portal:
             await store_of(request).portal_moved(grant.member_id, portal)
         return portal, grant

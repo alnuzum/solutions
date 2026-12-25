@@ -270,6 +270,12 @@ _T: dict[str, tuple[str, str]] = {
         "Портал открыт не по тому адресу, под которым он зарегистрирован. Откройте приложение на {portal}.",
         "The portal is open at another address than it is registered with. Open the application at {portal}.",
     ),
+    "e_b24_no_subscription": (
+        "Установка приложения не завершена. Коробочному Битрикс24 нужна действующая подписка «Маркетплейс»: "
+        "проверьте её на портале и установите приложение ещё раз.",
+        "The installation of the application is not finished. A self-hosted Bitrix24 needs an active Market "
+        "subscription: check it on the portal and install the application again.",
+    ),
     "e_b24_not_installed": (
         "Установка приложения на этом портале не завершена. Удалите приложение и установите его снова.",
         "The installation on this portal was not finished. Remove the application and install it again.",

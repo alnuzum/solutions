@@ -551,3 +551,22 @@ async def test_a_name_that_fails_between_the_check_and_the_write_is_said_on_the_
     monkeypatch.setattr(store_module, "check_portal", fails)  # the page has looked at the name already
     page = await open_app(frame(app), net, BOX)
     assert page.status_code == 403 and "не отвечает из интернета" in page.text
+
+
+@pytest.mark.parametrize(
+    ("lang", "words"), [("ru", "действующая подписка «Маркетплейс»"), ("en", "an active Market subscription")]
+)
+async def test_an_opening_without_an_installation_names_the_subscription_to_a_self_hosted_portal(
+    app: FastAPI,  # noqa: F811
+    net: B24Net,  # noqa: F811
+    lang: str,
+    words: str,
+) -> None:
+    """Without it the portal passes the installation step and never sends ``ONAPPINSTALL`` (seen live)."""
+    for portal, said in ((BOX, True), (A, False)):
+        page = await frame(app).post(
+            f"/b24/app?DOMAIN={portal}&LANG={lang}",
+            data={"REFRESH_ID": net.issue(portal)},
+            headers={"origin": f"https://{portal}"},
+        )
+        assert page.status_code == 409 and (words in page.text) is said
