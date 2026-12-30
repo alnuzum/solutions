@@ -283,14 +283,21 @@ async def test_own_crm_refusing_the_keys_turns_the_connection_to_reconnect(
     assert (await b.order(f"conn:{conn.id}", sample="order-ru.xlsx")).status_code == 409
 
 
-async def test_demo_write_that_failed_can_be_tried_again(make: Any) -> None:
-    h = await make(choose_first())
+async def test_demo_write_that_failed_can_be_tried_again(make: Any, engine: AsyncEngine) -> None:
+    """The first attempt may have made the deal without an answer: the second one looks for it, the deals of
+    other runs aside."""
+    h = await make(choose_first(), choose_first())
     b = Browser(h.app)
+    other = run_id(await b.order(sample="order-ru.xlsx"))
+    await b.decide(other, {"action": "write"})
     rid = run_id(await b.order(sample="order-ru.xlsx"))
     h.crm.fail = CrmUnavailable("down", crm="bitrix24")
     assert (await b.decide(rid, {"action": "write"})).headers["location"].endswith("?n=failed")
     h.crm.fail = None
+    assert not hasattr(h.crm, "since")
     assert (await b.decide(rid, {"action": "write"})).headers["location"].endswith("?n=written")
+    ((read,),) = await rows(engine, "SELECT created_at FROM orders_runs WHERE id = :i", i=uuid.UUID(rid))
+    assert (h.crm.since, h.crm.taken) == (read, {"500"})
 
 
 async def test_static_parts_and_the_sample_photo(make: Any) -> None:

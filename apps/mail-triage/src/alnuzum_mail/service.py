@@ -512,6 +512,8 @@ class Mail:
 
         try:
             async with crm_ as crm:
+                if run.status == "failed":  # the first attempt may have written what its error does not say
+                    crm.since, crm.taken = run.created_at, await ms.other_deals(run)
                 if run.demo and plan.kind == "reply":
                     deal = await crm.get_deal(str(plan.deal_id))
                     if not deal.title.startswith(DEMO_PREFIX):  # the demo writes only into its own deals

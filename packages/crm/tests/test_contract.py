@@ -56,7 +56,8 @@ class SinceRecorded(httpx.AsyncBaseTransport):
     ``test_bitrix24_tax_numbers``), and the rest of the batch goes to the recording as the request it was.
 
     A search of deals was a request for each list, now it is three batches: each of their commands takes the
-    next recorded request of its method among those of the searches."""
+    next recorded request of its method among those of the searches. The rows of a deal were not read before
+    one is added to it."""
 
     SEARCHED = ("crm.deal.list", "crm.company.list", "crm.contact.list")
 
@@ -71,6 +72,10 @@ class SinceRecorded(httpx.AsyncBaseTransport):
             self.answered.append("fields")
             field = {"ID": 1, "FIELD_NAME": "RQ_INN", "FIELD_TITLE": "", "IN_SHORT_LIST": "Y", "SORT": 510}
             return httpx.Response(200, json={"result": [field]}, request=request)
+        following = self.replay.calls[self.replay.position]["url"]
+        if method == "crm.deal.productrows.get.json" and following.endswith("/crm.item.productrow.add.json"):
+            self.answered.append("rows")
+            return httpx.Response(200, json={"result": []}, request=request)
         if cmds and {cmd.partition("?")[0] for cmd in cmds.values()} <= set(self.SEARCHED):
             return await self._search(base, cmds, request)
         if set(cmds) != {"inn", "bin", "iin"}:
@@ -120,6 +125,7 @@ async def test_replay_conformance(name: str) -> None:
     # one request more for a company made with a tax number, none for the search of one
     if name == "bitrix24":
         assert since.answered.count("fields") == 1 and "bin, iin" in since.answered
+        assert since.answered.count("rows") == 1
         assert since.answered.count("search") == 3 * 3 - 1  # the title is of no company and no contact
 
 

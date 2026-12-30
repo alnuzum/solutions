@@ -188,6 +188,8 @@ async def test_a_retry_writes_only_what_is_missing(
         assert "Найти сделку" in page and "Демо · Ромашка: электрощитовая" in page
         retry = await b.act(run, "write", deal="11")
     assert retry.headers["location"].endswith("?n=written")
+    # what the first attempt may have left is looked for since the drafts were compared
+    assert [(h.crm.since,)] == await rows(engine, "SELECT created_at FROM contract_runs")
     assert [k for k, _, _ in h.crm.writes] == ["note", "task"]  # one note, one task
     assert sorted(await rows(engine, "SELECT ok FROM crm_writes")) == [(False,), (True,)]
     (steps,) = await rows(engine, "SELECT steps, status FROM contract_runs")

@@ -160,6 +160,7 @@ class RunInfo:
     deal_url: str | None
     error: str | None
     steps: list[str]
+    created_at: datetime
 
     @classmethod
     def of(cls, r: VoiceRun) -> "RunInfo":
@@ -176,6 +177,7 @@ class RunInfo:
             r.deal_url,
             r.error,
             list(r.steps or []),
+            r.created_at,
         )
 
 

@@ -690,6 +690,8 @@ def build(kit: Kit, orders: Orders) -> APIRouter:
         try:
             secrets = await st.secrets(info.id)
             async with kit.connectors.adapter(info, secrets, st) as crm:
+                if item.status == "failed":  # the first attempt may have written what its error does not say
+                    crm.since, crm.taken = item.created_at, await ost.other_deals(item)
                 done = await write(
                     crm,
                     the_plan,

@@ -538,6 +538,18 @@ class MailStore:
             found = await session.scalar(select(MailRun.steps).where(MailRun.id == run_id))
         return list(found or [])
 
+    async def other_deals(self, run: RunInfo) -> frozenset[str]:
+        """The deals other runs made through this connection."""
+        async with self._sessions() as session:
+            found = await session.scalars(
+                select(MailRun.steps).where(
+                    MailRun.connection_id == run.connection_id,
+                    MailRun.id != run.id,
+                    MailRun.steps.is_not(None),
+                )
+            )
+            return frozenset(s.partition(":")[2] for steps in found for s in steps or () if s[:5] == "deal:")
+
     async def finish_writing(
         self, run_id: uuid.UUID, *, ok: bool, deal_url: str | None = None, error: str | None = None
     ) -> None:

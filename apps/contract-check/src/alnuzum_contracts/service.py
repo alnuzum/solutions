@@ -309,6 +309,8 @@ class Contracts:
 
         try:
             async with adapter as crm:
+                if run.status == "failed":  # the first attempt may have written what its error does not say
+                    crm.since = run.created_at
                 if run.demo:
                     deal = await crm.get_deal(run.deal_id)
                     if not deal.title.startswith(DEMO_PREFIX):  # the demo writes only into its own deals

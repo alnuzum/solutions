@@ -290,6 +290,18 @@ class OrderStore:
             ).one_or_none()
         return (frozenset(row[0] or ()), row[1]) if row else (frozenset(), None)
 
+    async def other_deals(self, run: RunInfo) -> frozenset[str]:
+        """The deals other runs made through this connection."""
+        async with self._sessions() as session:
+            found = await session.scalars(
+                select(OrderRun.deal_id).where(
+                    OrderRun.connection_id == run.connection_id,
+                    OrderRun.id != run.id,
+                    OrderRun.deal_id.is_not(None),
+                )
+            )
+            return frozenset(x for x in found if x)
+
     async def finish_writing(
         self,
         run_id: uuid.UUID,
