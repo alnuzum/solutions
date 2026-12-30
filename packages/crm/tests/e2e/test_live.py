@@ -2,6 +2,7 @@
 
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -11,7 +12,7 @@ import pytest
 from alnuzum_crm.amocrm import AmoCRM, Kommo
 from alnuzum_crm.base import CRM
 from alnuzum_crm.bitrix24 import Bitrix24, parse_webhook
-from alnuzum_crm.netguard import GuardedTransport
+from alnuzum_crm.netguard import GuardedTransport, guarded_transport
 from alnuzum_crm.oauth import zoho_refresh
 from alnuzum_crm.odoo import Odoo
 from alnuzum_crm.testing import (
@@ -19,15 +20,26 @@ from alnuzum_crm.testing import (
     POOL_KEY,
     POOL_NUMBERS,
     TECH_LIMIT,
+    LostAnswer,
     Scrubber,
     check_room,
     clients_in_account,
     describe_jsonrpc,
+    operation,
     run_conformance,
     run_numbers,
 )
 from alnuzum_crm.tokens import MemoryOAuthToken, StaticToken, TokenSet
-from alnuzum_crm.types import CompanyIn, DealIn, DealLine, DealStatus, Leftovers, ProductIn, TaskIn
+from alnuzum_crm.types import (
+    CompanyIn,
+    ContactIn,
+    DealIn,
+    DealLine,
+    DealStatus,
+    Leftovers,
+    ProductIn,
+    TaskIn,
+)
 from alnuzum_crm.zoho import ZohoCRM
 
 from .conftest import Recording, need
@@ -181,7 +193,7 @@ def _phone(tail: str) -> str:
     return f"+998 {PHONE_CODE} {tail[:3]} {tail[3:5]} {tail[5:]}"
 
 
-def _zoho() -> ZohoCRM:
+def _zoho(transport: httpx.AsyncBaseTransport | None = None) -> ZohoCRM:
     env = need("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN")
     accounts = os.environ.get("ZOHO_ACCOUNTS_SERVER", "https://accounts.zoho.com")
 
@@ -192,20 +204,30 @@ def _zoho() -> ZohoCRM:
     return ZohoCRM(
         os.environ.get("ZOHO_API_DOMAIN", "https://developer.zohoapis.com"),
         MemoryOAuthToken(expired, refresh),
+        transport=transport,
     )
 
 
-def _adapter(kind: str) -> CRM:
+def _adapter(kind: str, transport: httpx.AsyncBaseTransport | None = None) -> CRM:
     if kind in ("amocrm", "kommo"):
         prefix, cls = ("AMOCRM", AmoCRM) if kind == "amocrm" else ("KOMMO", Kommo)
         env = need(f"{prefix}_DOMAIN", f"{prefix}_TOKEN")
-        return cls(env[f"{prefix}_DOMAIN"], StaticToken(env[f"{prefix}_TOKEN"], crm=kind))
+        return cls(
+            env[f"{prefix}_DOMAIN"], StaticToken(env[f"{prefix}_TOKEN"], crm=kind), transport=transport
+        )
     if kind == "bitrix24":
-        return Bitrix24(need("B24_WEBHOOK")["B24_WEBHOOK"])
+        return Bitrix24(need("B24_WEBHOOK")["B24_WEBHOOK"], transport=transport)
     if kind == "zoho":
-        return _zoho()
+        return _zoho(transport)
     env = need("ODOO_URL", "ODOO_DB", "ODOO_LOGIN", "ODOO_PASSWORD")
-    return Odoo(env["ODOO_URL"], env["ODOO_DB"], env["ODOO_LOGIN"], env["ODOO_PASSWORD"], trusted_url=True)
+    return Odoo(
+        env["ODOO_URL"],
+        env["ODOO_DB"],
+        env["ODOO_LOGIN"],
+        env["ODOO_PASSWORD"],
+        trusted_url=True,
+        transport=transport,
+    )
 
 
 @pytest.mark.parametrize("kind", ["amocrm", "kommo", "bitrix24", "zoho", "odoo"])
@@ -389,3 +411,90 @@ async def test_purchases_and_a_task_on_the_client(
             assert (await crm.clients(), await crm.open_deals()) == before, (
                 "no company, contact or open deal may be created in a technical account"
             )
+
+
+# --- a record whose answer was lost ---
+
+#: the request that makes each record; after a "|" what it holds, where one method makes two kinds of them
+MAKES = {
+    "bitrix24": {
+        "company": "crm.company.add",
+        "contact": "crm.contact.add",
+        "product": "crm.product.add",
+        "deal": "crm.deal.add",
+        "lines": "crm.item.productrow.add",
+        "note": "crm.timeline.comment.add",
+        "task": "crm.activity.todo.add",
+    },
+    "odoo": {
+        "company": 'res.partner create|"is_company":true',
+        "contact": 'res.partner create|"is_company":false',
+        "product": "product.product create",
+        "deal": "crm.lead create",
+        "lines": "sale.order create",
+        "note": "crm.lead message_post",
+        "task": "mail.activity create",
+    },
+    "zoho": {
+        "company": "POST /Accounts",
+        "contact": "POST /Contacts",
+        "product": "POST /Products",
+        "deal": "POST /Deals",
+        "lines": "POST /Quotes",
+        "note": "POST /Notes",
+        "task": "POST /Tasks",
+    },
+    # companies and contacts are never deleted there, and the catalog of Kommo finds a new product in minutes
+    "amocrm": {"deal": "POST /leads", "note": "POST /leads/notes", "task": "POST /tasks"},
+    "kommo": {"deal": "POST /leads", "note": "POST /leads/notes", "task": "POST /tasks"},
+}
+
+
+def _runs(op: str) -> Callable[[httpx.Request], bool]:
+    name, _, holds = op.partition("|")
+    return lambda request: operation(request) == name and holds.encode() in request.content
+
+
+@pytest.mark.parametrize("kind", ["amocrm", "kommo", "bitrix24", "zoho", "odoo"])
+async def test_a_lost_answer_makes_no_second_record(kind: str, run_id: str) -> None:
+    """The CRM runs each request that makes a record and its answer is lost on the way (a timeout and the 502
+    of a gateway by turns): the request is sent once, and the record found is the one of this run."""
+    wire = guarded_transport() if kind == "bitrix24" else httpx.AsyncHTTPTransport()
+    lost: dict[str, LostAnswer] = {}
+    for n, (what, op) in enumerate(MAKES[kind].items()):
+        wire = lost[what] = LostAnswer(wire, _runs(op), status=502 if n % 2 else None)
+    title = f"E2E lost {run_id}"
+    crm, made = _adapter(kind, wire), Leftovers()
+    contact: str | None = None
+    lines: tuple[DealLine, ...] = ()
+    async with crm:
+        try:
+            if isinstance(crm, AmoCRM):
+                company = await crm.find_company(CompanyIn(f"E2E Co {POOL_KEY}", inn=POOL_NUMBERS[0]))
+                assert company, "the pool company is gone: the conformance run above recreates it"
+            else:
+                company = await crm.create_company(CompanyIn(title))
+                made = replace(made, company_ids=(company,))
+                person = ContactIn(title, email=f"e2e-lost-{run_id}@example.com")
+                contact = await crm.create_contact(person, company_id=company)
+                made = replace(made, contact_ids=(contact,))
+                product = await crm.create_product(ProductIn(title, Decimal(100)))
+                made = replace(made, product_ids=(product,))
+                lines = (DealLine(title, Decimal(3), Decimal(100), product_id=product),)
+            deal = (await crm.create_deal(DealIn(title, company_id=company, contact_id=contact))).id
+            made = replace(made, deal_ids=(deal,))
+            if lines:
+                await crm.add_lines(deal, lines)
+            await crm.add_note(deal, f"{title} · «note» & more\nsecond line")
+            task = await crm.add_task(deal, TaskIn(title, datetime.now(UTC) + timedelta(days=1)))
+            made = replace(made, task_ids=(task,))
+
+            assert {name: asked.sent for name, asked in lost.items()} == dict.fromkeys(lost, 1)
+            history = await crm.deal_history(company_id=company)
+            assert [d.id for d in history if d.title == title] == [deal]
+            read = await crm.get_deal(deal)
+            assert [(x.product_id, x.quantity) for x in read.lines] == [
+                (x.product_id, x.quantity) for x in lines
+            ]
+        finally:
+            await crm.discard(made)

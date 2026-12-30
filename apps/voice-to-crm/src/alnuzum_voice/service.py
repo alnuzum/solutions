@@ -325,6 +325,8 @@ class Voice:
 
         try:
             async with kit.connectors.adapter(info, await st.secrets(info.id), st) as crm:
+                if run.status == "failed":  # the first attempt may have written what its error does not say
+                    crm.since = run.created_at
                 done = await write(crm, result, lang=lang, done=done_before, mark=mark)
                 url = None if run.demo else crm.deal_link(kit.connectors.account_of(info), done.deal_id)
         except CrmError as exc:

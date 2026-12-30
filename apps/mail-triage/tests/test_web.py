@@ -151,15 +151,20 @@ async def test_a_person_overrules_the_class_the_letter_asked_for(make: Any, engi
 async def test_a_retry_after_a_failure_goes_on_into_the_same_deal(make: Any, engine: Any) -> None:
     h: Harness = await make()
     b = Browser(h.app)
+    await b.write(run_id(await b.send()), cls="new", company="1")
+    h.crm.writes.clear()
     run = run_id(await b.send())
     h.crm.fail_on = "note"
     assert await b.write(run, cls="new", company="1") == "failed"
     page = (await b.http.get(f"/ru/mail/{run}")).text
     assert "disabled" in page  # the choice is kept: a retry cannot change it
+    assert "since" not in vars(h.crm)
     assert await b.write(run) == "written"
+    ((read,),) = await rows(engine, "SELECT created_at FROM mail_runs WHERE id = :i", i=uuid.UUID(run))
+    assert (h.crm.since, h.crm.taken) == (read, {"d1"})  # it looks for what the first attempt left
     assert kinds(h) == ["link", "deal", "note", "task"]  # one deal, the note written once
-    steps = (await rows(engine, "SELECT steps FROM mail_runs"))[0][0]
-    assert steps == ["company:1", "contact:c1", f"deal:{h.crm.writes[1][2] and 'd1'}", "note", "task"]
+    ((steps,),) = await rows(engine, "SELECT steps FROM mail_runs WHERE id = :i", i=uuid.UUID(run))
+    assert steps == ["company:1", "contact:c1", "deal:d2", "note", "task"]
 
 
 async def test_a_new_company_makes_the_company_the_contact_and_the_deal(make: Any, engine: Any) -> None:

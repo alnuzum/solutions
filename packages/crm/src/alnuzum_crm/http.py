@@ -1,5 +1,9 @@
 """Shared HTTP core: per-account rate limit, retries on 429/5xx and network errors.
 
+A request that makes a record (``once``) is repeated only when the CRM certainly did not run it: no
+connection, or a refusal for haste. With the answer lost it is ``UNCONFIRMED``, and the adapter looks for the
+record (``CRM._once``).
+
 The core never puts a URL or an exception text into its errors: a Bitrix24 webhook carries its
 secret in the path, and httpx exception texts may quote the URL.
 
@@ -16,7 +20,8 @@ import zlib
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -125,6 +130,10 @@ MAX_READING = 64 * 1024 * 1024
 ANSWER_TOO_LARGE = "ANSWER_TOO_LARGE"
 #: the code of ``CrmUnavailable`` when the server's certificate does not verify
 BAD_CERTIFICATE = "BAD_CERTIFICATE"
+#: the code of ``CrmUnavailable`` when a request that makes a record got no answer: the record may be there
+UNCONFIRMED = "UNCONFIRMED"
+#: no connection was made, so nothing was sent
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 _ZIPPED = ("gzip", "x-gzip", "deflate")
 # they describe the body as it was sent, not the unpacked one
 _OF_THE_WIRE = (b"content-encoding", b"content-length", b"transfer-encoding")
@@ -197,6 +206,8 @@ class HttpCore:
         self.total = total
         self.limiter = limiter
         self.retry = retry or RetryPolicy()
+        #: how far the clock of the server is ahead of ours, by the ``Date`` of its last answer
+        self.skew = timedelta()
         self.http = httpx.AsyncClient(
             base_url=base_url,
             timeout=timeout,
@@ -224,6 +235,11 @@ class HttpCore:
     def too_large(self) -> CrmUnavailable:
         return CrmUnavailable("no usable answer (AnswerTooLarge)", crm=self.crm, code=ANSWER_TOO_LARGE)
 
+    def _set_clock(self, resp: httpx.Response) -> None:
+        with contextlib.suppress(ValueError, TypeError, OverflowError):
+            date = parsedate_to_datetime(resp.headers.get("Date", "")[:64])
+            self.skew = date.replace(tzinfo=date.tzinfo or UTC) - datetime.now(UTC)
+
     async def send(
         self,
         method: str,
@@ -236,10 +252,14 @@ class HttpCore:
         files: Any = None,
         retry_if: Callable[[httpx.Response], bool] | None = None,
         observe: Observer | None = None,
+        once: bool = False,
     ) -> httpx.Response:
         """One request with pacing and retries; the last answer is returned whatever its status. ``retry_if``
         knows an answer that says the limit of the account is reached. What ``observe`` raises is dropped:
-        watching a request never breaks it."""
+        watching a request never breaks it. ``once``: the request makes a record, see the module; a 5xx answer
+        to it is returned as it came."""
+        # nobody knows whether it was run
+        lost = UNCONFIRMED if once else None
 
         def seen(got: httpx.Response | str) -> None:
             if observe is not None:
@@ -261,28 +281,34 @@ class HttpCore:
                 late = isinstance(exc, TimeoutError)
                 what = "TotalTimeout" if late else "AnswerTooLarge" if big else "BadEncoding"
                 seen(what)
-                if big:
+                if big and not once:
                     raise self.too_large() from None
-                raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm) from None
+                raise CrmUnavailable(f"no usable answer ({what})", crm=self.crm, code=lost) from None
             except (httpx.TransportError, ssl.SSLError) as exc:  # the second: a broken record of TLS
                 seen(type(exc).__name__)
                 if _bad_certificate(exc):
                     raise CrmUnavailable(
                         "the certificate of the server is not valid", crm=self.crm, code=BAD_CERTIFICATE
                     ) from None
-                if attempt < self.retry.max_retries:
+                sent = not isinstance(exc, _NOT_SENT)
+                if attempt < self.retry.max_retries and not (once and sent):
                     attempt += 1
                     await asyncio.sleep(self.retry.delay(attempt, None))
                     continue
-                raise CrmUnavailable(f"unreachable ({type(exc).__name__})", crm=self.crm) from None
+                raise CrmUnavailable(
+                    f"unreachable ({type(exc).__name__})", crm=self.crm, code=lost if sent else None
+                ) from None
             except asyncio.CancelledError:  # the caller stopped waiting: the request went out all the same
                 seen("Cancelled")
                 raise
             seen(resp)
+            self._set_clock(resp)
             limited = retry_if is not None and retry_if(resp)
             if limited:
                 self.limiter.refused()
-            if (limited or resp.status_code in self.retry.statuses) and attempt < self.retry.max_retries:
+            # 429 is a refusal as well; after any other failure the record may be there
+            again = limited or resp.status_code in ({429} if once else self.retry.statuses)
+            if again and attempt < self.retry.max_retries:
                 attempt += 1
                 await asyncio.sleep(self.retry.delay(attempt, resp.headers.get("Retry-After")))
                 continue

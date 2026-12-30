@@ -30,7 +30,7 @@ import hashlib
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -61,7 +61,12 @@ from alnuzum_crm.base import (
     record_id,
     ref,
     require_one,
+    round_money,
+    same_due,
+    same_email,
     same_name,
+    same_phone,
+    same_text,
     search_text,
 )
 from alnuzum_crm.errors import (
@@ -358,6 +363,12 @@ def _nested(method: str, body: dict[str, Any]) -> dict[str, int]:
     return dict(Counter(n for n in names if re.fullmatch(r"[a-z0-9_.]+", n)))
 
 
+def _makes(method: str, body: dict[str, Any]) -> bool:
+    """Whether a request makes a record: a method of the REST does when its name ends with ``add``, a batch
+    when one inside it does."""
+    return any(name.endswith(".add") for name in (method, *_nested(method, body)))
+
+
 def _dt(value: Any) -> datetime | None:
     try:
         return datetime.fromisoformat(cut(value, 64)) if value else None
@@ -382,7 +393,7 @@ def _field(key: str, value: Any) -> Any:
     if isinstance(value, list):  # PHONE, EMAIL, WEB
         return [{"VALUE": cut(v.get("VALUE"))} for v in value[:VALUES_LIMIT] if isinstance(v, dict)]
     if isinstance(value, str):
-        return cut(value, DESCRIPTION_LIMIT if key == "DESCRIPTION" else TEXT_LIMIT)
+        return cut(value, DESCRIPTION_LIMIT if key in ("DESCRIPTION", "COMMENT") else TEXT_LIMIT)
     return value if isinstance(value, int | float) else None
 
 
@@ -526,6 +537,8 @@ def _tax_numbers(row: dict[str, Any]) -> list[str]:
     return [n for name in TAX_FIELDS.values() if (n := digits(row.get(name)))]
 
 
+#: what tells the rows of a deal apart: the product, how many, the price
+RowKind = tuple[str, Decimal, Decimal]
 #: what one line of a deal takes in memory without its name, rounded up
 LINE_WEIGHT = 1000
 NO_BBCODE = str.maketrans({"[": "［", "]": "］"})  # fullwidth brackets read the same, parse as text
@@ -643,7 +656,12 @@ class Bitrix24(CRM):
 
         try:
             return await self._core.send(
-                "POST", f"{self._base}/{method}.json", json=body, retry_if=_limit_answer, observe=journal
+                "POST",
+                f"{self._base}/{method}.json",
+                json=body,
+                retry_if=_limit_answer,
+                observe=journal,
+                once=_makes(method, body),
             )
         except BlockedAddress:  # nothing was sent; the same words as for a portal that does not answer
             raise CrmUnavailable("unreachable", crm=self.kind.value) from None
@@ -849,6 +867,35 @@ class Bitrix24(CRM):
             raise bad_answer(self.kind.value)
         return made
 
+    async def _add(
+        self, method: str, params: dict[str, Any], look: Callable[[datetime], Awaitable[str | None]]
+    ) -> str:
+        """A record made once (``CRM._once``)."""
+
+        async def make() -> str:
+            result = await self._result(method, params)
+            return self._made(result.get("id") if isinstance(result, dict) else result)
+
+        return await self._once(make, look)
+
+    async def _lately(
+        self,
+        method: str,
+        flt: dict[str, Any],
+        fields: list[str],
+        since: datetime,
+        same: Callable[[dict[str, Any]], bool],
+        *,
+        made: str = "DATE_CREATE",
+        limit: int = 4 * PAGE,
+    ) -> str | None:
+        """The record of a list made since a moment that is the ``same``. The values are compared here again:
+        a portal passes over a filter it does not know."""
+        rows = await self._list(
+            method, {"filter": flt, "select": ["ID", made, *fields], "order": {"ID": "DESC"}}, limit
+        )
+        return next(iter(self._new(rows, since, lambda r: _dt(r.get(made)), same)), None)
+
     # --- companies and contacts ---
 
     async def find_company(self, company: CompanyIn) -> str | None:
@@ -867,11 +914,14 @@ class Bitrix24(CRM):
         )
         ids = sorted(int(r["ID"]) for r in rows if same_name(cut(r.get("TITLE")), company.name))
         if ids and company.inn:
-            # a name match counts only when the company has no tax number or the same one
-            reqs = await self._tax_of(ids, known)
-            other = {int(r["ENTITY_ID"] or 0) for r in reqs if set(_tax_numbers(r)) - {digits(company.inn)}}
-            ids = [i for i in ids if i not in other]
+            ids = await self._not_another(ids, company.inn, known)
         return str(ids[0]) if ids else None
+
+    async def _not_another(self, ids: list[int], inn: str, known: list[str]) -> list[int]:
+        """A name match counts only when the company has no tax number or the same one."""
+        reqs = await self._tax_of(ids, known)
+        other = {int(r["ENTITY_ID"] or 0) for r in reqs if set(_tax_numbers(r)) - {digits(inn)}}
+        return [i for i in ids if i not in other]
 
     async def _tax_of(self, ids: list[int], known: list[str]) -> list[dict[str, Any]]:
         """The tax numbers of companies, in the fields the portal answered about."""
@@ -919,7 +969,24 @@ class Bitrix24(CRM):
             fields["PHONE"] = [{"VALUE": company.phone, "VALUE_TYPE": "WORK"}]
         if company.email:
             fields["EMAIL"] = [{"VALUE": company.email, "VALUE_TYPE": "WORK"}]
-        company_id = self._made(await self._result("crm.company.add", {"fields": fields}))
+
+        async def look(since: datetime) -> str | None:
+            found = await self._lately(
+                "crm.company.list",
+                {"TITLE": company.name},
+                ["TITLE"],
+                since,
+                lambda r: same_name(cut(r.get("TITLE")), company.name),
+            )
+            if (
+                found
+                and company.inn
+                and not await self._not_another([int(found)], company.inn, list(TAX_FIELDS.values()))
+            ):
+                return None
+            return found
+
+        company_id = await self._add("crm.company.add", {"fields": fields}, look)
         preset = await self._org_preset() if company.inn else None
         if company.inn and preset:
             req = {
@@ -930,12 +997,17 @@ class Bitrix24(CRM):
             }
             number = digits(company.inn)
             field_name = await self._tax_field(preset, number)
+
+            async def kept(_since: datetime) -> str | None:
+                rows = await self._tax_of([int(company_id)], [field_name])
+                return next((company_id for r in rows if number in _tax_numbers(r)), None)
+
             try:
-                await self._result("crm.requisite.add", {"fields": {**req, field_name: number}})
+                await self._add("crm.requisite.add", {"fields": {**req, field_name: number}}, kept)
             except CrmError as exc:
                 if field_name == "RQ_INN" or _busy(exc):
                     raise
-                await self._result("crm.requisite.add", {"fields": {**req, "RQ_INN": number}})
+                await self._add("crm.requisite.add", {"fields": {**req, "RQ_INN": number}}, kept)
         return company_id
 
     async def find_companies(
@@ -1060,12 +1132,19 @@ class Bitrix24(CRM):
 
     async def link_contact(self, contact_id: str, company_id: str) -> bool:
         crm = self.kind.value
-        bound = await self._result("crm.contact.company.items.get", {"id": int(record_id(contact_id, crm))})
-        if bound:
+        contact, company = int(record_id(contact_id, crm)), int(record_id(company_id, crm))
+        if await self._result("crm.contact.company.items.get", {"id": contact}):
             return False
-        fields = {"COMPANY_ID": int(record_id(company_id, crm))}
-        await self._result("crm.contact.company.add", {"id": int(contact_id), "fields": fields})
-        return True
+
+        async def make() -> bool:
+            await self._result("crm.contact.company.add", {"id": contact, "fields": {"COMPANY_ID": company}})
+            return True
+
+        async def look(_since: datetime) -> bool | None:
+            rows = _items(await self._result("crm.contact.company.items.get", {"id": contact}))
+            return any(r.get("COMPANY_ID") == str(company) for r in rows) or None
+
+        return await self._once(make, look)
 
     async def create_contact(self, contact: ContactIn, *, company_id: str | None = None) -> str:
         fields: dict[str, Any] = {"NAME": contact.name}
@@ -1075,7 +1154,24 @@ class Bitrix24(CRM):
             fields["PHONE"] = [{"VALUE": contact.phone, "VALUE_TYPE": "WORK"}]
         if company_id:
             fields["COMPANY_ID"] = int(company_id)
-        return self._made(await self._result("crm.contact.add", {"fields": fields}))
+
+        def same(row: dict[str, Any]) -> bool:
+            if contact.email or contact.phone:
+                return (
+                    not contact.email or any(same_email(v["VALUE"], contact.email) for v in row["EMAIL"])
+                ) and (not contact.phone or any(same_phone(v["VALUE"], contact.phone) for v in row["PHONE"]))
+            return same_name(cut(row.get("NAME")), contact.name)
+
+        async def look(since: datetime) -> str | None:
+            return await self._lately(
+                "crm.contact.list",
+                {"EMAIL": contact.email.strip()} if contact.email else {"NAME": contact.name},
+                ["NAME", "EMAIL", "PHONE"],
+                since,
+                lambda r: same({"EMAIL": [], "PHONE": [], **r}),
+            )
+
+        return await self._add("crm.contact.add", {"fields": fields}, look)
 
     # --- catalog ---
 
@@ -1132,16 +1228,35 @@ class Bitrix24(CRM):
             section = next((i for i, n in sections.items() if n == product.category), None)
             # not made when the portal cannot list them: it could be the second of that name
             if section is None and not self._sections_unknown:
-                section = self._made(
-                    await self._result(
-                        "crm.productsection.add",
-                        {"fields": {"NAME": product.category, "CATALOG_ID": await self._catalog_id()}},
-                    )
+
+                async def listed(_since: datetime) -> str | None:
+                    self._sections = None
+                    names = await self._section_names()
+                    return next((i for i, n in names.items() if n == product.category), None)
+
+                section = await self._add(
+                    "crm.productsection.add",
+                    {"fields": {"NAME": product.category, "CATALOG_ID": await self._catalog_id()}},
+                    listed,
                 )
                 sections[section] = product.category
             if section is not None:
                 fields["SECTION_ID"] = int(section)
-        pid = self._made(await self._result("crm.product.add", {"fields": fields}))
+
+        async def look(since: datetime) -> str | None:
+            return await self._lately(
+                "crm.product.list",
+                {"NAME": product.name},
+                ["NAME", "PRICE", "XML_ID"],
+                since,
+                lambda r: (
+                    same_name(cut(r.get("NAME")), product.name)
+                    and dec(r.get("PRICE")) == product.price
+                    and (not product.sku or r.get("XML_ID") == product.sku)
+                ),
+            )
+
+        pid = await self._add("crm.product.add", {"fields": fields}, look)
         if product.stock is not None:
             await self._result(
                 "catalog.product.update", {"id": int(pid), "fields": {"quantity": float(product.stock)}}
@@ -1272,7 +1387,23 @@ class Bitrix24(CRM):
             fields["CATEGORY_ID"] = int(pipeline.group(1)) if pipeline else 0
         if deal.responsible_id:
             fields["ASSIGNED_BY_ID"] = int(record_id(deal.responsible_id, self.kind.value))
-        deal_id = self._made(await self._result("crm.deal.add", {"fields": fields}))
+
+        async def look(since: datetime) -> str | None:
+            return await self._lately(
+                "crm.deal.list",
+                {"TITLE": deal.title},
+                DEAL_FIELDS,
+                since,
+                lambda r: (
+                    r["ID"] not in self.taken
+                    and same_name(cut(r.get("TITLE")), deal.title)
+                    and dec(r.get("OPPORTUNITY")) == round_money(deal.amount)
+                    and int(r.get("COMPANY_ID") or 0) == int(deal.company_id or 0)
+                    and int(r.get("CONTACT_ID") or 0) == int(deal.contact_id or 0)
+                ),
+            )
+
+        deal_id = await self._add("crm.deal.add", {"fields": fields}, look)
         if deal.lines:
             rows = [
                 {
@@ -1345,26 +1476,58 @@ class Bitrix24(CRM):
             "COMMENT": file.name,
             "FILES": [[file.name, base64.b64encode(file.content).decode()]],
         }
-        return self._made(await self._result("crm.timeline.comment.add", {"fields": fields}))
+        return await self._comment(deal_id, fields)
+
+    async def _comment(self, deal_id: str, fields: dict[str, Any]) -> str:
+        """A comment in the timeline of a deal, with a file or without."""
+
+        async def look(since: datetime) -> str | None:
+            return await self._lately(
+                "crm.timeline.comment.list",
+                {"ENTITY_ID": int(deal_id), "ENTITY_TYPE": "deal"},
+                ["COMMENT"],
+                since,
+                lambda r: same_text(r.get("COMMENT"), fields["COMMENT"]),
+                made="CREATED",
+                limit=PAGE,  # long texts
+            )
+
+        return await self._add("crm.timeline.comment.add", {"fields": fields}, look)
 
     async def add_note(self, deal_id: str, text: str) -> str:
         # the timeline renders BBCode: a note quoting a person must not become a link or a picture there
         plain = text.translate(NO_BBCODE)
         fields = {"ENTITY_ID": int(deal_id), "ENTITY_TYPE": "deal", "COMMENT": plain}
-        return self._made(await self._result("crm.timeline.comment.add", {"fields": fields}))
+        return await self._comment(deal_id, fields)
 
     async def add_task(self, deal_id: str, task: TaskIn) -> str:
+        return await self._todo(2, int(deal_id), task)
+
+    async def _todo(self, owner_type: int, owner_id: int, task: TaskIn) -> str:
         params: dict[str, Any] = {
-            "ownerTypeId": 2,
-            "ownerId": int(deal_id),
+            "ownerTypeId": owner_type,
+            "ownerId": owner_id,
             "deadline": task.due.isoformat(timespec="seconds"),
             "title": task.text[:250],
             "description": task.text,
         }
         if task.responsible_id:
-            params["responsibleId"] = int(task.responsible_id)
-        result = await self._result("crm.activity.todo.add", params)
-        return self._made(result["id"] if isinstance(result, dict) else result)
+            params["responsibleId"] = int(record_id(task.responsible_id, self.kind.value))
+
+        async def look(since: datetime) -> str | None:
+            return await self._lately(
+                "crm.activity.list",
+                {"OWNER_TYPE_ID": owner_type, "OWNER_ID": owner_id},
+                ["SUBJECT", "DESCRIPTION", "DEADLINE"],
+                since,
+                lambda r: (
+                    same_text(r.get("DESCRIPTION") or r.get("SUBJECT"), task.text)
+                    and same_due(_dt(r.get("DEADLINE")), task.due, since)
+                ),
+                made="CREATED",
+            )
+
+        return await self._add("crm.activity.todo.add", params, look)
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
@@ -1493,7 +1656,14 @@ class Bitrix24(CRM):
     async def add_lines(self, deal_id: str, lines: tuple[DealLine, ...]) -> None:
         catalog_lines(lines, self.kind.value)
         owner = int(record_id(deal_id, self.kind.value))
+        # a row carries no time: one whose answer was lost is known by a row more of its kind than before
+        had: Counter[RowKind] | None = None
+        with contextlib.suppress(CrmUnsupported):
+            had = await self._row_counts(owner)
         for line in lines:
+            kind = (str(int(str(line.product_id))), line.quantity, round_money(line.unit_price))
+            if had is not None:
+                had[kind] += 1
             fields = {
                 "ownerType": "D",
                 "ownerId": owner,
@@ -1501,7 +1671,20 @@ class Bitrix24(CRM):
                 "price": float(line.unit_price),
                 "quantity": float(line.quantity),
             }
-            await self._result("crm.item.productrow.add", {"fields": fields})
+
+            async def make(fields: dict[str, Any] = fields) -> bool:
+                await self._result("crm.item.productrow.add", {"fields": fields})
+                return True
+
+            async def look(_since: datetime, kind: RowKind = kind) -> bool | None:
+                return (had is not None and (await self._row_counts(owner))[kind] >= had[kind]) or None
+
+            await self._once(make, look)
+
+    async def _row_counts(self, deal: int) -> Counter[RowKind]:
+        rows = _items(await self._result("crm.deal.productrows.get", {"id": deal}))
+        lines = [self._line(r) for r in rows]
+        return Counter((x.product_id or "", x.quantity, round_money(x.unit_price)) for x in lines)
 
     # --- cleanup ---
 
@@ -1605,17 +1788,7 @@ class Bitrix24(CRM):
         self, task: TaskIn, *, company_id: str | None = None, contact_id: str | None = None
     ) -> str:
         owner_type, owner_id = self._owner_type(company_id, contact_id, self.kind.value)
-        params: dict[str, Any] = {
-            "ownerTypeId": owner_type,
-            "ownerId": owner_id,
-            "deadline": task.due.isoformat(timespec="seconds"),
-            "title": task.text[:250],
-            "description": task.text,
-        }
-        if task.responsible_id:
-            params["responsibleId"] = int(record_id(task.responsible_id, self.kind.value))
-        result = await self._result("crm.activity.todo.add", params)
-        return self._made(result["id"] if isinstance(result, dict) else result)
+        return await self._todo(owner_type, owner_id, task)
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None

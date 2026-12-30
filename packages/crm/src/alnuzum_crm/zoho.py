@@ -11,7 +11,7 @@ What differs from other CRMs, checked live:
 - an access token lives an hour and Zoho issues at most ten per ten minutes per refresh token.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -33,9 +33,12 @@ from alnuzum_crm.base import (
     positive,
     record_id,
     require_one,
+    round_money,
+    same_due,
     same_email,
     same_name,
     same_phone,
+    same_text,
     search_text,
 )
 from alnuzum_crm.errors import (
@@ -112,11 +115,17 @@ def _forecast(kind: str) -> DealStatus:
     )
 
 
+#: quotes of one subject read whole to tell which one was lost
+QUOTES = 20
 DEAL_FIELDS = "id,Deal_Name,Stage,Amount,Account_Name,Contact_Name"
 
 
 def _lookup_name(value: Any) -> str | None:
     return str(value["name"]) if isinstance(value, dict) and value.get("name") else None
+
+
+def _lookup_id(value: Any) -> str | None:
+    return str(value["id"]) if isinstance(value, dict) and value.get("id") else None
 
 
 class ZohoCRM(CRM):
@@ -178,7 +187,12 @@ class ZohoCRM(CRM):
         refreshed = False
         while True:
             resp = await self._core.send(
-                method, path, headers={"Authorization": f"Zoho-oauthtoken {token}"}, **kw
+                method,
+                path,
+                headers={"Authorization": f"Zoho-oauthtoken {token}"},
+                # an upsert finds the record of the first request by its key
+                once=method == "POST" and not path.endswith("/upsert"),
+                **kw,
             )
             if (
                 resp.status_code == 401
@@ -237,9 +251,37 @@ class ZohoCRM(CRM):
                 text = f"{item.get('code')}: {item.get('message')}" + (f" ({field})" if field else "")
                 raise CrmValidationError(text[:400], crm=self.kind.value, code=str(item.get("code")))
 
-    async def _create(self, module: str, record: dict[str, Any]) -> str:
-        data = await self._request("POST", f"/{module}", json={"data": [record]})
-        return str(data["data"][0]["details"]["id"])
+    async def _create(
+        self,
+        module: str,
+        record: dict[str, Any],
+        fields: str,
+        same: Callable[[dict[str, Any], datetime], bool],
+        *,
+        listed: str | None = None,
+    ) -> str:
+        """A record made once (``CRM._once``)."""
+
+        async def make() -> str:
+            data = await self._request("POST", f"/{module}", json={"data": [record]})
+            return str(data["data"][0]["details"]["id"])
+
+        async def look(since: datetime) -> str | None:
+            made = await self._lately(listed or f"/{module}", fields, since, same)
+            return made[0] if made else None
+
+        return await self._once(make, look)
+
+    async def _lately(
+        self, path: str, fields: str, since: datetime, same: Callable[[dict[str, Any], datetime], bool]
+    ) -> list[str]:
+        """The records of a list made since a moment that are the ``same``: among the newest 200 of a
+        module, or in a related list (``listed``). Lists do not lag behind a write as the search does."""
+        params: dict[str, Any] = {"fields": f"id,Created_Time,{fields}", "per_page": 200}
+        if path.count("/") == 1:
+            params |= {"sort_by": "Created_Time", "sort_order": "desc"}
+        rows = (await self._request("GET", path, params=params) or {}).get("data") or []
+        return self._new(rows, since, lambda r: _dt(r.get("Created_Time")), lambda r: same(r, since))
 
     async def _upsert(self, module: str, record: dict[str, Any], key: str) -> Ref:
         data = await self._request(
@@ -315,7 +357,16 @@ class ZohoCRM(CRM):
         return record
 
     async def create_company(self, company: CompanyIn) -> str:
-        return await self._create("Accounts", await self._company_record(company))
+        inn_field = await self._inn() if company.inn else None
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            inn = digits(str(row.get(inn_field) or "")) if inn_field else ""
+            return same_name(str(row.get("Account_Name", "")), company.name) and (
+                inn in ("", digits(company.inn))
+            )
+
+        fields = f"Account_Name,{inn_field}" if inn_field else "Account_Name"
+        return await self._create("Accounts", await self._company_record(company), fields, same)
 
     async def _create_company_ref(self, company: CompanyIn) -> Ref:
         # a company written seconds ago is not searchable yet: upsert never duplicates it
@@ -407,13 +458,22 @@ class ZohoCRM(CRM):
         return record
 
     async def create_contact(self, contact: ContactIn, *, company_id: str | None = None) -> str:
-        return await self._create("Contacts", self._contact_record(contact, company_id))
+        record = self._contact_record(contact, company_id)
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            return (
+                all((row.get(k) or None) == record.get(k) for k in ("First_Name", "Last_Name"))
+                and (not contact.email or same_email(row.get("Email"), contact.email))
+                and (not contact.phone or same_phone(row.get("Phone"), contact.phone))
+            )
+
+        return await self._create("Contacts", record, "First_Name,Last_Name,Email,Phone", same)
 
     async def _create_contact_ref(self, contact: ContactIn, company_id: str | None) -> Ref:
         record = self._contact_record(contact, company_id)
         if contact.email:
             return await self._upsert("Contacts", record, "Email")
-        return Ref(await self._create("Contacts", record), True)
+        return Ref(await self.create_contact(contact, company_id=company_id), True)
 
     # --- catalog ---
 
@@ -427,7 +487,16 @@ class ZohoCRM(CRM):
             record["Description"] = product.description
         if product.stock is not None:
             record["Qty_in_Stock"] = float(product.stock)
-        return await self._create("Products", record)
+        return await self._create(
+            "Products",
+            record,
+            "Product_Name,Product_Code,Unit_Price",
+            lambda r, _since: (
+                same_name(str(r.get("Product_Name", "")), product.name)
+                and dec(r.get("Unit_Price")) == product.price
+                and (r.get("Product_Code") or None) == (product.sku or None)
+            ),
+        )
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -496,7 +565,17 @@ class ZohoCRM(CRM):
             record["Currency"] = deal.currency
         if deal.responsible_id:
             record["Owner"] = {"id": record_id(deal.responsible_id, self.kind.value)}
-        deal_id = await self._create("Deals", record)
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            return (
+                str(row["id"]) not in self.taken
+                and row.get("Deal_Name") == record["Deal_Name"]
+                and dec(row.get("Amount")) == round_money(deal.amount)
+                and _lookup_id(row.get("Account_Name")) == (deal.company_id or None)
+                and _lookup_id(row.get("Contact_Name")) == (deal.contact_id or None)
+            )
+
+        deal_id = await self._create("Deals", record, "Deal_Name,Amount,Account_Name,Contact_Name", same)
         if deal.lines:
             items = [
                 {
@@ -516,8 +595,36 @@ class ZohoCRM(CRM):
                 quote_rec["Account_Name"] = {"id": deal.company_id}
             if deal.contact_id:
                 quote_rec["Contact_Name"] = {"id": deal.contact_id}
-            await self._create("Quotes", quote_rec)
+            await self._create_quote(deal_id, quote_rec)
         return CreatedDeal(deal_id, tuple(created))
+
+    async def _create_quote(self, deal_id: str, record: dict[str, Any]) -> str:
+        """A quote of a deal, made once. Two quotes of a deal may have one subject: the items are compared."""
+
+        def items(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return sorted(
+                (_lookup_id(x.get("Product_Name")) or "", dec(x.get("Quantity")), dec(x.get("List_Price")))
+                for x in rows
+            )
+
+        async def make() -> str:
+            data = await self._request("POST", "/Quotes", json={"data": [record]})
+            return str(data["data"][0]["details"]["id"])
+
+        async def look(since: datetime) -> str | None:
+            quotes = await self._lately(
+                f"/Deals/{self._id(deal_id)}/Quotes",
+                "Subject",
+                since,
+                lambda r, _since: r.get("Subject") == record["Subject"],
+            )
+            for found in quotes[:QUOTES]:
+                quote_row = (await self._request("GET", f"/Quotes/{self._id(found)}"))["data"][0]
+                if items(quote_row.get("Quoted_Items") or []) == items(record["Quoted_Items"]):
+                    return found
+            return None
+
+        return await self._once(make, look)
 
     def _deal(self, row: dict[str, Any], stages: dict[str, str], lines: tuple[DealLine, ...] = ()) -> Deal:
         status = _forecast(stages.get(str(row.get("Stage", "")), "Open"))
@@ -582,19 +689,34 @@ class ZohoCRM(CRM):
     # --- files, notes, tasks ---
 
     async def attach_file(self, deal_id: str, file: FileIn) -> str:
-        data = await self._request(
-            "POST",
-            f"/Deals/{self._id(deal_id)}/Attachments",
-            files={"file": (file.name, file.content, file.mime_type)},
-        )
-        return str(data["data"][0]["details"]["id"])
+        path = f"/Deals/{self._id(deal_id)}/Attachments"
+
+        async def make() -> str:
+            data = await self._request(
+                "POST", path, files={"file": (file.name, file.content, file.mime_type)}
+            )
+            return str(data["data"][0]["details"]["id"])
+
+        async def look(since: datetime) -> str | None:
+            made = await self._lately(
+                path, "File_Name", since, lambda r, _since: r.get("File_Name") == file.name
+            )
+            return made[0] if made else None
+
+        return await self._once(make, look)
 
     async def add_note(self, deal_id: str, text: str) -> str:
         record = {
             "Note_Content": text,
             "Parent_Id": {"module": {"api_name": "Deals"}, "id": self._id(deal_id)},
         }
-        return await self._create("Notes", record)
+        return await self._create(
+            "Notes",
+            record,
+            "Note_Content",
+            lambda r, _since: same_text(r.get("Note_Content"), text),
+            listed=f"/Deals/{self._id(deal_id)}/Notes",
+        )
 
     async def add_task(self, deal_id: str, task: TaskIn) -> str:
         record: dict[str, Any] = {
@@ -606,7 +728,21 @@ class ZohoCRM(CRM):
         }
         if task.responsible_id:
             record["Owner"] = {"id": task.responsible_id}
-        return await self._create("Tasks", record)
+        return await self._create_task(f"/Deals/{self._id(deal_id)}", record, task)
+
+    async def _create_task(self, owner: str, record: dict[str, Any], task: TaskIn) -> str:
+        # Zoho keeps the day of a deadline alone
+        due = datetime.combine(task.due.date(), datetime.min.time(), UTC)
+        return await self._create(
+            "Tasks",
+            record,
+            "Subject,Due_Date",
+            lambda r, since: (
+                same_text(r.get("Subject"), record["Subject"])
+                and same_due(_dt(r.get("Due_Date")), due, since)
+            ),
+            listed=f"{owner}/Tasks",
+        )
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
@@ -693,7 +829,7 @@ class ZohoCRM(CRM):
         for key in ("Account_Name", "Contact_Name"):
             if isinstance(row.get(key), dict) and row[key].get("id"):
                 quote[key] = {"id": self._id(str(row[key]["id"]))}
-        await self._create("Quotes", quote)
+        await self._create_quote(deal_id, quote)
 
     # --- cleanup ---
 
@@ -822,7 +958,7 @@ class ZohoCRM(CRM):
             record["Who_Id"] = {"id": owner_id}
         if task.responsible_id:
             record["Owner"] = {"id": record_id(task.responsible_id, self.kind.value)}
-        return await self._create("Tasks", record)
+        return await self._create_task(f"/{module}/{owner_id}", record, task)
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None

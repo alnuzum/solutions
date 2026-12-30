@@ -13,7 +13,7 @@ What differs from other CRMs, checked live:
 
 import asyncio
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -36,9 +36,11 @@ from alnuzum_crm.base import (
     positive,
     record_id,
     require_one,
+    same_due,
     same_email,
     same_name,
     same_phone,
+    same_text,
     search_text,
 )
 from alnuzum_crm.errors import (
@@ -132,6 +134,11 @@ def _inn_compatible(want: str | None, have: list[str]) -> bool:
     return not want or not known or digits(want) in known
 
 
+#: a POST that makes no record: a link of the same pair replaces the one there (checked live), a deletion, the
+#: address for an upload
+_REPEATABLE = re.compile(r"/(?:link|unlink|v1\.0/sessions|api/v2/catalog_elements)$")
+
+
 def _platform_url(url: str) -> bool:
     if not url.startswith("https://"):
         return False
@@ -141,6 +148,10 @@ def _platform_url(url: str) -> bool:
 
 def _ts(value: Any) -> datetime | None:
     return datetime.fromtimestamp(int(value), UTC) if value else None
+
+
+def _made_at(row: dict[str, Any]) -> datetime | None:
+    return _ts(row.get("created_at"))
 
 
 def _status(status_id: int) -> DealStatus:
@@ -206,7 +217,13 @@ class AmoCRM(CRM):
         token = await self._tokens.token()
         refreshed = False
         while True:
-            resp = await self._core.send(method, url, headers={"Authorization": f"Bearer {token}"}, **kw)
+            resp = await self._core.send(
+                method,
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                once=method == "POST" and not _REPEATABLE.search(url),
+                **kw,
+            )
             if resp.status_code == 401 and not refreshed:
                 refreshed = True
                 token = await self._tokens.refresh(token)
@@ -253,11 +270,31 @@ class AmoCRM(CRM):
                 break
         return out
 
-    async def _first_id(self, method: str, url: str, key: str, body: Any) -> str:
-        items = await self._embedded(method, url, key, json=body)
-        if not items:
-            raise CrmError("empty answer to a create", crm=self.kind.value)
-        return str(items[0]["id"])
+    async def _add(
+        self,
+        path: str,
+        key: str,
+        item: dict[str, Any],
+        same: Callable[[dict[str, Any], datetime], bool],
+        *,
+        listed: str | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> str:
+        """A record made once (``CRM._once``): one whose answer was lost is the ``same`` among the newest of
+        the list ``listed``."""
+
+        async def make() -> str:
+            items = await self._embedded("POST", path, key, json=[item])
+            if not items:
+                raise CrmError("empty answer to a create", crm=self.kind.value)
+            return str(items[0]["id"])
+
+        async def look(since: datetime) -> str | None:
+            newest = {"order[id]": "desc", "limit": 250, **(params or {})}
+            rows = await self._embedded("GET", listed or path, key, params=newest)
+            return next(iter(self._new(rows, since, _made_at, lambda r: same(r, since))), None)
+
+        return await self._once(make, look)
 
     # --- account settings, cached ---
 
@@ -339,8 +376,13 @@ class AmoCRM(CRM):
             fields.append({"field_code": "PHONE", "values": [{"value": company.phone, "enum_code": "WORK"}]})
         if company.email:
             fields.append({"field_code": "EMAIL", "values": [{"value": company.email, "enum_code": "WORK"}]})
-        body = [{"name": company.name, "custom_fields_values": fields or None}]
-        return await self._first_id("POST", "/api/v4/companies", "companies", body)
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            inns = _field_values(row, field_id=inn_field) if inn_field else []
+            return same_name(str(row.get("name", "")), company.name) and _inn_compatible(company.inn, inns)
+
+        item = {"name": company.name, "custom_fields_values": fields or None}
+        return await self._add("/api/v4/companies", "companies", item, same)
 
     async def find_companies(
         self,
@@ -458,7 +500,16 @@ class AmoCRM(CRM):
         item: dict[str, Any] = {"name": contact.name, "custom_fields_values": fields or None}
         if company_id:
             item["_embedded"] = {"companies": [{"id": int(company_id)}]}
-        return await self._first_id("POST", "/api/v4/contacts", "contacts", [item])
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            emails, phones = _field_values(row, code="EMAIL"), _field_values(row, code="PHONE")
+            return (
+                same_name(str(row.get("name", "")), contact.name)
+                and (not contact.email or any(same_email(v, contact.email) for v in emails))
+                and (not contact.phone or any(same_phone(v, contact.phone) for v in phones))
+            )
+
+        return await self._add("/api/v4/contacts", "contacts", item, same)
 
     # --- catalog ---
 
@@ -485,17 +536,43 @@ class AmoCRM(CRM):
 
     async def create_product(self, product: ProductIn) -> str:
         cat, price_field = await self._catalog(), await self._price_field_id()
-        body = [
-            self._element_body(
-                product.name,
-                product.price,
-                product.sku,
-                price_field,
-                unit=product.unit,
-                description=product.description,
-            )
-        ]
-        return await self._first_id("POST", f"/api/v4/catalogs/{cat}/elements", "elements", body)
+        body = self._element_body(
+            product.name,
+            product.price,
+            product.sku,
+            price_field,
+            unit=product.unit,
+            description=product.description,
+        )
+        return (await self._add_elements(cat, [body]))[0]
+
+    async def _add_elements(self, cat: int, bodies: list[dict[str, Any]]) -> list[str]:
+        """Elements of the catalog, made once: all of them in one request."""
+        path, price_field = f"/api/v4/catalogs/{cat}/elements", await self._price_field_id()
+
+        async def make() -> list[str]:
+            made = [str(e["id"]) for e in await self._embedded("POST", path, "elements", json=bodies)]
+            if len(made) != len(bodies):
+                raise CrmError("empty answer to a create", crm=self.kind.value)
+            return made
+
+        async def look(since: datetime) -> list[str] | None:
+            found: list[str] = []
+            for body in bodies:
+                price = _field_values(body, field_id=price_field) if price_field else []
+                named = [
+                    e
+                    for e in await self._search(path, "elements", body["name"], max_pages=1)
+                    if same_name(str(e.get("name", "")), body["name"])
+                    and [dec(v) for v in _field_values(e, code="PRICE")] == [dec(v) for v in price]
+                ]
+                made = [i for i in self._new(named, since, _made_at) if i not in found]
+                if not made:
+                    return None
+                found.append(made[0])
+            return found
+
+        return await self._once(make, look)
 
     def _product(self, element: dict[str, Any], currency: str | None) -> Product:
         prices = _field_values(element, code="PRICE")
@@ -575,9 +652,10 @@ class AmoCRM(CRM):
         new_lines = [line for line in deal.lines if not line.product_id]
         created: list[str] = []
         if new_lines:
-            body = [self._element_body(x.name, x.unit_price, x.sku, price_field) for x in new_lines]
-            items = await self._embedded("POST", f"/api/v4/catalogs/{cat}/elements", "elements", json=body)
-            created = [str(e["id"]) for e in items]
+            created = await self._add_elements(
+                await self._catalog(),
+                [self._element_body(x.name, x.unit_price, x.sku, price_field) for x in new_lines],
+            )
         embedded: dict[str, Any] = {"tags": [{"name": t} for t in deal.tags]}
         if deal.contact_id:
             embedded["contacts"] = [{"id": int(deal.contact_id)}]
@@ -594,7 +672,22 @@ class AmoCRM(CRM):
             lead["status_id"] = int(record_id(status, self.kind.value))
         if deal.responsible_id:
             lead["responsible_user_id"] = int(record_id(deal.responsible_id, self.kind.value))
-        deal_id = await self._first_id("POST", "/api/v4/leads", "leads", [lead])
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            kept = row.get("_embedded") or {}
+            company, contact = (
+                next((str(x["id"]) for x in kept.get(key) or []), None) for key in ("companies", "contacts")
+            )
+            # once its products are linked the sum of a deal is counted from them
+            sums = (deal.amount, sum((x.total for x in deal.lines), Decimal(0)))
+            return (
+                str(row["id"]) not in self.taken
+                and any(abs((dec(row.get("price")) or Decimal(0)) - x) < 1 for x in sums)
+                and same_name(str(row.get("name", "")), deal.title)
+                and (company, contact) == (deal.company_id or None, deal.contact_id or None)
+            )
+
+        deal_id = await self._add("/api/v4/leads", "leads", lead, same, params={"with": "contacts"})
         quantities: dict[int, Decimal] = {}
         new_ids = iter(created)
         for line in deal.lines:
@@ -709,20 +802,37 @@ class AmoCRM(CRM):
         return file_uuid
 
     async def add_note(self, deal_id: str, text: str) -> str:
-        body = [{"entity_id": int(deal_id), "note_type": "common", "params": {"text": text}}]
-        return await self._first_id("POST", "/api/v4/leads/notes", "notes", body)
+        item = {"entity_id": int(deal_id), "note_type": "common", "params": {"text": text}}
+        return await self._add(
+            "/api/v4/leads/notes",
+            "notes",
+            item,
+            lambda r, _since: same_text((r.get("params") or {}).get("text"), text),
+            listed=f"/api/v4/leads/{int(deal_id)}/notes",
+        )
 
     async def add_task(self, deal_id: str, task: TaskIn) -> str:
+        return await self._add_task("leads", int(deal_id), task)
+
+    async def _add_task(self, entity: str, owner_id: int, task: TaskIn) -> str:
         item: dict[str, Any] = {
             "text": task.text,
             "complete_till": int(task.due.timestamp()),
-            "entity_id": int(deal_id),
-            "entity_type": "leads",
+            "entity_id": owner_id,
+            "entity_type": entity,
             "task_type_id": 1,
         }
         if task.responsible_id:
-            item["responsible_user_id"] = int(task.responsible_id)
-        return await self._first_id("POST", "/api/v4/tasks", "tasks", [item])
+            item["responsible_user_id"] = int(record_id(task.responsible_id, self.kind.value))
+        return await self._add(
+            "/api/v4/tasks",
+            "tasks",
+            item,
+            lambda r, since: (
+                same_text(r.get("text"), task.text) and same_due(_ts(r.get("complete_till")), task.due, since)
+            ),
+            params={"filter[entity_type]": entity, "filter[entity_id][]": owner_id},
+        )
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
@@ -995,16 +1105,7 @@ class AmoCRM(CRM):
         self, task: TaskIn, *, company_id: str | None = None, contact_id: str | None = None
     ) -> str:
         entity, owner_id = self._owner(company_id, contact_id)
-        item: dict[str, Any] = {
-            "text": task.text,
-            "complete_till": int(task.due.timestamp()),
-            "entity_id": owner_id,
-            "entity_type": entity,
-            "task_type_id": 1,
-        }
-        if task.responsible_id:
-            item["responsible_user_id"] = int(record_id(task.responsible_id, self.kind.value))
-        return await self._first_id("POST", "/api/v4/tasks", "tasks", [item])
+        return await self._add_task(entity, owner_id, task)
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None

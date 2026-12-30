@@ -155,6 +155,51 @@ class MemoryPortal(httpx.AsyncBaseTransport):
         return httpx.Response(200, json={"result": {k: v or [] for k, v in parts.items()}}, request=request)
 
 
+def operation(request: httpx.Request) -> str:
+    """What a request does, whatever the CRM: the method of Bitrix24, "POST <path>", "<model> <method>"."""
+    path = request.url.path
+    if path.endswith("/jsonrpc"):
+        return describe_jsonrpc(request).removeprefix("object.execute_kw ")
+    if "/rest/" in path:
+        return path.rsplit("/", 1)[1].removesuffix(".json")
+    return f"{request.method} {re.sub(r'^/(api|crm)/v[0-9]', '', path)}"
+
+
+class LostAnswer(httpx.AsyncBaseTransport):
+    """A CRM that runs a request and whose answer never arrives: the first request that ``hit`` names reaches
+    it, and the caller gets a timeout, or the 502 of a gateway (``status``)."""
+
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        hit: Callable[[httpx.Request], bool],
+        *,
+        status: int | None = None,
+    ) -> None:
+        self.inner = inner
+        self.hit = hit
+        self.status = status
+        #: how many requests of that kind were sent, the lost one too
+        self.sent = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if not self.hit(request):
+            return await self.inner.handle_async_request(request)
+        self.sent += 1
+        resp = await self.inner.handle_async_request(request)
+        if self.sent > 1:
+            return resp
+        await resp.aread()
+        if not resp.is_success:
+            raise AssertionError(f"the CRM refused the request ({resp.status_code})")
+        if self.status is None:
+            raise httpx.ReadTimeout("the answer is lost", request=request)
+        return httpx.Response(self.status, text="<html>", request=request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
 def describe_jsonrpc(request: httpx.Request) -> str:
     """ "object.execute_kw crm.lead create" for an Odoo JSON-RPC call, "" for anything else."""
     try:

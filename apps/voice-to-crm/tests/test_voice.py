@@ -646,7 +646,9 @@ async def test_a_retry_after_a_partial_write_writes_each_step_once(make: Any, en
     assert "Записано шагов: 1 из 5, повтор допишет остальное" in said and "Ничего не потеряно" not in said
     ((steps, status),) = await rows(engine, "SELECT steps, status FROM voice_runs")
     assert steps == ["line:0"] and status == "failed"
+    assert not hasattr(h.crm, "since")
     await h.update(callback(561, 3, button))  # the retry
+    assert [(h.crm.since,)] == await rows(engine, "SELECT created_at FROM voice_runs")
     assert "Записано" in h.tg.texts()[-1]
     kinds = [(k, v[1][0].name if k == "lines" else None) for k, v in h.crm.writes]
     assert kinds == [("lines", AV16), ("lines", NYM), ("update", None), ("task", None), ("note", None)]
@@ -698,6 +700,8 @@ class FakeAmo:
         if path == "/api/v4/leads/11" and method == "PATCH":
             self.patches.append(body)
             return httpx.Response(200, json={"id": 11})
+        if method == "GET" and path in ("/api/v4/tasks", "/api/v4/leads/11/notes"):
+            return httpx.Response(204)  # what the first attempt may have left
         if path == "/api/v4/tasks":
             self.tasks.append(body)
             return httpx.Response(200, json={"_embedded": {"tasks": [{"id": len(self.tasks)}]}})

@@ -1,6 +1,8 @@
 """The interface every adapter implements, and the matching rules they share."""
 
+import asyncio
 import functools
+import html
 import inspect
 import logging
 import re
@@ -8,12 +10,13 @@ import unicodedata
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from types import TracebackType
 from typing import Any, ClassVar, Self
 
-from alnuzum_crm.errors import CrmError, CrmUnsupported, CrmValidationError
+from alnuzum_crm.errors import CrmError, CrmUnavailable, CrmUnsupported, CrmValidationError
+from alnuzum_crm.http import UNCONFIRMED, HttpCore
 from alnuzum_crm.netguard import BlockedAddress
 from alnuzum_crm.types import (
     AccountInfo,
@@ -42,6 +45,12 @@ from alnuzum_crm.types import (
 )
 
 E2E_TAG = "e2e"
+#: seconds given to look for a record whose answer was lost, and by how much a CRM that keeps whole seconds
+#: may date it before the request
+LOOK_SECONDS = 30
+#: records of a list looked at, the newest
+LOOKED = 250
+WHOLE_SECOND = timedelta(seconds=1)
 
 
 class CRM(ABC):
@@ -53,6 +62,63 @@ class CRM(ABC):
     #: "stock" — products carry the quantity in stock;
     #: "close_date" — a deal keeps a planned closing date (``DealUpdate.close_date``).
     capabilities: ClassVar[frozenset[str]] = frozenset()
+
+    _core: HttpCore
+    #: set by a caller that writes again after a failure: every record is first looked for among those made
+    #: since this moment, and made only when it is not there
+    since: datetime | None = None
+    #: deals the caller knows to be of another write, however alike
+    taken: frozenset[str] = frozenset()
+
+    async def _once[T](
+        self, make: Callable[[], Awaitable[T]], look: Callable[[datetime], Awaitable[T | None]]
+    ) -> T:
+        """A record made once. ``make`` sends the request; when nobody can say whether the CRM ran it,
+        ``look`` finds the record among those made since a moment (the same values, made just now: nobody
+        else's), and with none found the error stands: a second one is never made on a guess."""
+        if self.since is not None and (found := await look(self.since)) is not None:
+            return found
+        began = datetime.now(UTC)
+        try:
+            return await make()
+        except CrmUnavailable as exc:
+            if exc.code != UNCONFIRMED and (exc.status or 0) < 500:
+                raise
+            lost = exc
+        retry = self._core.retry
+        try:
+            async with asyncio.timeout(LOOK_SECONDS):
+                for attempt in range(1, retry.max_retries + 1):
+                    await asyncio.sleep(retry.delay(attempt, None))
+                    try:
+                        found = await look(began)
+                    except (CrmError, LookupError, TypeError, ValueError, AttributeError, ArithmeticError):
+                        continue
+                    if found is not None:
+                        log.info("%s: a record whose answer was lost is found", self.kind.value)
+                        return found
+        except TimeoutError:
+            pass
+        raise lost
+
+    def _new(
+        self,
+        rows: Sequence[dict[str, Any]],
+        since: datetime,
+        made: Callable[[dict[str, Any]], datetime | None],
+        same: Callable[[dict[str, Any]], bool] = lambda _row: True,
+    ) -> list[str]:
+        """The records of a list made since a moment of our clock that are the ``same``, the first one first.
+        The time comes before the values: texts are compared of the few records just made."""
+        start = since + self._core.skew - WHOLE_SECOND
+        new = [
+            (int(number), row)
+            for row in rows[:LOOKED]
+            if (number := row.get("ID") or row.get("id"))
+            and (at := made(row)) is not None
+            and aware(at) >= start
+        ]
+        return [str(number) for number, row in sorted(new, key=lambda x: x[0]) if same(row)]
 
     async def __aenter__(self) -> Self:
         return self
@@ -418,6 +484,35 @@ def same_phone(a: str | None, b: str | None) -> bool:
 
 def same_email(a: str | None, b: str | None) -> bool:
     return bool(a and b and a.strip().casefold() == b.strip().casefold())
+
+
+# neither goes over the same characters twice, whatever a CRM answers: ``<[^>]*>`` would from every «<» on
+_TAG = re.compile(r"<[^<>]*>")
+_NOT_TEXT = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d|\s+")
+
+
+def same_text(kept: object, sent: str, *, markup: bool = False) -> bool:
+    """Whether a note a CRM keeps is the one sent: spaces, HTML escapes, tags (``markup``) and the minute a
+    note carries (another one when it is written again) aside."""
+
+    def bare(text: str) -> str:
+        return _NOT_TEXT.sub("", html.unescape(text))
+
+    text, want = cut(kept, DESCRIPTION_LIMIT), sent[:DESCRIPTION_LIMIT]
+    # an escape is at most six characters for one (``&quot;``), the tags of a line break seven: a text longer
+    # than that is another one
+    if len(text) > 8 * len(want) + 1000:
+        return False
+    try:
+        return bare(_TAG.sub("", text) if markup else text) == bare(want)
+    except ValueError:  # an escape with a number of thousands of digits
+        return False
+
+
+def same_due(kept: datetime | None, sent: datetime, since: datetime) -> bool:
+    """The same deadline: one counted from now has moved by the time passed since the first attempt."""
+    passed = datetime.now(UTC) - aware(since) + timedelta(minutes=1)
+    return kept is not None and abs(aware(kept) - aware(sent)) <= passed
 
 
 def at_most_one(company_id: str | None, contact_id: str | None, crm: str) -> None:

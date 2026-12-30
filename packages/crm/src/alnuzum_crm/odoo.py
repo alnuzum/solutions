@@ -18,7 +18,8 @@ import base64
 import contextlib
 import itertools
 import re
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, ClassVar
@@ -47,9 +48,12 @@ from alnuzum_crm.base import (
     record_id,
     ref,
     require_one,
+    round_money,
+    same_due,
     same_email,
     same_name,
     same_phone,
+    same_text,
     search_text,
 )
 from alnuzum_crm.errors import (
@@ -98,6 +102,19 @@ _ERRORS: dict[str, type[CrmError]] = {
 _ids = itertools.count(1)
 
 
+#: the methods that make nothing, or the same when run again; every other one may make a record
+_REPEATABLE = frozenset({"search", "search_read", "read", "unlink", "action_cancel"})
+
+
+def _makes(method: str, args: list[Any]) -> bool:
+    """Whether a method of a model makes a record: a ``write`` does when a list in its values holds a new row
+    (the command 0)."""
+    if method != "write":
+        return method not in _REPEATABLE
+    values = args[1].values() if len(args) > 1 and isinstance(args[1], dict) else ()
+    return any(isinstance(c, list) and c[:1] == [0] for v in values if isinstance(v, list) for c in v)
+
+
 def like_literal(value: str) -> str:
     """A value for ``=ilike`` that matches only itself: % _ and backslash are escaped."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -125,7 +142,7 @@ def _field(key: str, value: Any) -> Any:
         number = ref(value[0]) if len(value) == 2 else None
         return [int(number), cut(value[1])] if number else False
     if isinstance(value, str):
-        return cut(value, DESCRIPTION_LIMIT if key == "description_sale" else TEXT_LIMIT)
+        return cut(value, DESCRIPTION_LIMIT if key in ("description_sale", "body") else TEXT_LIMIT)
     return value if isinstance(value, int | float) else False
 
 
@@ -193,14 +210,14 @@ class Odoo(CRM):
 
     # --- transport ---
 
-    async def _rpc(self, service: str, method: str, *args: Any) -> Any:
+    async def _rpc(self, service: str, method: str, *args: Any, once: bool = False) -> Any:
         body = {
             "jsonrpc": "2.0",
             "method": "call",
             "params": {"service": service, "method": method, "args": list(args)},
             "id": next(_ids),
         }
-        resp = await self._core.send("POST", f"{self.url}/jsonrpc", json=body)
+        resp = await self._core.send("POST", f"{self.url}/jsonrpc", json=body, once=once)
         crm, status = self.kind.value, resp.status_code
         if status == 404:
             raise CrmUnsupported("this Odoo has no JSON-RPC endpoint", crm=crm, status=status)
@@ -246,7 +263,16 @@ class Odoo(CRM):
     async def kw(self, model: str, method: str, args: list[Any], kwargs: dict[str, Any] | None = None) -> Any:
         uid = await self._uid_()
         return await self._rpc(
-            "object", "execute_kw", self.database, uid, self._key, model, method, args, kwargs or {}
+            "object",
+            "execute_kw",
+            self.database,
+            uid,
+            self._key,
+            model,
+            method,
+            args,
+            kwargs or {},
+            once=_makes(method, args),
         )
 
     def _made(self, result: Any) -> str:
@@ -255,6 +281,57 @@ class Odoo(CRM):
         if made is None:
             raise bad_answer(self.kind.value)
         return made
+
+    async def _create(
+        self,
+        model: str,
+        vals: dict[str, Any],
+        fields: list[str],
+        same: Callable[[dict[str, Any], datetime], bool],
+        *,
+        among: list[Any] | None = None,
+    ) -> str:
+        """A record made once (``CRM._once``). ``among``: what the search of one whose answer was lost is
+        narrowed by."""
+
+        async def make() -> str:
+            return self._made(await self.kw(model, "create", [vals]))
+
+        async def look(since: datetime) -> str | None:
+            made = await self._lately(model, among or [], fields, since, same)
+            return made[0] if made else None
+
+        return await self._once(make, look)
+
+    async def _lately(
+        self,
+        model: str,
+        domain: list[Any],
+        fields: list[str],
+        since: datetime,
+        same: Callable[[dict[str, Any], datetime], bool],
+    ) -> list[str]:
+        """The records that are the ``same`` among the newest our own user made since a moment."""
+        rows = await self._read(
+            model,
+            [["create_uid", "=", await self._uid_()], *domain],
+            [*fields, "create_date"],
+            order="id desc",
+            limit=200,
+        )
+        return self._new(rows, since, lambda r: _dt(r.get("create_date")), lambda r: same(r, since))
+
+    async def _named(self, model: str, name: str) -> int:
+        """The record of this name, made when there is none."""
+
+        async def look(_since: datetime) -> str | None:
+            found = await self._search(model, [["name", "=", name]], limit=1)
+            return str(found[0]) if found else None
+
+        async def make() -> str:
+            return self._made(await self.kw(model, "create", [{"name": name}]))
+
+        return int(await look(datetime.now(UTC)) or await self._once(make, look))
 
     async def _read(
         self, model: str, domain: list[Any], fields: list[str], **kw: Any
@@ -317,7 +394,16 @@ class Odoo(CRM):
             vals["phone"] = company.phone
         if company.email:
             vals["email"] = company.email
-        return self._made(await self.kw("res.partner", "create", [vals]))
+        return await self._create(
+            "res.partner",
+            vals,
+            ["name", "vat"],
+            lambda r, _since: (
+                same_name(cut(r.get("name")), company.name)
+                and digits(r.get("vat") or "") == digits(company.inn)
+            ),
+            among=[["is_company", "=", True]],
+        )
 
     async def find_companies(
         self,
@@ -418,7 +504,17 @@ class Odoo(CRM):
             vals["phone"] = contact.phone
         if company_id:
             vals["parent_id"] = int(company_id)
-        return self._made(await self.kw("res.partner", "create", [vals]))
+        return await self._create(
+            "res.partner",
+            vals,
+            ["name", "email", "phone"],
+            lambda r, _since: (
+                same_name(cut(r.get("name")), contact.name)
+                and (not contact.email or same_email(r.get("email") or "", contact.email))
+                and (not contact.phone or same_phone(r.get("phone") or "", contact.phone))
+            ),
+            among=[["is_company", "=", False]],
+        )
 
     # --- catalog ---
 
@@ -432,15 +528,17 @@ class Odoo(CRM):
             with contextlib.suppress(CrmUnsupported):
                 vals["uom_id"] = await self._xmlid("uom", self.UNITS[product.unit])
         if product.category:
-            found = await self._search("product.category", [["name", "=", product.category]], limit=1)
-            vals["categ_id"] = (
-                found[0]
-                if found
-                else int(
-                    self._made(await self.kw("product.category", "create", [{"name": product.category}]))
-                )
-            )
-        return self._made(await self.kw("product.product", "create", [vals]))
+            vals["categ_id"] = await self._named("product.category", product.category)
+        return await self._create(
+            "product.product",
+            vals,
+            ["name", "list_price", "default_code"],
+            lambda r, _since: (
+                same_name(cut(r.get("name")), product.name)
+                and dec(r.get("list_price")) == product.price
+                and (r.get("default_code") or None) == (product.sku or None)
+            ),
+        )
 
     async def list_products(
         self, *, query: str | None = None, cursor: str | None = None, limit: int = 50
@@ -488,13 +586,7 @@ class Odoo(CRM):
     # --- deals ---
 
     async def _tag_ids(self, names: tuple[str, ...]) -> list[int]:
-        ids: list[int] = []
-        for name in names:
-            found = await self._search("crm.tag", [["name", "=", name]], limit=1)
-            ids.append(
-                found[0] if found else int(self._made(await self.kw("crm.tag", "create", [{"name": name}])))
-            )
-        return ids
+        return [await self._named("crm.tag", name) for name in names]
 
     async def _pricelist_for(self, currency: str | None) -> int | None:
         """None for the company currency, a pricelist in ``currency`` otherwise, or a refusal."""
@@ -545,7 +637,17 @@ class Odoo(CRM):
             vals["user_id"] = int(record_id(deal.responsible_id, self.kind.value))
         if deal.tags:
             vals["tag_ids"] = [[6, 0, await self._tag_ids(deal.tags)]]
-        lead_id = int(self._made(await self.kw("crm.lead", "create", [vals])))
+
+        def same(row: dict[str, Any], _since: datetime) -> bool:
+            customer = row.get("partner_id")
+            return (
+                str(row["id"]) not in self.taken
+                and cut(row.get("name")) == cut(deal.title)
+                and dec(row.get("expected_revenue")) == round_money(deal.amount)
+                and (customer[0] if customer else None) == vals.get("partner_id")
+            )
+
+        lead_id = int(await self._create("crm.lead", vals, ["name", "expected_revenue", "partner_id"], same))
         created: list[str] = []
         if deal.lines:
             order_lines = []
@@ -569,7 +671,14 @@ class Odoo(CRM):
             }
             if pricelist:
                 order["pricelist_id"] = pricelist
-            await self.kw("sale.order", "create", [order])
+            # the deal is ours alone: a quotation of it is the one
+            await self._create(
+                "sale.order",
+                order,
+                ["name"],
+                lambda _r, _since: True,
+                among=[["opportunity_id", "=", lead_id]],
+            )
         return CreatedDeal(str(lead_id), tuple(created))
 
     async def _deal(self, row: dict[str, Any], lines: tuple[DealLine, ...] = ()) -> Deal:
@@ -656,8 +765,22 @@ class Odoo(CRM):
         kwargs: dict[str, Any] = {"body": body, "message_type": "comment", "subtype_xmlid": "mail.mt_note"}
         if attachment_ids:
             kwargs["attachment_ids"] = attachment_ids
-        result = await self.kw("crm.lead", "message_post", [[int(deal_id)]], kwargs)
-        return self._made(result[0] if isinstance(result, list) else result)
+
+        async def make() -> str:
+            result = await self.kw("crm.lead", "message_post", [[int(deal_id)]], kwargs)
+            return self._made(result[0] if isinstance(result, list) else result)
+
+        async def look(since: datetime) -> str | None:
+            made = await self._lately(
+                "mail.message",
+                [["model", "=", "crm.lead"], ["res_id", "=", int(deal_id)]],
+                ["body"],
+                since,
+                lambda r, _since: same_text(r.get("body"), body, markup=True),
+            )
+            return made[0] if made else None
+
+        return await self._once(make, look)
 
     async def attach_file(self, deal_id: str, file: FileIn) -> str:
         vals = {
@@ -667,7 +790,15 @@ class Odoo(CRM):
             "res_id": int(deal_id),
             "mimetype": file.mime_type,
         }
-        att = int(self._made(await self.kw("ir.attachment", "create", [vals])))
+        att = int(
+            await self._create(
+                "ir.attachment",
+                vals,
+                ["name"],
+                lambda r, _since: cut(r.get("name")) == cut(file.name),
+                among=[["res_model", "=", "crm.lead"], ["res_id", "=", int(deal_id)]],
+            )
+        )
         await self._post(deal_id, file.name, [att])
         return str(att)
 
@@ -675,17 +806,34 @@ class Odoo(CRM):
         return await self._post(deal_id, text)
 
     async def add_task(self, deal_id: str, task: TaskIn) -> str:
-        model_ids = await self._search("ir.model", [["model", "=", "crm.lead"]], limit=1)
+        return await self._activity("crm.lead", int(deal_id), task)
+
+    async def _activity(self, model: str, record: int, task: TaskIn) -> str:
+        """A "To-Do" activity on a record."""
+        model_ids = await self._search("ir.model", [["model", "=", model]], limit=1)
         vals = {
             "res_model_id": model_ids[0],
-            "res_id": int(deal_id),
+            "res_id": record,
             "activity_type_id": await self._xmlid("mail", "mail_activity_data_todo"),
             "summary": task.text[:250],
             "note": task.text,
             "date_deadline": task.due.date().isoformat(),
-            "user_id": int(task.responsible_id) if task.responsible_id else await self._uid_(),
+            "user_id": int(record_id(task.responsible_id, self.kind.value))
+            if task.responsible_id
+            else await self._uid_(),
         }
-        return self._made(await self.kw("mail.activity", "create", [vals]))
+        # Odoo keeps the day of a deadline alone
+        due = datetime.combine(task.due.date(), datetime.min.time(), UTC)
+        return await self._create(
+            "mail.activity",
+            vals,
+            ["summary", "date_deadline"],
+            lambda r, since: (
+                same_text(r.get("summary"), task.text[:250])
+                and same_due(_dt(r.get("date_deadline")), due, since)
+            ),
+            among=[["res_model", "=", model], ["res_id", "=", record]],
+        )
 
     # --- the voice of a manager: find a deal, move it, add products ---
 
@@ -781,7 +929,15 @@ class Odoo(CRM):
             order="id desc",
         )
         if drafts:
-            await self.kw("sale.order", "write", [drafts[:1], {"order_line": values}])
+
+            async def write() -> bool:
+                await self.kw("sale.order", "write", [drafts[:1], {"order_line": values}])
+                return True
+
+            async def look(since: datetime) -> bool | None:
+                return await self._lines_added(drafts[0], lines, since) or None
+
+            await self._once(write, look)
             return
         rows = await self._read("crm.lead", [["id", "=", lead]], ["partner_id"])
         if not rows:
@@ -789,11 +945,27 @@ class Odoo(CRM):
         partner = rows[0].get("partner_id")
         if not partner:
             raise CrmValidationError("a quotation needs a customer: link one to the opportunity", crm=crm)
-        await self.kw(
+        await self._create(
             "sale.order",
-            "create",
-            [{"partner_id": int(partner[0]), "opportunity_id": lead, "order_line": values}],
+            {"partner_id": int(partner[0]), "opportunity_id": lead, "order_line": values},
+            ["name"],
+            lambda _r, _since: True,  # there was no draft of this opportunity
+            among=[["opportunity_id", "=", lead], ["state", "in", ["draft", "sent"]]],
         )
+
+    async def _lines_added(self, order: int, lines: tuple[DealLine, ...], since: datetime) -> bool:
+        """Whether every one of these lines is in the quotation, added since a moment."""
+        left = Counter((int(str(x.product_id)), x.quantity, x.unit_price) for x in lines)
+
+        def one_of_them(r: dict[str, Any], _since: datetime) -> bool:
+            product = r.get("product_id") or [0]
+            kind = (product[0], dec(r.get("product_uom_qty")), dec(r.get("price_unit")))
+            left[kind] -= 1  # type: ignore[index]
+            return True
+
+        fields = ["product_id", "product_uom_qty", "price_unit"]
+        await self._lately("sale.order.line", [["order_id", "=", order]], fields, since, one_of_them)
+        return all(n <= 0 for n in left.values())
 
     # --- cleanup ---
 
@@ -930,19 +1102,8 @@ class Odoo(CRM):
     ) -> str:
         """A "To-Do" activity on the partner itself (a company or a person)."""
         require_one(company_id, contact_id, self.kind.value)
-        model_ids = await self._search("ir.model", [["model", "=", "res.partner"]], limit=1)
-        vals = {
-            "res_model_id": model_ids[0],
-            "res_id": int(record_id(company_id or contact_id, self.kind.value)),
-            "activity_type_id": await self._xmlid("mail", "mail_activity_data_todo"),
-            "summary": task.text[:250],
-            "note": task.text,
-            "date_deadline": task.due.date().isoformat(),
-            "user_id": int(record_id(task.responsible_id, self.kind.value))
-            if task.responsible_id
-            else await self._uid_(),
-        }
-        return self._made(await self.kw("mail.activity", "create", [vals]))
+        partner = int(record_id(company_id or contact_id, self.kind.value))
+        return await self._activity("res.partner", partner, task)
 
     async def client_tasks(
         self, *, company_id: str | None = None, contact_id: str | None = None
